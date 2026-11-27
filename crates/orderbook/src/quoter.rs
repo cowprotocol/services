@@ -167,6 +167,7 @@ impl QuoteHandler {
             &quote_order(request, &quote, valid_to, &app_data),
             &app_data,
             app_code.as_deref(),
+            shared::fee_engine::quote_native_prices(&quote),
         );
         let adjusted = get_vol_fee_adjusted_quote_data(&quote, &request.side, volume_fee)
             .map_err(|err| OrderQuoteError::CalculateQuote(err.into()))?;
@@ -229,6 +230,7 @@ impl QuoteHandler {
                     &quote_order(&request, &quote, valid_to, &app_data),
                     &app_data,
                     app_code.as_deref(),
+                    shared::fee_engine::quote_native_prices(&quote),
                 );
                 let response = get_vol_fee_adjusted_quote_data(&quote, &request.side, volume_fee)
                     .map_err(|err| OrderQuoteError::CalculateQuote(err.into()))
@@ -571,6 +573,7 @@ mod tests {
             sell_amount,
             buy_amount,
             fee_amount: U256::ZERO,
+            buy_token_price: None,
         }
     }
 

@@ -220,7 +220,14 @@ impl FastPathHandler {
         // policy that requires a surplus baseline doesn't apply.
         let volume_fee_policies: Vec<_> = self
             .protocol_fees
-            .auction_fees(&pending.model_order, None, Utc::now())
+            .auction_fees(
+                &pending.model_order,
+                None,
+                crate::fee_engine::native_prices(&pending.model_order, |token| {
+                    staged.data.native_prices.get(token)
+                }),
+                Utc::now(),
+            )
             .into_iter()
             .filter(|fee| matches!(fee.policy, domain::fee::Policy::Volume { .. }))
             .collect();

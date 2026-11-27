@@ -39,18 +39,32 @@ pub struct OrderView<'a> {
     /// Whether the host runs canonical batches. Without them a wait-for-CoW
     /// order trades as a regular order, so rules see its `waitForCow` false.
     pub canonical_batches: bool,
+    /// The native prices of the order's tokens. The engine trusts them as
+    /// given.
+    pub native_prices: NativePrices,
 }
 
-/// The order as rules see it: every field a rule can read, with amounts as
-/// doubles and hex in lowercase. Unset optional fields are absent, not `null`.
-/// Execution state, settlement and legacy fields are left out, and so is the
-/// quote: a quote request has none, so its fee could not match.
+/// The native prices of an order's tokens: native token atoms per token atom,
+/// so `sellAmount * sellTokenNativePrice` is the sell amount in native atoms.
+/// `None` when the host has no price for the token.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NativePrices {
+    pub sell_token: Option<f64>,
+    pub buy_token: Option<f64>,
+}
+
+/// The order as rules see it: every field a rule can read, with amounts and
+/// native prices as doubles and hex in lowercase. Unset optional fields are
+/// absent, not `null`. Execution state, settlement and legacy fields are left
+/// out, and so is the quote: a quote request has none, so its fee could not
+/// match.
 pub(crate) fn order_view(
     OrderView {
         order,
         app_data,
         in_market,
         canonical_batches,
+        native_prices,
         ..
     }: OrderView,
 ) -> Box<dyn Val> {
@@ -75,6 +89,8 @@ pub(crate) fn order_view(
             serialized(meta.wait_for_cow && canonical_batches),
         ),
         ("inMarket", serialized(in_market)),
+        ("sellTokenNativePrice", native_prices.sell_token.map(double)),
+        ("buyTokenNativePrice", native_prices.buy_token.map(double)),
         (
             "ethflowData",
             meta.ethflow_data
@@ -134,6 +150,10 @@ fn cel_value(value: Value) -> Box<dyn Val> {
 
 fn hex(bytes: &[u8]) -> String {
     const_hex::encode_prefixed(bytes)
+}
+
+fn double(value: f64) -> Box<dyn Val> {
+    Box::new(CelDouble::from(value))
 }
 
 /// A decimal amount as a double, rounded once from its plain text.
@@ -223,6 +243,7 @@ mod tests {
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
+            native_prices: Default::default(),
         });
 
         assert_eq!(view["owner"], "0xabcdef0000000000000000000000000000000001");
@@ -252,6 +273,7 @@ mod tests {
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches,
+                native_prices: Default::default(),
             })["waitForCow"]
                 .clone()
         };
@@ -321,8 +343,9 @@ mod tests {
     }
 
     /// Every view field is the API field of the same name, so a rule author
-    /// can read the API docs. The API lacks `inMarket`, its `appData` is the
-    /// hash, not the document, and its `waitForCow` ignores canonical batches.
+    /// can read the API docs. The API lacks `inMarket` and the native prices,
+    /// its `appData` is the hash, not the document, and its `waitForCow`
+    /// ignores canonical batches.
     #[test]
     fn view_matches_the_api_json() {
         let order = fully_set_order();
@@ -332,10 +355,13 @@ mod tests {
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
+            native_prices: crate::rules::sample_native_prices(),
         });
         let fields = view.as_object_mut().unwrap();
         fields.remove("inMarket");
         fields.remove("appData");
+        fields.remove("sellTokenNativePrice");
+        fields.remove("buyTokenNativePrice");
         assert_matches_api(&view, &serde_json::to_value(&order).unwrap(), "");
     }
 
@@ -366,6 +392,7 @@ mod tests {
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
+            native_prices: crate::rules::sample_native_prices(),
         });
 
         let fields: BTreeSet<&str> = view
@@ -393,6 +420,8 @@ mod tests {
                 "fastPath",
                 "waitForCow",
                 "inMarket",
+                "sellTokenNativePrice",
+                "buyTokenNativePrice",
                 "ethflowData",
             ])
         );
@@ -412,6 +441,7 @@ mod tests {
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: false,
+                native_prices: crate::rules::sample_native_prices(),
             })
         };
         assert_eq!(
@@ -435,6 +465,7 @@ mod tests {
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
+            native_prices: Default::default(),
         });
 
         assert_eq!(view["ethflowData"], json!({ "userValidTo": 0 }));
@@ -448,6 +479,7 @@ mod tests {
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
+            native_prices: Default::default(),
         });
         // An array and a negative number, which the view has none of.
         let view = json!({ "order": view, "others": [-1, null] });
@@ -470,8 +502,35 @@ mod tests {
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
+            native_prices: crate::rules::sample_native_prices(),
         });
         assert_eq!(field_paths(&sample), field_paths(&view));
+    }
+
+    #[test]
+    fn native_prices_are_doubles_and_absent_when_unknown() {
+        let view = |native_prices| {
+            order_view(OrderView {
+                order: &model::order::Order::default(),
+                app_data: &AppData::default(),
+                partner_fees: &[],
+                in_market: false,
+                canonical_batches: false,
+                native_prices,
+            })
+        };
+        let known = view(NativePrices {
+            sell_token: Some(3.3e8),
+            buy_token: Some(1.),
+        });
+        assert_eq!(known["sellTokenNativePrice"], 3.3e8);
+        assert_eq!(known["buyTokenNativePrice"], 1.);
+        let unknown = view(NativePrices {
+            sell_token: None,
+            buy_token: Some(1.),
+        });
+        assert!(unknown.get("sellTokenNativePrice").is_none());
+        assert_eq!(unknown["buyTokenNativePrice"], 1.);
     }
 
     #[test]

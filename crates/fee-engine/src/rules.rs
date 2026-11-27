@@ -6,6 +6,7 @@ use {
         Evaluator,
         Fee,
         FeeFactor,
+        NativePrices,
         OrderView,
         evaluator::{RuleError, Skipped},
         fee,
@@ -196,7 +197,8 @@ pub struct SampleOrderError {
 /// The sample order an expression failed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
-    /// Every optional field present, every timestamp `now`, amounts 1.
+    /// Every optional field present, every timestamp `now`, amounts and
+    /// native prices 1.
     Full,
     /// No optional field present; otherwise the same.
     Bare,
@@ -386,6 +388,7 @@ impl RuleSet {
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: true,
+                native_prices: sample_native_prices(),
             })
             .into_iter()
             .map(error(Sample::Full))
@@ -397,6 +400,7 @@ impl RuleSet {
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: false,
+                native_prices: Default::default(),
             })
             .skipped
             .into_iter()
@@ -468,6 +472,14 @@ pub(crate) fn full_sample_order(now: DateTime<Utc>) -> Order {
         ..order.metadata
     };
     order
+}
+
+/// Both native prices set to 1, for the full sample order.
+pub(crate) fn sample_native_prices() -> NativePrices {
+    NativePrices {
+        sell_token: Some(1.),
+        buy_token: Some(1.),
+    }
 }
 
 /// App data with every field set, for the full sample order.
@@ -555,6 +567,7 @@ mod tests {
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
+            native_prices: Default::default(),
         });
         assert_eq!(evaluation.matched.len(), 1);
     }
@@ -593,6 +606,7 @@ mod tests {
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
+            native_prices: Default::default(),
         });
         assert_eq!(evaluation.matched[0].fees, fees);
         assert_eq!(evaluation.skipped.len(), 1);
@@ -754,6 +768,11 @@ mod tests {
                 "order.?ethflowData.userValidTo.hasValue()",
                 "no_fee()",
             ),
+            rule(
+                "Size",
+                "order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 1e20",
+                "volume(1)",
+            ),
         ])
         .unwrap();
 
@@ -770,6 +789,11 @@ mod tests {
             ),
             rule("Misspelt", "order.sellAmout > 0", "volume(1)"),
             rule("App code", "order.appData.appCode == 'sample'", "no_fee()"),
+            rule(
+                "Unguarded price",
+                "order.buyTokenNativePrice > 0.0",
+                "no_fee()",
+            ),
         ])
         .unwrap_err();
         let reported: Vec<_> = errors
@@ -783,6 +807,7 @@ mod tests {
                 ("Unguarded", Field::When, Sample::Bare),
                 ("Last field only", Field::When, Sample::Bare),
                 ("App code", Field::When, Sample::Bare),
+                ("Unguarded price", Field::When, Sample::Bare),
             ]
         );
         assert!(errors.iter().all(|error| matches!(

@@ -327,8 +327,12 @@ impl SolvableOrdersCache {
                             .penalty_cap_calculator
                             .as_ref()
                             .map(|calculator| calculator.calculate(order, &prices));
-                        let protocol_fees =
-                            self.protocol_fees.auction_fees(order, quote.as_ref(), now);
+                        let protocol_fees = self.protocol_fees.auction_fees(
+                            order,
+                            quote.as_ref(),
+                            crate::fee_engine::native_prices(order, |token| prices.get(token)),
+                            now,
+                        );
                         boundary::order::to_domain(order, protocol_fees, quote, penalty_cap_native)
                     })
                     .collect()

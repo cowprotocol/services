@@ -1327,6 +1327,7 @@ mod test {
             sell_amount,
             buy_amount,
             fee_amount,
+            buy_token_price: None,
         };
         let cloned_quote = quote.clone();
         order_quoter

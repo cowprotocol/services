@@ -1243,6 +1243,7 @@ mod tests {
             sell_amount: alloy::primitives::U256::from(1),
             buy_amount: alloy::primitives::U256::from(2),
             fee_amount: fee_parameters.fee(),
+            buy_token_price: None,
             data: QuoteData {
                 fee_parameters,
                 ..Default::default()

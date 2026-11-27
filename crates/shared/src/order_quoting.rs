@@ -141,6 +141,10 @@ pub struct Quote {
     /// The fee amount for any order created for this quote. The fee is
     /// denoted in the sell token.
     pub fee_amount: U256,
+    /// The native price of the buy token, like
+    /// `FeeParameters::sell_token_price` for the sell token. `None` for a
+    /// quote read from the database, which does not store it.
+    pub buy_token_price: Option<f64>,
 }
 
 impl Quote {
@@ -151,6 +155,7 @@ impl Quote {
             sell_amount: data.quoted_sell_amount,
             buy_amount: data.quoted_buy_amount,
             fee_amount: data.fee_parameters.fee(),
+            buy_token_price: None,
             data,
         }
     }
@@ -368,7 +373,10 @@ impl QuoteCompetition {
     pub fn to_final_quote(&self, parameters: &QuoteParameters) -> Quote {
         let data = self.to_quote_data();
         let additional_cost = parameters.additional_cost(data.verified);
-        let mut quote = Quote::new(None, data).with_additional_cost(additional_cost);
+        let mut quote = Quote {
+            buy_token_price: Some(self.metadata.buy_token_price),
+            ..Quote::new(None, data).with_additional_cost(additional_cost)
+        };
 
         if let OrderQuoteSide::Sell {
             sell_amount:
@@ -1320,6 +1328,7 @@ mod tests {
                 sell_amount: U256::from(70),
                 buy_amount: U256::from(29),
                 fee_amount: U256::from(30),
+                buy_token_price: Some(0.2),
             }
         );
     }
@@ -1483,6 +1492,7 @@ mod tests {
                 sell_amount: U256::from(100),
                 buy_amount: U256::from(42),
                 fee_amount: U256::from(60),
+                buy_token_price: Some(0.2),
             }
         );
     }
@@ -1641,6 +1651,7 @@ mod tests {
                 sell_amount: U256::from(100),
                 buy_amount: U256::from(42),
                 fee_amount: U256::from(30),
+                buy_token_price: Some(0.2),
             }
         );
     }
@@ -1878,6 +1889,7 @@ mod tests {
                 // market price.
                 buy_amount: U256::from(35),
                 fee_amount: U256::from(30),
+                buy_token_price: None,
             }
         );
     }
@@ -1949,6 +1961,7 @@ mod tests {
                 sell_amount: U256::from(100),
                 buy_amount: U256::from(42),
                 fee_amount: U256::from(30),
+                buy_token_price: None,
             }
         );
     }
@@ -2019,6 +2032,7 @@ mod tests {
                 sell_amount: U256::from(100),
                 buy_amount: U256::from(42),
                 fee_amount: U256::from(30),
+                buy_token_price: None,
             }
         );
     }

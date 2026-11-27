@@ -2397,6 +2397,7 @@ mod tests {
                 sell_amount: alloy::primitives::U256::from(1),
                 buy_amount: alloy::primitives::U256::from(1),
                 fee_amount: Default::default(),
+                buy_token_price: None,
             })
         });
         balance_fetcher
@@ -3296,6 +3297,7 @@ mod tests {
                 id: Some(42),
                 data: competition.to_quote_data(),
                 fee_amount: alloy::primitives::U256::from(6),
+                buy_token_price: Some(0.),
                 ..Default::default()
             }
         );

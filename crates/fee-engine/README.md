@@ -257,6 +257,8 @@ lowercase. An order with every field set looks like this (hashes shortened):
   "fastPath": false,
   "waitForCow": true,
   "inMarket": true,
+  "sellTokenNativePrice": 3.3e8,
+  "buyTokenNativePrice": 1.0,
   "ethflowData": {
     "userValidTo": 1793284991
   }
@@ -265,6 +267,32 @@ lowercase. An order with every field set looks like this (hashes shortened):
 
 `inMarket` is `OrderView::in_market` as the host passes it. The engine does not
 check it: the host must pass false when the order has no quote.
+
+`sellTokenNativePrice` and `buyTokenNativePrice` are `OrderView::native_prices`
+as the host passes them: the native token atoms that one atom of the token is
+worth, as a double. `order.sellAmount * order.sellTokenNativePrice` is the
+sell amount in native atoms (wei on mainnet), so a size threshold does not
+need a list of tokens. A price is absent when the host has none: read it
+with `.?`. The hosts pass:
+
+- Autopilot auction: the auction's native prices. Every order in an
+  auction has both.
+- Autopilot fast path: the prices stored with the quote's competition.
+- Orderbook quote: the prices the quote was computed with.
+- Orderbook order placement (fast-path check): the prices of the order's
+  quote. A quote read from the database has no buy token price, because the
+  database does not store it.
+
+The quote and the auction get their prices from different estimators at
+different times. An order near a threshold can therefore match one rule
+when quoted and another in the auction, as with `inMarket`. The native
+token is different on each chain (ETH, xDAI, BNB, AVAX, XPL), so a
+threshold in native units is a different amount on each chain.
+
+```
+when: order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 1e20
+fee:  volume(1)
+```
 
 `fastPath` and `waitForCow` are the execution modes the order asks for with
 the `enableFastPath` and `enableWaitForCow` app-data flags; at most one is

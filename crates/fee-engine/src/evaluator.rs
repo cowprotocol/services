@@ -164,6 +164,7 @@ mod tests {
         crate::{
             AppData,
             FeeFactor,
+            NativePrices,
             PartnerFee,
             rules::{PartnerFees, RuleDefinition, RuleSetDefinition},
         },
@@ -249,6 +250,7 @@ mod tests {
             partner_fees: &[],
             in_market,
             canonical_batches: false,
+            native_prices: Default::default(),
         })
     }
 
@@ -483,6 +485,7 @@ mod tests {
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
+            native_prices: Default::default(),
         });
         assert!(evaluation.skipped.is_empty());
         assert_eq!(names(&evaluation), ["CoW Swap"]);
@@ -504,6 +507,7 @@ mod tests {
                 partner_fees: &[PartnerFee::Volume { bps: 60 }],
                 in_market: false,
                 canonical_batches: false,
+                native_prices: Default::default(),
             });
             assert!(evaluation.matched.is_empty());
             evaluation.partner_fees
@@ -529,6 +533,41 @@ mod tests {
         let order = order(WETH, USDT);
         assert_eq!(names(&evaluate(&evaluator, &order, true)), ["Inside"]);
         assert_eq!(names(&evaluate(&evaluator, &order, false)), ["Outside"]);
+    }
+
+    #[test]
+    fn rules_measure_size_with_native_prices() {
+        // 100 native tokens (1e20 atoms) or more pay 1 bps, a missing price
+        // counts as small.
+        let rules = rule_set(vec![
+            rule(
+                "Large",
+                "order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 1e20",
+                "volume(1)",
+            ),
+            rule("Default", "true", "volume(2)"),
+        ]);
+        let evaluator = rules.evaluator(after_launch());
+        // 1e6 sell token atoms.
+        let order = order(USDC, WETH);
+        let first = |sell_token| {
+            let evaluation = evaluator.evaluate(OrderView {
+                order: &order,
+                app_data: &AppData::default(),
+                partner_fees: &[],
+                in_market: false,
+                canonical_batches: false,
+                native_prices: NativePrices {
+                    sell_token,
+                    buy_token: None,
+                },
+            });
+            assert!(evaluation.skipped.is_empty());
+            matched(&evaluation).0
+        };
+        assert_eq!(first(Some(1e14)), "Large");
+        assert_eq!(first(Some(1e13)), "Default");
+        assert_eq!(first(None), "Default");
     }
 
     #[test]
