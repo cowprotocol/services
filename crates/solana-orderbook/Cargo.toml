@@ -24,6 +24,7 @@ anyhow = { workspace = true }
 app-data = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+banned-users = { workspace = true, features = ["solana"] }
 base64 = { workspace = true }
 bigdecimal = { workspace = true }
 bincode = { workspace = true }
