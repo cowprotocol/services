@@ -67,7 +67,19 @@ names the line and column), `Rules` (a `CompileError`) or `SampleOrder` (every
 `SampleOrderError`). A file without rules loads: no order pays a protocol
 fee.
 
-`load_rules_toml(RulesToml { lists, rules, partner_fees })` loads the same
+A rule can have `specific-to`, a list of chain names, each as
+`chain::Chain::as_str` gives it: `mainnet`, `gnosis`, `sepolia`,
+`arbitrum-one`, `base`, `bnb`, `avalanche`, `optimism`, `polygon`, `linea`,
+`plasma`, `ink`, `robinhood` or `hardhat` (local tests). Gnosis Chain is
+`gnosis`, not `xdai`. Any other name, or an empty list, is refused:
+`load_rules_from_str` gives a `Toml` error, and `load_rules_toml` gives a
+`MalformedRule` error. A rule without `specific-to` applies on every chain.
+The host gives its `Chain` to `load_rules_toml`; `RulesToml::into_definition`
+passes it to `RuleSetDefinition::new`, which leaves out and logs each rule for
+other chains. Such a rule is not compiled or checked. `load_rules_from_str`
+keeps every rule.
+
+`load_rules_toml(RulesToml { lists, rules, partner_fees }, chain)` loads the same
 tables as raw `toml::Value`s, e.g. from a section of a host config, so the
 host need not know their shape. `None` is an absent table, as in a file. It
 refuses them as `load_rules_from_str` does, but without a line or column: a
@@ -99,6 +111,12 @@ fee  = 'no_fee()'
 name = "Stablecoin swaps"
 when = 'order.sellToken in stablecoins && order.buyToken in stablecoins'
 fee  = 'volume(10)'
+
+[[rule]]
+name = "Mainnet and BNB"
+when = 'order.kind == "sell"'
+fee  = 'volume(2)'
+specific-to = ["mainnet", "bnb"]
 
 [[rule]]
 name = "Default"

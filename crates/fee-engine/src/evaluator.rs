@@ -183,6 +183,7 @@ mod tests {
             name: name.to_owned(),
             when: when.to_owned(),
             fee: fee.to_owned(),
+            specific_to: Vec::new(),
         }
     }
 

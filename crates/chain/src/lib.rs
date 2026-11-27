@@ -1,11 +1,11 @@
 use {
     alloy_primitives::U256,
     serde::{Deserialize, Deserializer, de},
-    std::{error::Error, fmt::Display, time::Duration},
+    std::{error::Error, fmt::Display, str::FromStr, time::Duration},
 };
 
 /// Represents each available chain
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Chain {
     Mainnet = 1,
@@ -147,6 +147,31 @@ impl TryFrom<u64> for Chain {
     }
 }
 
+impl FromStr for Chain {
+    type Err = ChainNameNotSupported;
+
+    /// Reads the name that [`Chain::as_str`] gives, e.g. `"arbitrum-one"`.
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Ok(match name {
+            "mainnet" => Self::Mainnet,
+            "gnosis" => Self::Gnosis,
+            "sepolia" => Self::Sepolia,
+            "arbitrum-one" => Self::ArbitrumOne,
+            "base" => Self::Base,
+            "hardhat" => Self::Hardhat,
+            "bnb" => Self::Bnb,
+            "avalanche" => Self::Avalanche,
+            "optimism" => Self::Optimism,
+            "polygon" => Self::Polygon,
+            "linea" => Self::Linea,
+            "plasma" => Self::Plasma,
+            "ink" => Self::Ink,
+            "robinhood" => Self::Robinhood,
+            _ => return Err(ChainNameNotSupported(name.to_owned())),
+        })
+    }
+}
+
 impl TryFrom<U256> for Chain {
     type Error = ChainIdNotSupported;
 
@@ -204,9 +229,31 @@ impl Display for ChainIdNotSupported {
 
 impl Error for ChainIdNotSupported {}
 
+#[derive(Debug)]
+pub struct ChainNameNotSupported(pub String);
+
+impl Display for ChainNameNotSupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "chain name `{}` not supported", self.0)
+    }
+}
+
+impl Error for ChainNameNotSupported {}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn reads_the_name_it_gives() {
+        let ids = [
+            1, 100, 11155111, 42161, 8453, 31337, 56, 43114, 10, 137, 59144, 9745, 57073, 4663,
+        ];
+        for chain in ids.map(|id| Chain::try_from(id).unwrap()) {
+            assert_eq!(chain.as_str().parse::<Chain>().unwrap(), chain);
+        }
+        assert!("xdai".parse::<Chain>().is_err());
+    }
 
     #[test]
     fn test_blocks_in() {

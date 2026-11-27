@@ -4889,6 +4889,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "cel",
+ "chain",
  "chrono",
  "const-hex",
  "model",

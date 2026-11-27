@@ -422,6 +422,7 @@ pub async fn run(config: Configuration) {
     let volume_fees = Arc::new(
         shared::fee_engine::FeeEngineVolumeFees::new(
             &config.fee_engine,
+            chain,
             *native_token.address(),
             config.order_validation.canonical_batch_interval.is_some(),
         )

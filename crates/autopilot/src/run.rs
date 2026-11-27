@@ -507,6 +507,7 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     let protocol_fees = Arc::new(
         fee_engine::FeeEngineFees::new(
             &config.fee_engine,
+            chain,
             *eth.contracts().weth().address(),
             &config.surplus_capturing_jit_order_owners,
             config.run_loop.canonical_batch_interval.is_some(),
