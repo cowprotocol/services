@@ -186,9 +186,9 @@ debug = "line-tables-only"
 [patch.crates-io]
 cow-settlement-client = {
   git = "https://github.com/cowprotocol/solana-programs.git",
-  branch = "relax-interface-solana-address-cap"
+  rev = "a0c9b7004bad420ef2afe136fc5faa7cb29938cd"
 }
 cow-settlement-interface = {
   git = "https://github.com/cowprotocol/solana-programs.git",
-  branch = "relax-interface-solana-address-cap"
+  rev = "a0c9b7004bad420ef2afe136fc5faa7cb29938cd"
 }
