@@ -260,13 +260,14 @@ fn parse_v1_quote(raw: serde_json::Value, destination: Pubkey) -> Result<Quote, 
 
 /// The v2 counterpart of [`parse_v1_quote`]: `/build` is always ExactIn, so
 /// the promise is one atom below `otherAmountThreshold`, for the same
-/// reasons.
+/// reasons, and `outAmount` is the expected output.
 fn parse_v2_quote(raw: serde_json::Value, destination: Pubkey) -> Result<Quote, Error> {
     let amounts = dto::BuildAmounts::deserialize(&raw)
         .map_err(|err| Error::BadResponse(format!("quote: {err}")))?;
     Ok(Quote {
         in_amount: amounts.in_amount,
         out_amount: amounts.other_amount_threshold.saturating_sub(1),
+        expected_out_amount: amounts.out_amount,
         destination,
         raw,
     })
@@ -405,6 +406,7 @@ mod tests {
             (quote.in_amount, quote.out_amount),
             (5_000_000, 480_696_438)
         );
+        assert_eq!(quote.expected_out_amount, 483_111_998);
     }
 
     #[test]

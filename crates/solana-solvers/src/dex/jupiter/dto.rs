@@ -28,14 +28,16 @@ pub struct QuoteAmounts {
     pub swap_mode: SwapMode,
 }
 
-/// The amounts of a v2 `/build` response. The rest stays in the quote until
-/// its swap is built.
+/// The amounts of a v2 `/build` response, read like a v1 ExactIn quote. The
+/// rest stays in the quote until its swap is built.
 #[serde_as]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildAmounts {
     #[serde_as(as = "serde_with::DisplayFromStr")]
     pub in_amount: u64,
+    #[serde_as(as = "serde_with::DisplayFromStr")]
+    pub out_amount: u64,
     #[serde_as(as = "serde_with::DisplayFromStr")]
     pub other_amount_threshold: u64,
 }
