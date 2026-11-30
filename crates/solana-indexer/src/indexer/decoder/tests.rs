@@ -775,6 +775,34 @@ fn unknown_discriminator_fails_the_whole_transaction() {
     assert_eq!(decode_settlement(&instructions, &ctx), Err(DecodeFailed));
 }
 
+/// `WithdrawNativeSol` decodes to no event, so the order creation next to it
+/// still lands.
+#[test]
+fn withdraw_native_sol_decodes_to_no_event() {
+    let (settlement, solflow) = (pubkey(1), pubkey(2));
+    let (create, created) = create_order_parts();
+    let withdraw: solana_sdk::instruction::Instruction =
+        cow_settlement_client::instruction::WithdrawNativeSol {
+            program_id: settlement,
+            authority: pubkey(13),
+            recipient: pubkey(14),
+            amount: 1_000,
+        }
+        .into();
+    let tx = tx_from_instructions(pubkey(9), &[withdraw, create]);
+    let ctx = TxContext {
+        slot: Slot(5),
+        signature: signature(6),
+        account_keys: build_account_keys(&tx),
+        post_token_balances: vec![],
+    };
+    let instructions = relevant_instructions(&tx, &settlement, Some(&solflow));
+    assert_eq!(
+        decode_settlement(&instructions, &ctx),
+        Ok(vec![SettlementEvent::OrderCreated(Box::new(created))])
+    );
+}
+
 /// A `BeginSettle` whose named `FinalizeSettle` is not present in the
 /// transaction emits no event and sets the failure flag.
 #[test]
