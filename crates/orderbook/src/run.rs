@@ -3,7 +3,6 @@ use {
         api,
         arguments::Arguments,
         database::Postgres,
-        fee_engine,
         ipfs::Ipfs,
         ipfs_app_data::IpfsAppData,
         orderbook::Orderbook,
@@ -15,7 +14,7 @@ use {
     app_data::Validator,
     chain::Chain,
     clap::Parser,
-    configs::orderbook::Configuration,
+    configs::{canonical_batch::CanonicalBatchInterval, orderbook::Configuration},
     contracts::{
         FlashLoanRouter,
         GPv2AllowListAuthentication,
@@ -417,39 +416,28 @@ pub async fn run(config: Configuration) {
         "order-simulation-ignore-legacy-checks-for-lenders requires simulation-node-url"
     );
 
-    let volume_fee_bucket_overrides: Vec<shared::arguments::TokenBucketFeeOverride> = config
-        .shared
-        .volume_fee_bucket_overrides
-        .iter()
-        .map(Into::into)
-        .collect();
     // Shared between the fast-path limit-price check in `OrderValidator` and
     // the quote-time volume fee adjustment in `QuoteHandler` so a single
     // configuration change propagates everywhere.
-    let volume_fees = fee_engine::volume_fees(
-        config.fee_engine.as_ref(),
-        shared::fee::LegacyVolumeFees {
-            config: config.volume_fee.clone(),
-            policy: Some(Arc::new(shared::fee::VolumeFeePolicy::new(
-                volume_fee_bucket_overrides,
-                config.volume_fee.as_ref().and_then(|c| c.factor),
-                config.shared.enable_sell_equals_buy_volume_fee,
-                *native_token.address(),
-            ))),
-            max_partner_fee: config.order_quoting.max_partner_fee,
-        },
-        *native_token.address(),
-    )
-    .expect("fee engine rules must load");
+    let volume_fees = Arc::new(
+        shared::fee_engine::FeeEngineVolumeFees::new(
+            &config.fee_engine,
+            *native_token.address(),
+            config.order_validation.canonical_batch_interval.is_some(),
+        )
+        .expect("fee engine rules must load"),
+    );
 
-    let order_validator = Arc::new(OrderValidator::new(
+    let order_validator = OrderValidator::new(
         native_token.clone(),
         Arc::new(order_validation::banned::Users::new(
             config.banned_users.hermod.clone().map(|hermod| {
                 order_validation::banned::HermodConfig {
                     url: hermod.url,
-                    hmac_key: hermod.hmac_key,
-                    api_key: hermod.api_key,
+                    hmac_key: hermod.hmac_key.into_inner(),
+                    api_key: hermod.api_key.map(|key| key.into_inner()),
+                    refresh_interval: hermod.refresh_interval,
+                    max_idle: hermod.max_idle,
                 }
             }),
             config.banned_users.addresses,
@@ -470,13 +458,15 @@ pub async fn run(config: Configuration) {
         config.order_validation.same_tokens_policy,
         volume_fees.clone(),
         order_validation::wrappers::Validator::new(authenticator, *settlement_contract.address()),
-    ));
+    )
+    .with_canonical_batch_interval(config.order_validation.canonical_batch_interval);
+    let order_validator = Arc::new(order_validator);
     let ipfs = config
         .ipfs
         .map(|ipfs| {
             let pinata_query = ipfs
                 .auth_token
-                .map(|auth| format!("pinataGatewayToken={auth}"));
+                .map(|auth| format!("pinataGatewayToken={}", *auth));
             Ipfs::new(http_factory.builder(), ipfs.gateway, pinata_query)
         })
         .map(IpfsAppData::new);
@@ -525,6 +515,8 @@ pub async fn run(config: Configuration) {
         config.price_estimation.quote_timeout,
         current_block_stream,
         config.hide_competition_before_deadline,
+        config.order_validation.canonical_batch_interval,
+        config.order_validation.min_order_validity_period,
     );
 
     let mut metrics_address = config.bind_address;
@@ -572,6 +564,8 @@ fn serve_api(
     quote_timeout: Duration,
     current_block_stream: ethrpc::block_stream::CurrentBlockWatcher,
     hide_competition_before_deadline: bool,
+    canonical_batch_interval: Option<CanonicalBatchInterval>,
+    min_order_validity_period: Duration,
 ) -> JoinHandle<()> {
     let app = api::handle_all_routes(
         database,
@@ -583,6 +577,8 @@ fn serve_api(
         quote_timeout,
         current_block_stream,
         hide_competition_before_deadline,
+        canonical_batch_interval,
+        min_order_validity_period,
     );
     tracing::info!(%address, "serving order book");
 

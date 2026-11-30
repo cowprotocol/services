@@ -1526,7 +1526,6 @@ dependencies = [
  "protocol-fees",
  "rand 0.9.4",
  "reqwest 0.13.4",
- "rust_decimal",
  "s3",
  "serde",
  "serde_json",
@@ -1558,7 +1557,6 @@ dependencies = [
  "async-trait",
  "axum",
  "bigdecimal",
- "bincode",
  "chain-types",
  "chrono",
  "clap",
@@ -1599,6 +1597,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "url",
+ "wincode",
  "winner-selection",
 ]
 
@@ -2221,6 +2220,27 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "banned-users"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "const-hex",
+ "futures",
+ "hmac 0.12.1",
+ "moka",
+ "observe",
+ "prometheus",
+ "prometheus-metric-storage",
+ "reqwest 0.13.4",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2894,6 +2914,7 @@ dependencies = [
  "rate-limit",
  "s3",
  "serde",
+ "serde-ext",
  "serde_json",
  "tempfile",
  "tokio",
@@ -6915,22 +6936,10 @@ dependencies = [
  "alloy-primitives",
  "alloy-provider",
  "alloy-sol-types",
- "const-hex",
+ "banned-users",
  "contracts",
  "ethrpc",
- "futures",
- "hmac 0.12.1",
- "moka",
- "observe",
- "prometheus",
- "prometheus-metric-storage",
- "reqwest 0.13.4",
- "serde",
- "sha2 0.10.9",
- "thiserror 1.0.69",
  "tokio",
- "tracing",
- "url",
 ]
 
 [[package]]
@@ -6957,7 +6966,6 @@ dependencies = [
  "eth-domain-types",
  "ethrpc",
  "event-bus-dto",
- "fee-engine",
  "futures",
  "gas-price-estimation",
  "hex-literal",
@@ -7250,7 +7258,6 @@ dependencies = [
  "axum",
  "bigdecimal",
  "clap",
- "configs",
  "contracts",
  "ethrpc",
  "futures",
@@ -8749,6 +8756,7 @@ dependencies = [
  "const-hex",
  "serde",
  "serde-ext",
+ "serde_json",
  "serde_with",
  "solana-pubkey 4.2.0",
  "url",
@@ -9049,7 +9057,6 @@ dependencies = [
  "regex",
  "request-sharing",
  "reqwest 0.13.4",
- "rust_decimal",
  "serde",
  "serde_json",
  "serde_with",

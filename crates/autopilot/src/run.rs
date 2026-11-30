@@ -472,8 +472,10 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
             config.banned_users.hermod.clone().map(|hermod| {
                 order_validation::banned::HermodConfig {
                     url: hermod.url,
-                    hmac_key: hermod.hmac_key,
-                    api_key: hermod.api_key,
+                    hmac_key: hermod.hmac_key.into_inner(),
+                    api_key: hermod.api_key.map(|key| key.into_inner()),
+                    refresh_interval: hermod.refresh_interval,
+                    max_idle: hermod.max_idle,
                 }
             }),
             config.banned_users.addresses,
@@ -502,24 +504,15 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         None => None,
     };
 
-    let protocol_fees = domain::ProtocolFees::new(
-        &config.fee_policies,
-        config
-            .shared
-            .volume_fee_bucket_overrides
-            .iter()
-            .map(Into::into)
-            .collect(),
-        config.shared.enable_sell_equals_buy_volume_fee,
-        *eth.contracts().weth().address(),
+    let protocol_fees = Arc::new(
+        fee_engine::FeeEngineFees::new(
+            &config.fee_engine,
+            *eth.contracts().weth().address(),
+            &config.surplus_capturing_jit_order_owners,
+            config.run_loop.canonical_batch_interval.is_some(),
+        )
+        .expect("fee engine rules must load"),
     );
-    let protocol_fees = fee_engine::protocol_fees(
-        config.fee_engine.as_ref(),
-        protocol_fees,
-        *eth.contracts().weth().address(),
-        &config.surplus_capturing_jit_order_owners,
-    )
-    .expect("fee engine rules must load");
     let surplus_capturing_jit_order_owners =
         Arc::new(config.surplus_capturing_jit_order_owners.clone());
 
