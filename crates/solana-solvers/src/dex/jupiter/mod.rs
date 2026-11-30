@@ -202,7 +202,9 @@ impl Jupiter {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, Error> {
-        let response = request.send().await?;
+        let request = request.build()?;
+        let sent = SentRequest::of(&request);
+        let response = self.client.execute(request).await?;
         let status = response.status();
         let body = response.text().await?;
         if status.is_success() {
@@ -213,7 +215,13 @@ impl Jupiter {
             reqwest::StatusCode::TOO_MANY_REQUESTS => Err(Error::RateLimited),
             // Jupiter returns 400 with an error body when it can't route the
             // order.
-            reqwest::StatusCode::BAD_REQUEST => Err(Error::NotFound),
+            reqwest::StatusCode::BAD_REQUEST if dto::is_no_route(&body) => Err(Error::NotFound),
+            // Any other 400 rejects the request itself, e.g. an invalid
+            // parameter: carry the whole request so the cause shows.
+            reqwest::StatusCode::BAD_REQUEST => Err(Error::InvalidRequest {
+                request: sent.to_string(),
+                body,
+            }),
             // Auth or server errors: carry the status and body so the cause
             // shows.
             _ => Err(Error::Api {
@@ -221,6 +229,37 @@ impl Jupiter {
                 body,
             }),
         }
+    }
+}
+
+/// What a request sent: kept to describe it if Jupiter rejects it. Leaves out
+/// the headers, which hold the API key.
+struct SentRequest {
+    method: reqwest::Method,
+    url: reqwest::Url,
+    body: Option<Vec<u8>>,
+}
+
+impl SentRequest {
+    fn of(request: &reqwest::Request) -> Self {
+        Self {
+            method: request.method().clone(),
+            url: request.url().clone(),
+            body: request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .map(<[u8]>::to_vec),
+        }
+    }
+}
+
+impl std::fmt::Display for SentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.method, self.url)?;
+        if let Some(body) = &self.body {
+            write!(f, " {}", String::from_utf8_lossy(body))?;
+        }
+        Ok(())
     }
 }
 
@@ -344,6 +383,132 @@ mod tests {
             "tipInstruction": null,
             "addressesByLookupTableAddress": {},
         })
+    }
+
+    /// Serves `status` and `body` for every request, at the returned base
+    /// URL.
+    async fn serve(status: u16, body: &'static str) -> reqwest::Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        let app = axum::Router::new().fallback(move || async move { (status, body) });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}").parse().unwrap()
+    }
+
+    fn jupiter_at(endpoint: reqwest::Url, api_version: JupiterApiVersion) -> Jupiter {
+        Jupiter::new(&JupiterConfig {
+            endpoint,
+            api_key: Some("secret-key".to_string()),
+            ..config(api_version, false)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn no_route_bodies_are_told_apart_from_invalid_requests() {
+        // Bodies the live API returned.
+        for body in [
+            r#"{"error":"No routes found","errorCode":"NO_ROUTES_FOUND"}"#,
+            r#"{"error":"Could not find any route","errorCode":"COULD_NOT_FIND_ANY_ROUTE"}"#,
+            r#"{"error":"The token 1111 is not tradable","errorCode":"TOKEN_NOT_TRADABLE"}"#,
+            r#"{"error":"No routes found"}"#,
+        ] {
+            assert!(dto::is_no_route(body), "{body}");
+        }
+        for body in [
+            r#"{"error":"max accounts specified is larger than maximum allowed: 64","errorCode":"MAX_ACCOUNT_GREATER_THAN_MAX"}"#,
+            r#"{"error":"Query parameter amount cannot be parsed: ParseIntError { kind: InvalidDigit }"}"#,
+            r#"{"error":"Invalid amount"}"#,
+            r#"{"error":"inputMint cannot be same as outputMint"}"#,
+            r#"{"success":false,"error":{"issues":[{"code":"too_big","path":["maxAccounts"]}],"name":"ZodError"}}"#,
+            "not json",
+            "",
+        ] {
+            assert!(!dto::is_no_route(body), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_route_is_not_found() {
+        let endpoint = serve(400, r#"{"error":"No routes found"}"#).await;
+        let result = jupiter_at(endpoint, JupiterApiVersion::V2)
+            .quote(&order(Side::Sell), &taker())
+            .await;
+        assert!(matches!(result, Err(Error::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_quote_request_carries_the_request() {
+        let body = r#"{"error":"Invalid amount"}"#;
+        for (api_version, path) in [
+            (JupiterApiVersion::V1, QUOTE_PATH),
+            (JupiterApiVersion::V2, BUILD_PATH),
+        ] {
+            let endpoint = serve(400, body).await;
+            let result = jupiter_at(endpoint.clone(), api_version)
+                .quote(&order(Side::Sell), &taker())
+                .await;
+            let Err(Error::InvalidRequest {
+                request,
+                body: response,
+            }) = result
+            else {
+                panic!("{api_version:?}: {result:?}");
+            };
+            assert!(
+                request.starts_with(&format!("GET {endpoint}{path}?inputMint={USDC}")),
+                "{request}"
+            );
+            assert!(request.contains("&amount=1000000&"), "{request}");
+            assert!(request.contains("&maxAccounts=64&"), "{request}");
+            assert!(!request.contains("secret-key"), "{request}");
+            assert_eq!(response, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_swap_instructions_request_carries_its_body() {
+        let endpoint = serve(400, r#"{"error":"Invalid quoteResponse"}"#).await;
+        let quote = Quote {
+            in_amount: 1,
+            out_amount: 1,
+            expected_out_amount: 1,
+            destination: taker(),
+            raw: serde_json::json!({"inAmount": "1"}),
+        };
+        let result = jupiter_at(endpoint.clone(), JupiterApiVersion::V1)
+            .swap(&quote, &taker())
+            .await;
+        let Err(Error::InvalidRequest { request, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            request.starts_with(&format!("POST {endpoint}{SWAP_INSTRUCTIONS_PATH} {{")),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#""quoteResponse":{"inAmount":"1"}"#),
+            "{request}"
+        );
+        assert!(!request.contains("secret-key"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn other_errors_keep_their_status() {
+        let endpoint = serve(500, "boom").await;
+        let result = jupiter_at(endpoint, JupiterApiVersion::V2)
+            .quote(&order(Side::Sell), &taker())
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::Api { status: 500, ref body }) if body == "boom"
+        ));
+        let endpoint = serve(429, "").await;
+        let result = jupiter_at(endpoint, JupiterApiVersion::V2)
+            .quote(&order(Side::Sell), &taker())
+            .await;
+        assert!(matches!(result, Err(Error::RateLimited)));
     }
 
     #[test]

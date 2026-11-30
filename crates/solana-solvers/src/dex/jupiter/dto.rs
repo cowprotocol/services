@@ -42,6 +42,41 @@ pub struct BuildAmounts {
     pub other_amount_threshold: u64,
 }
 
+/// A `400` response body: v1 carries `errorCode` next to `error`, v2 only
+/// `error`. Validation failures may carry an object as `error` instead,
+/// which fails to parse and so never reads as "no route".
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ErrorBody {
+    error: Option<String>,
+    error_code: Option<String>,
+}
+
+/// v1 `errorCode`s that mean the order has no route, not that the request
+/// was malformed.
+const NO_ROUTE_CODES: [&str; 3] = [
+    "NO_ROUTES_FOUND",
+    "COULD_NOT_FIND_ANY_ROUTE",
+    "TOKEN_NOT_TRADABLE",
+];
+
+/// Whether a `400` body says the order has no route. Jupiter answers both
+/// that and invalid parameters with `400`, but only the former is expected.
+pub fn is_no_route(body: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<ErrorBody>(body) else {
+        return false;
+    };
+    if let Some(code) = body.error_code {
+        return NO_ROUTE_CODES.contains(&code.as_str());
+    }
+    // v2 has no `errorCode`, only the message.
+    body.error.is_some_and(|error| {
+        error == "No routes found"
+            || error == "Could not find any route"
+            || error.ends_with("is not tradable")
+    })
+}
+
 /// Body of the v1 `/swap-instructions` request.
 #[serde_as]
 #[derive(Serialize)]

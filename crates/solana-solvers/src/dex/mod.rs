@@ -177,6 +177,11 @@ pub enum Error {
     RateLimited,
     #[error("dex api error {status}: {body}")]
     Api { status: u16, body: String },
+    /// The DEX rejected the request itself, e.g. for an invalid parameter.
+    /// Carries the whole request (method, URL, body; no headers, so no API
+    /// key) to show which part.
+    #[error("dex rejected the request {request}: {body}")]
+    InvalidRequest { request: String, body: String },
     #[error("dex error {code}: {message}")]
     Dex { code: i64, message: String },
     #[error("invalid config: {0}")]
