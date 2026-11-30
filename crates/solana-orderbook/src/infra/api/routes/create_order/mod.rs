@@ -1144,13 +1144,13 @@ mod tests {
                 signatures: Vec::new(),
                 message: VersionedMessage::Legacy(message),
             };
-            assert!(matches!(
+            std::assert_matches!(
                 validate(&sponsoring, &transaction, ValidationParameters::default()),
                 Err(PlacementError::InvalidTransaction(
                     "a creation transaction must have exactly two required signers: the funder \
                      and the owner"
                 ))
-            ));
+            );
         }
     }
 
