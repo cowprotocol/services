@@ -390,9 +390,18 @@ fn validate(
     if keys.first() != Some(&sponsoring.funder) {
         return Err(PlacementError::WrongFeePayer);
     }
-    if message.header().num_required_signatures != 2 {
+    let signers = usize::from(message.header().num_required_signatures);
+    // The funder pays the base fee for every required signature, and the
+    // header is client-controlled.
+    if signers != 2 {
         return Err(PlacementError::InvalidTransaction(
-            "a creation transaction must have exactly two required signers",
+            "a creation transaction must have exactly two required signers: the funder and the \
+             owner",
+        ));
+    }
+    if transaction.signatures.len() != signers {
+        return Err(PlacementError::InvalidTransaction(
+            "a creation transaction must have exactly one signature slot per required signer",
         ));
     }
     // Wallets wrap the bundle in instructions of their own, before and after
@@ -453,7 +462,6 @@ fn validate(
             "the funder cannot own a sponsored order",
         ));
     }
-    let signers = usize::from(message.header().num_required_signatures);
     if !keys.iter().take(signers).any(|key| *key == intent.owner) {
         return Err(PlacementError::InvalidSignature);
     }
@@ -1139,7 +1147,8 @@ mod tests {
             assert!(matches!(
                 validate(&sponsoring, &transaction, ValidationParameters::default()),
                 Err(PlacementError::InvalidTransaction(
-                    "a creation transaction must have exactly two required signers"
+                    "a creation transaction must have exactly two required signers: the funder \
+                     and the owner"
                 ))
             ));
         }
