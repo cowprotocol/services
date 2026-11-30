@@ -75,7 +75,11 @@ pub fn order_json(test: &Test, quote: &super::blockchain::QuotedOrder) -> serde_
             .order
             .fee_policy
             .iter()
-            .map(|policy| policy.to_json_value())
+            .enumerate()
+            .map(|(i, policy)| {
+                let origin = quote.order.fee_origins.get(i).copied().unwrap_or_default();
+                policy.to_json_value(origin)
+            })
             .collect::<Vec<_>>(),
         "created": quote.order.created,
         "validTo": quote.order.valid_to,
@@ -102,16 +106,6 @@ pub fn order_json(test: &Test, quote: &super::blockchain::QuotedOrder) -> serde_
             "0x{}",
             const_hex::encode(quote.order.receiver.raw_bytes())
         ));
-    }
-    if !quote.order.fee_origins.is_empty() {
-        order["protocolFeeOrigins"] = json!(
-            quote
-                .order
-                .fee_origins
-                .iter()
-                .map(|origin| origin.as_str())
-                .collect::<Vec<_>>()
-        );
     }
     order
 }

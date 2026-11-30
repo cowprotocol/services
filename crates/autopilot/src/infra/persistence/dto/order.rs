@@ -24,10 +24,6 @@ pub struct Order {
     #[serde_as(as = "HexOrDecimalU256")]
     pub buy_amount: U256,
     pub protocol_fees: Vec<FeePolicy>,
-    /// Origin of each entry in `protocol_fees`, matched by index. Omitted when
-    /// there are no fees. Older payloads without it are read as all protocol.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub protocol_fee_origins: Vec<Origin>,
     pub created: u32,
     pub valid_to: u32,
     pub kind: boundary::OrderKind,
@@ -70,12 +66,7 @@ pub fn from_domain(order: &domain::Order) -> Order {
         protocol_fees: order
             .protocol_fees
             .iter()
-            .map(|fee| FeePolicy::from_domain(fee.policy))
-            .collect(),
-        protocol_fee_origins: order
-            .protocol_fees
-            .iter()
-            .map(|fee| fee.origin.into())
+            .map(|fee| FeePolicy::from_domain(*fee))
             .collect(),
         created: order.created,
         valid_to: order.valid_to,
@@ -117,22 +108,11 @@ pub fn to_domain(order: Order) -> domain::Order {
             token: order.buy_token.into(),
             amount: order.buy_amount.into(),
         },
-        protocol_fees: {
-            let origins = order.protocol_fee_origins;
-            order
-                .protocol_fees
-                .into_iter()
-                .enumerate()
-                .map(|(index, policy)| domain::fee::PolicyWithOrigin {
-                    policy: policy.into_domain(),
-                    origin: origins
-                        .get(index)
-                        .copied()
-                        .unwrap_or(Origin::Protocol)
-                        .into(),
-                })
-                .collect()
-        },
+        protocol_fees: order
+            .protocol_fees
+            .into_iter()
+            .map(FeePolicy::into_domain)
+            .collect(),
         created: order.created,
         valid_to: order.valid_to,
         side: order.kind.into(),
@@ -299,9 +279,10 @@ impl From<boundary::EcdsaSignature> for domain::auction::order::EcdsaSignature {
 
 /// Who a protocol fee benefits. Solver fees are added by the driver and
 /// never appear here.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Origin {
+    #[default]
     Protocol,
     Partner,
 }
@@ -328,26 +309,39 @@ impl From<Origin> for domain::fee::Origin {
 #[serde(rename_all = "camelCase")]
 pub enum FeePolicy {
     #[serde(rename_all = "camelCase")]
-    Surplus { factor: f64, max_volume_factor: f64 },
+    Surplus {
+        factor: f64,
+        max_volume_factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
     #[serde(rename_all = "camelCase")]
     PriceImprovement {
         factor: f64,
         max_volume_factor: f64,
         quote: Quote,
+        #[serde(default)]
+        origin: Origin,
     },
     #[serde(rename_all = "camelCase")]
-    Volume { factor: f64 },
+    Volume {
+        factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
 }
 
 impl FeePolicy {
-    pub fn from_domain(policy: domain::fee::Policy) -> Self {
-        match policy {
+    pub fn from_domain(fee: domain::fee::PolicyWithOrigin) -> Self {
+        let origin = fee.origin.into();
+        match fee.policy {
             domain::fee::Policy::Surplus {
                 factor,
                 max_volume_factor,
             } => Self::Surplus {
                 factor: factor.get(),
                 max_volume_factor: max_volume_factor.get(),
+                origin,
             },
             domain::fee::Policy::PriceImprovement {
                 factor,
@@ -362,39 +356,56 @@ impl FeePolicy {
                     fee: quote.fee,
                     solver: quote.solver,
                 },
+                origin,
             },
             domain::fee::Policy::Volume { factor } => Self::Volume {
                 factor: factor.get(),
+                origin,
             },
         }
     }
 
-    pub fn into_domain(self) -> domain::fee::Policy {
-        match self {
+    pub fn into_domain(self) -> domain::fee::PolicyWithOrigin {
+        let (policy, origin) = match self {
             Self::Surplus {
                 factor,
                 max_volume_factor,
-            } => domain::fee::Policy::Surplus {
-                factor: FeeFactor::try_from(factor).unwrap(),
-                max_volume_factor: FeeFactor::try_from(max_volume_factor).unwrap(),
-            },
+                origin,
+            } => (
+                domain::fee::Policy::Surplus {
+                    factor: FeeFactor::try_from(factor).unwrap(),
+                    max_volume_factor: FeeFactor::try_from(max_volume_factor).unwrap(),
+                },
+                origin,
+            ),
             Self::PriceImprovement {
                 factor,
                 max_volume_factor,
                 quote,
-            } => domain::fee::Policy::PriceImprovement {
-                factor: FeeFactor::try_from(factor).unwrap(),
-                max_volume_factor: FeeFactor::try_from(max_volume_factor).unwrap(),
-                quote: domain::fee::Quote {
-                    sell_amount: quote.sell_amount,
-                    buy_amount: quote.buy_amount,
-                    fee: quote.fee,
-                    solver: quote.solver,
+                origin,
+            } => (
+                domain::fee::Policy::PriceImprovement {
+                    factor: FeeFactor::try_from(factor).unwrap(),
+                    max_volume_factor: FeeFactor::try_from(max_volume_factor).unwrap(),
+                    quote: domain::fee::Quote {
+                        sell_amount: quote.sell_amount,
+                        buy_amount: quote.buy_amount,
+                        fee: quote.fee,
+                        solver: quote.solver,
+                    },
                 },
-            },
-            Self::Volume { factor } => domain::fee::Policy::Volume {
-                factor: FeeFactor::try_from(factor).unwrap(),
-            },
+                origin,
+            ),
+            Self::Volume { factor, origin } => (
+                domain::fee::Policy::Volume {
+                    factor: FeeFactor::try_from(factor).unwrap(),
+                },
+                origin,
+            ),
+        };
+        domain::fee::PolicyWithOrigin {
+            policy,
+            origin: origin.into(),
         }
     }
 }
@@ -494,25 +505,23 @@ mod tests {
     }
 
     #[test]
-    fn protocol_fee_origins_round_trip_by_index() {
+    fn origin_is_read_per_fee() {
         let json = order_json(serde_json::json!({
-            "protocolFeeOrigins": ["protocol", "partner"],
+            "protocolFees": [
+                {"volume": {"factor": 0.1, "origin": "protocol"}},
+                {"volume": {"factor": 0.2, "origin": "partner"}},
+            ],
         }));
         let order = to_domain(serde_json::from_value(json.clone()).unwrap());
+        assert!(matches!(
+            order.protocol_fees[0].origin,
+            domain::fee::Origin::Protocol
+        ));
         assert!(matches!(
             order.protocol_fees[1].origin,
             domain::fee::Origin::Partner
         ));
         let serialized = serde_json::to_value(from_domain(&order)).unwrap();
         assert_eq!(serialized["protocolFees"], json["protocolFees"]);
-        assert_eq!(serialized["protocolFeeOrigins"], json["protocolFeeOrigins"]);
-    }
-
-    #[test]
-    fn origins_are_omitted_when_there_are_no_fees() {
-        let json = order_json(serde_json::json!({"protocolFees": []}));
-        let order = to_domain(serde_json::from_value(json).unwrap());
-        let serialized = serde_json::to_value(from_domain(&order)).unwrap();
-        assert!(serialized.get("protocolFeeOrigins").is_none());
     }
 }

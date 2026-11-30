@@ -119,16 +119,13 @@ pub struct Order {
     /// in order. Missing means none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     protocol_fees: Vec<FeePolicy>,
-    /// Who benefits from each entry of `protocol_fees`, index-aligned. Missing
-    /// means all `protocol`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    protocol_fee_origins: Vec<Origin>,
 }
 
 /// Who benefits from a protocol fee, in the EVM driver's wire shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Origin {
+    #[default]
     Protocol,
     Partner,
 }
@@ -138,15 +135,26 @@ pub enum Origin {
 #[serde(rename_all = "camelCase")]
 pub enum FeePolicy {
     #[serde(rename_all = "camelCase")]
-    Surplus { factor: f64, max_volume_factor: f64 },
+    Surplus {
+        factor: f64,
+        max_volume_factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
     #[serde(rename_all = "camelCase")]
     PriceImprovement {
         factor: f64,
         max_volume_factor: f64,
         quote: Quote,
+        #[serde(default)]
+        origin: Origin,
     },
     #[serde(rename_all = "camelCase")]
-    Volume { factor: f64 },
+    Volume {
+        factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
 }
 
 /// The best quote the order got, which a price improvement policy measures
@@ -166,9 +174,21 @@ pub struct Quote {
 }
 
 impl FeePolicy {
+    fn origin(&self) -> Origin {
+        match self {
+            Self::Surplus { origin, .. }
+            | Self::PriceImprovement { origin, .. }
+            | Self::Volume { origin, .. } => *origin,
+        }
+    }
+
     /// The domain policy, refused when a factor lies outside `[0, 1)`: a
-    /// fee at or past the whole fill, or a negative one, is no fee.
+    /// fee at or past the whole fill, or a negative one, is no fee. Partner
+    /// fees are refused because the domain only models protocol fees.
     fn into_domain(self) -> Result<protocol_fee::FeePolicy, Error> {
+        if self.origin() == Origin::Partner {
+            return Err(Error::PartnerFeeUnsupported);
+        }
         let factor = |factor: f64| {
             (0.0..1.0)
                 .contains(&factor)
@@ -179,6 +199,7 @@ impl FeePolicy {
             Self::Surplus {
                 factor: surplus,
                 max_volume_factor,
+                ..
             } => protocol_fee::FeePolicy::Surplus {
                 factor: factor(surplus)?,
                 max_volume_factor: factor(max_volume_factor)?,
@@ -187,6 +208,7 @@ impl FeePolicy {
                 factor: improvement,
                 max_volume_factor,
                 quote,
+                ..
             } => protocol_fee::FeePolicy::PriceImprovement {
                 factor: factor(improvement)?,
                 max_volume_factor: factor(max_volume_factor)?,
@@ -197,7 +219,7 @@ impl FeePolicy {
                     solver: chain_types::solana::Pubkey(quote.solver.to_bytes()),
                 },
             },
-            Self::Volume { factor: volume } => protocol_fee::FeePolicy::Volume {
+            Self::Volume { factor: volume, .. } => protocol_fee::FeePolicy::Volume {
                 factor: factor(volume)?,
             },
         })
@@ -236,8 +258,8 @@ pub enum Error {
     InvalidCreation,
     #[error("a fee policy factor is outside [0, 1)")]
     InvalidFeePolicy,
-    #[error("protocol fee origins do not match protocol fees")]
-    InvalidProtocolFeeOrigins,
+    #[error("partner fees are not supported on Solana")]
+    PartnerFeeUnsupported,
 }
 
 impl From<domain::auction::InvalidAuctionId> for Error {
@@ -256,11 +278,6 @@ impl SolveRequest {
             if let Some(bytes) = &order.creation {
                 let creation = bincode::deserialize(bytes).map_err(|_| Error::InvalidCreation)?;
                 creations.insert(order.uid, creation);
-            }
-            if !order.protocol_fee_origins.is_empty()
-                && order.protocol_fee_origins.len() != order.protocol_fees.len()
-            {
-                return Err(Error::InvalidProtocolFeeOrigins);
             }
             if !order.protocol_fees.is_empty() {
                 let policies = order
@@ -317,7 +334,6 @@ mod tests {
             creation: Some(vec![1, 2, 3]),
             sell_balance: Some(500),
             protocol_fees: Vec::new(),
-            protocol_fee_origins: Vec::new(),
         }
     }
 
@@ -378,23 +394,30 @@ mod tests {
     }
 
     #[test]
-    fn origins_must_match_protocol_fees_by_index() {
-        let mut request = request_with_policies(serde_json::json!([
+    fn fee_origin_is_read_per_policy() {
+        let request = request_with_policies(serde_json::json!([
             {"volume": {"factor": 0.001}},
-            {"volume": {"factor": 0.002}},
+            {"volume": {"factor": 0.002, "origin": "protocol"}},
         ]));
-        request.orders[0].protocol_fee_origins = vec![Origin::Protocol];
+        let auction = request.into_domain().unwrap();
+        assert_eq!(
+            auction.fee_policies[&OrderUid([0x11; 32])],
+            vec![
+                protocol_fee::FeePolicy::Volume { factor: 0.001 },
+                protocol_fee::FeePolicy::Volume { factor: 0.002 },
+            ]
+        );
+    }
+
+    #[test]
+    fn partner_fees_are_rejected() {
+        let request = request_with_policies(serde_json::json!([
+            {"volume": {"factor": 0.001, "origin": "partner"}},
+        ]));
         assert!(matches!(
             request.into_domain(),
-            Err(Error::InvalidProtocolFeeOrigins)
+            Err(Error::PartnerFeeUnsupported)
         ));
-
-        let mut request = request_with_policies(serde_json::json!([
-            {"volume": {"factor": 0.001}},
-            {"volume": {"factor": 0.002}},
-        ]));
-        request.orders[0].protocol_fee_origins = vec![Origin::Protocol, Origin::Partner];
-        assert!(request.into_domain().is_ok());
     }
 
     #[test]

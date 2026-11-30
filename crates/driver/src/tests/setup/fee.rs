@@ -5,9 +5,10 @@ use {
     serde_with::serde_as,
 };
 
-/// Who a fee benefits, as sent in `protocolFeeOrigins`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Who a fee benefits, sent as `origin` on each protocol fee.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Origin {
+    #[default]
     Protocol,
     Partner,
 }
@@ -55,7 +56,7 @@ pub enum Policy {
 }
 
 impl Policy {
-    pub fn to_json_value(&self) -> serde_json::Value {
+    pub fn to_json_value(&self, origin: Origin) -> serde_json::Value {
         match self {
             Policy::Surplus {
                 factor,
@@ -63,7 +64,8 @@ impl Policy {
             } => json!({
                 "surplus": {
                     "factor": factor,
-                    "maxVolumeFactor": max_volume_factor
+                    "maxVolumeFactor": max_volume_factor,
+                    "origin": origin.as_str(),
                 }
             }),
             Policy::PriceImprovement {
@@ -79,12 +81,14 @@ impl Policy {
                         "buyAmount": quote.buy.to_string(),
                         "fee": quote.network_fee.to_string(),
                         "solver": quote.solver,
-                    }
+                    },
+                    "origin": origin.as_str(),
                 }
             }),
             Policy::Volume { factor } => json!({
                 "volume": {
-                    "factor": factor
+                    "factor": factor,
+                    "origin": origin.as_str(),
                 }
             }),
         }

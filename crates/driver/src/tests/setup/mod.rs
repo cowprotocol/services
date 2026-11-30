@@ -142,8 +142,8 @@ pub struct Order {
     /// order? True by default.
     pub funded: bool,
     pub fee_policy: Vec<fee::Policy>,
-    /// Sent as `protocolFeeOrigins` when non-empty. Left empty, the field is
-    /// omitted, so the driver must treat every fee as protocol.
+    /// Origin of each entry in `fee_policy`, matched by index. Missing entries
+    /// are sent as `protocol`.
     pub fee_origins: Vec<fee::Origin>,
     pub owner: eth::Address,
     pub receiver: eth::Receiver,

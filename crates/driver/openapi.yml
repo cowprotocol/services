@@ -380,15 +380,6 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/FeePolicy"
-        protocolFeeOrigins:
-          description: |-
-            Who benefits from each entry of `protocolFees`, index-aligned: the
-            entry at index `i` of both lists describes the same fee. Missing or
-            empty means every entry is `protocol`. The solver's own fee is not
-            part of this list.
-          type: array
-          items:
-            $ref: "#/components/schemas/FeeOrigin"
         quote:
           allOf:
             - description: A winning quote.
@@ -726,8 +717,8 @@ components:
           $ref: "#/components/schemas/Calldata"
     FeeOrigin:
       description: >
-        Who a protocol fee benefits. The solver's own fee is not part of this
-        list.
+        Who a protocol fee benefits. Missing means `protocol`. The solver's own
+        fee is not part of the API.
       type: string
       enum:
         - protocol
@@ -763,6 +754,8 @@ components:
             the solver after settling the order
           type: number
           example: 0.5
+        origin:
+          $ref: "#/components/schemas/FeeOrigin"
     PriceImprovement:
       description: >
         A cut from the price improvement over the best quote is taken as a
@@ -785,6 +778,8 @@ components:
           example: 0.5
         quote:
           $ref: "#/components/schemas/Quote"
+        origin:
+          $ref: "#/components/schemas/FeeOrigin"
     VolumeFee:
       type: object
       properties:
@@ -798,6 +793,8 @@ components:
             from the solver after settling the order.
           type: number
           example: 0.5
+        origin:
+          $ref: "#/components/schemas/FeeOrigin"
     Quote:
       type: object
       properties:

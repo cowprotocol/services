@@ -90,14 +90,12 @@ pub struct Order {
     /// An empty list is omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protocol_fees: Vec<FeePolicy>,
-    /// Who each entry in `protocol_fees` benefits, matched by index.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub protocol_fee_origins: Vec<Origin>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Origin {
+    #[default]
     Protocol,
     Partner,
 }
@@ -107,15 +105,26 @@ pub enum Origin {
 #[serde(rename_all = "camelCase")]
 pub enum FeePolicy {
     #[serde(rename_all = "camelCase")]
-    Surplus { factor: f64, max_volume_factor: f64 },
+    Surplus {
+        factor: f64,
+        max_volume_factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
     #[serde(rename_all = "camelCase")]
     PriceImprovement {
         factor: f64,
         max_volume_factor: f64,
         quote: Quote,
+        #[serde(default)]
+        origin: Origin,
     },
     #[serde(rename_all = "camelCase")]
-    Volume { factor: f64 },
+    Volume {
+        factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
 }
 
 /// The quote a price improvement policy measures the fill against.
@@ -135,6 +144,9 @@ pub struct Quote {
 
 impl From<&fee::FeePolicy> for FeePolicy {
     fn from(policy: &fee::FeePolicy) -> Self {
+        // Solana orders carry no partner fee (see `max-partner-fee` in config.rs),
+        // so every fee is protocol.
+        let origin = Origin::Protocol;
         match *policy {
             fee::FeePolicy::Surplus {
                 factor,
@@ -142,6 +154,7 @@ impl From<&fee::FeePolicy> for FeePolicy {
             } => Self::Surplus {
                 factor,
                 max_volume_factor,
+                origin,
             },
             fee::FeePolicy::PriceImprovement {
                 factor,
@@ -156,8 +169,9 @@ impl From<&fee::FeePolicy> for FeePolicy {
                     fee: quote.fee,
                     solver: quote.solver,
                 },
+                origin,
             },
-            fee::FeePolicy::Volume { factor } => Self::Volume { factor },
+            fee::FeePolicy::Volume { factor } => Self::Volume { factor, origin },
         }
     }
 }
@@ -194,13 +208,6 @@ impl From<&auction::Order> for Order {
             creation: order.creation.clone(),
             sell_balance: order.sell_balance,
             protocol_fees: order.protocol_fees.iter().map(FeePolicy::from).collect(),
-            // Solana orders carry no partner fee (see `max-partner-fee` in config.rs),
-            // so every origin is protocol.
-            protocol_fee_origins: order
-                .protocol_fees
-                .iter()
-                .map(|_| Origin::Protocol)
-                .collect(),
         }
     }
 }
@@ -398,7 +405,7 @@ mod tests {
         assert_eq!(
             json["orders"][0]["protocolFees"],
             serde_json::json!([
-                {"surplus": {"factor": 0.5, "maxVolumeFactor": 0.01}},
+                {"surplus": {"factor": 0.5, "maxVolumeFactor": 0.01, "origin": "protocol"}},
                 {"priceImprovement": {
                     "factor": 0.5,
                     "maxVolumeFactor": 0.01,
@@ -408,13 +415,10 @@ mod tests {
                         "fee": "0",
                         "solver": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
                     },
+                    "origin": "protocol",
                 }},
-                {"volume": {"factor": 0.001}},
+                {"volume": {"factor": 0.001, "origin": "protocol"}},
             ])
-        );
-        assert_eq!(
-            json["orders"][0]["protocolFeeOrigins"],
-            serde_json::json!(["protocol", "protocol", "protocol"])
         );
         assert_eq!(
             serde_json::from_value::<SolveRequest>(json).unwrap(),
