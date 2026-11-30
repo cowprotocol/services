@@ -3943,9 +3943,9 @@ dependencies = [
 
 [[package]]
 name = "cow-settlement-client"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81b83bbfd21e6a8716eed752352c0c8bb32a97603e0250ad3e8a93ec724acbf9"
+checksum = "39ea20b2ad18c530331d552090b999091ef87ed419443efe2b74f9404afc2afe"
 dependencies = [
  "cow-settlement-interface",
  "solana-program-error",
@@ -3953,9 +3953,9 @@ dependencies = [
 
 [[package]]
 name = "cow-settlement-interface"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5999b1de9fd9a3187937ecfc57d65c094737b3c1411bd5c3940a95906f6a34d1"
+checksum = "9daa6771e2ed47652816424b2d25c9dfa880656520024d22cabaf7e96787bb4c"
 dependencies = [
  "arrayref",
  "const-crypto",
@@ -4297,7 +4297,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab67060fc6b8ef687992d439ca0fa36e7ed17e9a0b16b25b601e8757df720de"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.118",
 ]
 
 [[package]]
