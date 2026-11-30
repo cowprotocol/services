@@ -1167,7 +1167,13 @@ fn create_and_settle_txs() -> [solana_sdk::transaction::VersionedTransaction; 2]
             v0::Message::try_compile(&pubkey(9), &instructions, &[], blockhash).unwrap(),
         ),
         VersionedMessage::V1(
-            v1::Message::try_compile(&pubkey(9), &instructions, blockhash).unwrap(),
+            v1::Message::try_compile_with_config(
+                &pubkey(9),
+                &instructions,
+                blockhash,
+                v1::TransactionConfig::empty(),
+            )
+            .unwrap(),
         ),
     ]
     .map(|message| solana_sdk::transaction::VersionedTransaction {

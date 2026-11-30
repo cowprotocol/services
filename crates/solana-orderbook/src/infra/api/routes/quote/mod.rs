@@ -25,7 +25,7 @@ use {
     serde::Serialize,
     serde_with::{DisplayFromStr, serde_as},
     solana_sdk::{
-        account::{Account, from_account},
+        account::Account,
         pubkey::Pubkey,
         rent::Rent,
         signature::Keypair,
@@ -899,7 +899,7 @@ fn recipient_receives(
 fn read_ata_rent(accounts: &HashMap<Pubkey, Account>, mint: &Pubkey) -> u64 {
     let rent = accounts
         .get(&sysvar::rent::ID)
-        .and_then(from_account::<Rent, _>)
+        .and_then(|account| account.deserialize_data::<Rent>().ok())
         .unwrap_or_default();
     accounts
         .get(mint)
@@ -1033,7 +1033,7 @@ mod tests {
         super::*,
         chain_types::solana::{IntentHash, Pubkey as ChainPubkey},
         cow_solana_rpc::{Mocks, RpcRequest, SolanaRPC},
-        solana_sdk::{account::create_account_for_test, program_pack::Pack},
+        solana_sdk::program_pack::Pack,
         solana_testlib::{
             account_json,
             classic_mint,
@@ -1047,6 +1047,11 @@ mod tests {
     /// The mainnet rent since SIMD-0437, under the SDK's default.
     fn mainnet_rent() -> Rent {
         Rent::with_lamports_per_byte(5080)
+    }
+
+    /// The Rent sysvar account holding [`mainnet_rent`].
+    fn rent_account() -> Account {
+        Account::new_data(1, &mainnet_rent(), &sysvar::ID).unwrap()
     }
 
     fn request(from: Pubkey, buy_token: Pubkey, receiver: Option<Pubkey>) -> dto::Request {
@@ -1741,7 +1746,7 @@ mod tests {
     #[test]
     fn the_read_prices_the_account_by_its_mint_at_the_rent_sysvar() {
         let mint = Pubkey::new_unique();
-        let rent = create_account_for_test(&mainnet_rent());
+        let rent = rent_account();
         let read =
             |entries: Vec<(Pubkey, Account)>| read_ata_rent(&entries.into_iter().collect(), &mint);
         assert_eq!(
@@ -1818,7 +1823,7 @@ mod tests {
         let token_account = token_account_json(&mint, &owner);
         let classic = account_json(&classic_mint(6));
         let token_2022 = account_json(&token_2022_mint(&[], |_| {}));
-        let rent = account_json(&create_account_for_test(&mainnet_rent()));
+        let rent = account_json(&rent_account());
         let null = serde_json::Value::Null;
         for (receiver, accounts, program, cost) in [
             (
@@ -2003,7 +2008,7 @@ mod tests {
         let request = request(Pubkey::default(), Pubkey::new_unique(), None);
         let sponsoring = sponsoring(multiple_accounts_json([
             account_json(&classic_mint(6)),
-            account_json(&create_account_for_test(&mainnet_rent())),
+            account_json(&rent_account()),
         ]));
         assert_eq!(
             buy_account_rent(
@@ -2055,7 +2060,7 @@ mod tests {
             serde_json::Value::Null,
             token_account_json(&request.buy_token, &request.from),
             account_json(&classic_mint(6)),
-            account_json(&create_account_for_test(&mainnet_rent())),
+            account_json(&rent_account()),
         ]));
         let failing = sponsoring(serde_json::json!("not an account list"));
         for (sponsoring, program) in [

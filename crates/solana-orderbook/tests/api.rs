@@ -689,9 +689,12 @@ async fn quote_prices_the_missing_buy_token_account_by_its_mint() {
             mint.init_extension::<TransferFeeConfig>(true).unwrap();
         });
     // The mainnet rent since SIMD-0437, under the SDK's default.
-    let rent = solana_sdk::account::create_account_for_test(
+    let rent = solana_sdk::account::Account::new_data(
+        1,
         &solana_sdk::rent::Rent::with_lamports_per_byte(5080),
-    );
+        &solana_sdk::sysvar::ID,
+    )
+    .unwrap();
     for (buy_mint, cost) in [
         (mint_account(spl_token_interface::ID), 1_488_440_u64),
         (mint_account(spl_token_2022_interface::ID), 1_513_840),
