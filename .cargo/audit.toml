@@ -22,9 +22,9 @@ ignore = [
   # Compiled, but no patched version is reachable yet.
 
   # crypto-bigint 0.5 - Timing variability in constant-time operations
-  # (RUSTSEC-2026-0387). Pulled in through `k256` 0.13, which alloy and
-  # the Solana secp256k1 crates still require. The fix (0.7.6) needs
-  # `k256` 0.14; drop this once they move to it.
+  # (RUSTSEC-2026-0387). Pulled in through `k256` 0.13, which alloy
+  # requires. The fix (0.7.6) needs `k256` 0.14. Drop this once alloy
+  # moves to it.
   "RUSTSEC-2026-0387",
 
   # libsqlite3-sys - `libsqlite3-sys` via C SQLite CVE-2026-119375 (RUSTSEC-2026-0459).
