@@ -129,11 +129,11 @@ simulator = { path = "crates/simulator" }
 solana-account-decoder-client-types = "4"
 solana-commitment-config = "3"
 solana-compute-budget-interface = "3"
-solana-fee-structure = "3"
+solana-fee-structure = "4"
 solana-pubkey = "4"
-solana-rpc-client = "4.2.2"
+solana-rpc-client = "4.4.2"
 solana-rpc-client-api = "4"
-solana-sdk = "4"
+solana-sdk = "5"
 solana-system-interface = "3"
 solana-testlib = { path = "crates/solana-testlib" }
 solana-token = { path = "crates/solana-token" }
@@ -169,7 +169,7 @@ tracing-opentelemetry = "0.34.0"
 tracing-serde = "0.2"
 tracing-subscriber = { version = "0.3.22", features = ["json"] }
 url = "2.5.9"
-wincode = "0.5.5"
+wincode = "0.6.3"
 winner-selection = { path = "crates/winner-selection" }
 yellowstone-grpc-client = "13.4.0"
 yellowstone-grpc-proto = { version = "12.4.0", default-features = false }
@@ -179,6 +179,16 @@ clippy.cast_possible_wrap = "deny"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+[patch.crates-io]
+cow-settlement-client = {
+  git = "https://github.com/cowprotocol/solana-programs.git",
+  branch = "relax-interface-solana-address-cap"
+}
+cow-settlement-interface = {
+  git = "https://github.com/cowprotocol/solana-programs.git",
+  branch = "relax-interface-solana-address-cap"
+}
 
 [profile.dev]
 debug = "line-tables-only"

@@ -688,7 +688,7 @@ mod tests {
                 crate::tests::token_account_json([0x99; 32]),
                 null,
                 null,
-                account_json(&Account::new(890_880, 0, &solana_system_interface::program::ID)),
+                account_json(&Account::empty(890_880, &solana_system_interface::program::ID)),
                 funded_sell_account(),
                 crate::tests::mint_account_json(6),
                 crate::tests::mint_account_json(6),
@@ -891,8 +891,13 @@ mod tests {
             partially_fillable,
             ..order([0x01; 32], true)
         };
-        let funded =
-            |lamports, len| Account::new(lamports, len, &solana_system_interface::program::ID);
+        let funded = |lamports, len| {
+            Account::new_with_data(
+                lamports,
+                vec![0; len],
+                &solana_system_interface::program::ID,
+            )
+        };
         let cases = [
             (None, native(floor, false), true),
             (None, native(floor - 1, false), false),
