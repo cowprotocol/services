@@ -1434,7 +1434,7 @@ mod tests {
         );
         let size = wire_size(&transaction);
         assert!((1233..=4096).contains(&size), "{size} bytes");
-        assert!(transaction.verify_with_results().into_iter().all(|ok| ok));
+        transaction.verify_and_hash_message().unwrap();
         let bytes = wincode::serialize(&transaction).unwrap();
         assert_eq!(
             wincode::deserialize::<VersionedTransaction>(&bytes).unwrap(),
