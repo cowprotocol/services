@@ -14,12 +14,23 @@ const fn default_fast_path_quote_validity() -> Duration {
 }
 
 /// Reference to an external solver used for price estimation during quoting.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[cfg_attr(any(test, feature = "test-util"), derive(serde::Serialize))]
 #[serde(rename_all = "kebab-case")]
 pub struct ExternalSolver {
     pub name: String,
     pub url: Url,
+}
+
+/// Prints only the host of `url`, because the rest of the URL can hold
+/// credentials.
+impl std::fmt::Debug for ExternalSolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalSolver")
+            .field("name", &self.name)
+            .field("url", &self.url.host_str().unwrap_or_default())
+            .finish()
+    }
 }
 
 /// Configuration for the order quoting / creation process.

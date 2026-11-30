@@ -7,7 +7,7 @@ use {
 };
 
 /// External solver driver configuration
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Solver {
     /// Human-readable solver name (used in logs and metrics).
@@ -42,9 +42,24 @@ impl Solver {
     }
 }
 
+/// Prints only the host of `url`, because the rest of the URL can hold
+/// credentials.
+impl fmt::Debug for Solver {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Solver")
+            .field("name", &self.name)
+            .field("url", &self.url.host_str().unwrap_or_default())
+            .field("submission_account", &self.submission_account)
+            .field("supports_auction_deltas", &self.supports_auction_deltas)
+            .field("supports_compression", &self.supports_compression)
+            .finish()
+    }
+}
+
 impl Display for Solver {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}({})", self.name, self.url)
+        let host = self.url.host_str().unwrap_or_default();
+        write!(f, "{}({host})", self.name)
     }
 }
 
@@ -94,6 +109,35 @@ impl Solver {
 #[cfg(test)]
 mod test {
     use {super::*, alloy_primitives::address};
+
+    #[test]
+    fn urls_print_only_the_host() {
+        use crate::{native_price_estimators::NativePriceEstimator, order_quoting};
+
+        let url: Url = "https://user:SECRET@node.example/v2/SECRET?k=SECRET"
+            .parse()
+            .unwrap();
+        let solver = Solver::new("s".into(), url.clone(), Account::Address(Address::ZERO));
+        let quoting = order_quoting::ExternalSolver {
+            name: "s".into(),
+            url: url.clone(),
+        };
+        let native = NativePriceEstimator::driver("s".into(), url);
+        let NativePriceEstimator::Driver(native_solver) = &native else {
+            unreachable!()
+        };
+
+        for printed in [
+            format!("{solver:?}"),
+            format!("{solver}"),
+            format!("{quoting:?}"),
+            format!("{native_solver:?}"),
+            format!("{native}"),
+        ] {
+            assert!(printed.contains("node.example"), "{printed}");
+            assert!(!printed.contains("SECRET"), "{printed}");
+        }
+    }
 
     #[test]
     fn parse_driver_submission_account_address() {

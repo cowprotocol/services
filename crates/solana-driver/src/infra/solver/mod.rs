@@ -143,7 +143,10 @@ impl Solver {
             .timeout(timeout)
             .body(body);
 
-        tracing::debug!(url = %solve_url, "sending solve request");
+        tracing::debug!(
+            host = solve_url.host_str().unwrap_or_default(),
+            "sending solve request"
+        );
 
         let response = request.send().await?;
         let status = response.status();

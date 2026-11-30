@@ -89,7 +89,7 @@ impl Driver {
         };
         tracing::info!(
             ?name,
-            ?url,
+            host = url.host_str().unwrap_or_default(),
             ?submission_address,
             ?extensions,
             "creating solver"
@@ -190,7 +190,7 @@ impl Driver {
             "solver request",
         );
 
-        let request = self.client.post(url.clone()).headers(tracing_headers());
+        let request = self.client.post(url).headers(tracing_headers());
         let mut request = payload.inject(request);
 
         if let Some(request_id) = observe::tracing::distributed::request_id::from_current_span() {
@@ -204,7 +204,7 @@ impl Driver {
             .context("body")?;
         let text = String::from_utf8_lossy(&body);
         tracing::trace!(%status, body=%text, "solver response");
-        let context = || format!("url {url}, body {text:?}");
+        let context = || format!("driver {}, path /{path}, body {text:?}", self.name);
         if status != StatusCode::OK.as_u16() {
             return Err(anyhow!("bad status {status}, {}", context()));
         }

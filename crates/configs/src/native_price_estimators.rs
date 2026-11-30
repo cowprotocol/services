@@ -75,12 +75,23 @@ impl Display for NativePriceEstimators {
 }
 
 /// Reference to an external solver by name and URL.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Deserialize)]
 #[cfg_attr(any(test, feature = "test-util"), derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct ExternalSolver {
     pub name: String,
     pub url: Url,
+}
+
+/// Prints only the host of `url`, because the rest of the URL can hold
+/// credentials.
+impl fmt::Debug for ExternalSolver {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalSolver")
+            .field("name", &self.name)
+            .field("url", &self.url.host_str().unwrap_or_default())
+            .finish()
+    }
 }
 
 /// A single native-price estimation backend.
@@ -111,7 +122,10 @@ impl NativePriceEstimator {
 impl Display for NativePriceEstimator {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
-            NativePriceEstimator::Driver(s) => write!(f, "Driver|{}|{}", s.name, s.url),
+            NativePriceEstimator::Driver(s) => {
+                let host = s.url.host_str().unwrap_or_default();
+                write!(f, "Driver|{}|{host}", s.name)
+            }
             NativePriceEstimator::Forwarder { url } => write!(f, "Forwarder|{}", url),
             NativePriceEstimator::OneInchSpotPriceApi => write!(f, "OneInchSpotPriceApi"),
             NativePriceEstimator::CoinGecko => write!(f, "CoinGecko"),
