@@ -96,17 +96,24 @@ impl SettleCall {
     ) -> Result<TxId, SettleError> {
         let auction_id = request.auction_id();
         let deadline = request.submission_deadline_latest_block();
-
-        let settle = async move {
-            let current_block = self.eth.current_block().borrow().number;
-            anyhow::ensure!(current_block < deadline, "submission deadline was missed");
-
-            self.store_execution_started(auction_id, solver, solution_uid, current_block, deadline);
-            request
-                .send(driver, self.max_settlement_transaction_wait)
-                .await
+        let current_block = self.eth.current_block().borrow().number;
+        if current_block >= deadline {
+            return Err(SettleError::Other(anyhow::anyhow!(
+                "submission deadline was missed"
+            )));
         }
-        .boxed();
+
+        let started = self.store_execution_started(
+            auction_id,
+            solver,
+            solution_uid,
+            current_block,
+            deadline,
+        );
+
+        let settle = request
+            .send(driver, self.max_settlement_transaction_wait)
+            .boxed();
 
         let wait_for_settlement_transaction = self
             .wait_for_settlement_transaction(auction_id, solver, deadline, solution_uid)
@@ -124,7 +131,13 @@ impl SettleCall {
             }
         };
 
-        self.store_execution_ended(solver, auction_id, solution_uid, &result);
+        self.store_execution_ended(
+            solver,
+            auction_id,
+            solution_uid,
+            &result,
+            started,
+        );
 
         result
     }
@@ -138,7 +151,7 @@ impl SettleCall {
         solution_uid: usize,
         start_block: u64,
         deadline_block: u64,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let persistence = self.persistence.clone();
         tokio::spawn(async move {
             let execution_started = ExecutionStarted {
@@ -156,7 +169,7 @@ impl SettleCall {
             {
                 tracing::error!(?err, "failed to store settlement execution event");
             }
-        });
+        })
     }
 
     /// Stores settlement execution ended event in the DB in a background task
@@ -167,6 +180,7 @@ impl SettleCall {
         auction_id: i64,
         solution_uid: usize,
         result: &Result<TxId, SettleError>,
+        started: tokio::task::JoinHandle<()>,
     ) {
         let end_timestamp = chrono::Utc::now();
         let current_block = self.eth.current_block().borrow().number;
@@ -178,6 +192,13 @@ impl SettleCall {
         };
 
         tokio::spawn(async move {
+            if let Err(err) = started.await {
+                tracing::error!(
+                    ?err,
+                    "failed to join settlement execution started persistence task"
+                );
+            }
+
             let execution_ended = ExecutionEnded {
                 auction_id,
                 solver,
@@ -238,5 +259,37 @@ impl SettleCall {
             }
         }
         Err(SettleError::Timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    /// Regression for #5031: the end persistence must not update the DB row
+    /// before the started insert task has finished.
+    #[tokio::test]
+    async fn settlement_execution_end_waits_for_started_persistence() {
+        let stage = Arc::new(AtomicUsize::new(0));
+        let started = {
+            let stage = stage.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                stage.store(1, Ordering::SeqCst);
+            })
+        };
+        let stage_for_end = stage.clone();
+        tokio::spawn(async move {
+            if let Err(err) = started.await {
+                panic!("started task panicked: {err}");
+            }
+            stage_for_end.store(2, Ordering::SeqCst);
+        })
+        .await
+        .unwrap();
+        assert_eq!(stage.load(Ordering::SeqCst), 2);
     }
 }

@@ -1077,4 +1077,88 @@ mod tests {
              {after_failed_submission:?}"
         );
     }
+
+    /// If the execution end write races ahead of the start insert, the UPDATE
+    /// is a no-op and the row keeps `outcome = NULL`, so `fetch_in_flight_orders`
+    /// still treats the order as in-flight until the auction deadline.
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_out_of_order_settlement_execution_end_leaves_orders_in_flight() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        let order_uid = ByteArray([2; 56]);
+        let solutions = vec![Solution {
+            uid: 2,
+            id: 1.into(),
+            orders: vec![Order {
+                uid: order_uid,
+                ..Default::default()
+            }],
+            is_winner: true,
+            ..Default::default()
+        }];
+        crate::auction::save(
+            &mut db,
+            crate::auction::Auction {
+                id: 1,
+                block: 5,
+                deadline: 10,
+                order_uids: Default::default(),
+                price_tokens: Default::default(),
+                price_values: Default::default(),
+                surplus_capturing_jit_order_owners: Default::default(),
+                penalty_caps_native: None,
+                fast_path_quote_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        save(&mut db, 1, &solutions).await.unwrap();
+
+        let auction_id = 1;
+        let solution_uid = 2;
+        let solver: Address = Default::default();
+
+        settlement_executions::update(
+            &mut db,
+            auction_id,
+            solver,
+            solution_uid,
+            chrono::Utc::now(),
+            6,
+            "driver failed: FailedToSubmit".to_string(),
+        )
+        .await
+        .unwrap();
+        settlement_executions::insert(
+            &mut db,
+            auction_id,
+            solver,
+            solution_uid,
+            chrono::Utc::now(),
+            5,
+            10,
+        )
+        .await
+        .unwrap();
+
+        let still_in_flight = fetch_in_flight_orders(&mut db, 5).await.unwrap();
+        assert_eq!(still_in_flight, vec![order_uid]);
+
+        settlement_executions::update(
+            &mut db,
+            auction_id,
+            solver,
+            solution_uid,
+            chrono::Utc::now(),
+            6,
+            "driver failed: FailedToSubmit".to_string(),
+        )
+        .await
+        .unwrap();
+        let released = fetch_in_flight_orders(&mut db, 5).await.unwrap();
+        assert!(released.is_empty());
+    }
 }
