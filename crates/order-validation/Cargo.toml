@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 alloy-contract = { workspace = true }
 alloy-primitives = { workspace = true }
-banned-users = { workspace = true }
+banned-users = { workspace = true, features = ["alloy"] }
 contracts = { workspace = true }
 ethrpc = { workspace = true }
 
