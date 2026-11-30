@@ -25,6 +25,7 @@ use {
         },
     },
     solana_sdk::{
+        message::VersionedMessage,
         program_pack::Pack,
         pubkey::Pubkey,
         rent::Rent,
@@ -377,7 +378,7 @@ fn response_ids(body: &serde_json::Value) -> Vec<u64> {
 fn sponsored_solve_request() -> serde_json::Value {
     let mut request = solve_request();
     request["orders"][0]["creation"] = base64::engine::general_purpose::STANDARD
-        .encode(bincode::serialize(&VersionedTransaction::default()).unwrap())
+        .encode(wincode::serialize(&VersionedTransaction::default()).unwrap())
         .into();
     request
 }
@@ -476,6 +477,7 @@ async fn solve_returns_converted_solutions() {
                 (uid()): {
                     "executedSell": "1000",
                     "executedBuy": "2000",
+                    "fee": "0",
                 }
             }
         }]
@@ -910,6 +912,7 @@ async fn solve_keeps_the_first_of_duplicate_solution_ids() {
                 (uid()): {
                     "executedSell": "1000",
                     "executedBuy": "2000",
+                    "fee": "0",
                 }
             }
         }]
@@ -1036,7 +1039,8 @@ fn solve_request_priced_for_a_cut_of(atoms: u64) -> serde_json::Value {
 /// The auction order sells 1000 for at least 2000. The cut is 100 atoms and
 /// the fee 500 bps, so the engine is asked for 2211, the 2100 moved limit
 /// tightened by the fee, with no account flagged, and its route paying 3000
-/// is reported at 2750: 3000 less the 150 fee and the cut.
+/// is reported at 2750: 3000 less the 150 fee and the cut, which add up to
+/// the reported fee.
 #[tokio::test]
 async fn solve_cuts_the_execution_cost_and_the_fee_from_the_fill() {
     let (engine, requests) = spawn_recording_solver_engine(engine_response(&[(1, "3000")])).await;
@@ -1047,6 +1051,7 @@ async fn solve_cuts_the_execution_cost_and_the_fee_from_the_fill() {
     let amounts = &body["solutions"][0]["orders"][uid()];
     assert_eq!(amounts["executedSell"], "1000");
     assert_eq!(amounts["executedBuy"], "2750");
+    assert_eq!(amounts["fee"], "250");
 
     let request = requests.lock().unwrap().take().unwrap();
     assert_eq!(request["orders"][0]["buyAmount"], "2211");
@@ -1194,7 +1199,8 @@ fn solve_request_with_policies(
 /// is asked for 2213: 2002 is the least leg the protocol fee leaves at 2000,
 /// the cut moves it to 2102 and the solver fee tightens that. Its route
 /// paying 3000 is reported at 2748: 3000 less the 150 solver fee, the cut,
-/// and the 2 protocol fee of what is left. The engine sees no policy.
+/// and the 2 protocol fee of what is left, which add up to the reported fee.
+/// The engine sees no policy.
 #[tokio::test]
 async fn solve_takes_the_protocol_fee_after_the_cut_and_the_solver_fee() {
     let (engine, requests) = spawn_recording_solver_engine(engine_response(&[(1, "3000")])).await;
@@ -1209,6 +1215,7 @@ async fn solve_takes_the_protocol_fee_after_the_cut_and_the_solver_fee() {
     let amounts = &body["solutions"][0]["orders"][uid()];
     assert_eq!(amounts["executedSell"], "1000");
     assert_eq!(amounts["executedBuy"], "2748");
+    assert_eq!(amounts["fee"], "252");
 
     let request = requests.lock().unwrap().take().unwrap();
     assert_eq!(request["orders"][0]["buyAmount"], "2213");
@@ -1619,7 +1626,7 @@ async fn quote_with_an_owner_answers_the_settlement_transaction() {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(json["transaction"].as_str().unwrap())
         .unwrap();
-    let transaction: VersionedTransaction = bincode::deserialize(&bytes).unwrap();
+    let transaction: VersionedTransaction = wincode::deserialize(&bytes).unwrap();
     let keys = transaction.message.static_account_keys();
     assert_eq!(transaction.message.header().num_required_signatures, 1);
     assert_eq!(keys[0], account);
@@ -1636,4 +1643,42 @@ async fn quote_with_an_owner_answers_the_settlement_transaction() {
     let pda = find_order_pda(&program_id(), &order.intent().unwrap().uid()).0;
     assert!(keys.contains(&pda));
     assert!(keys.contains(&order.sell_token_account()));
+}
+
+/// The settlement declares the compute unit ceiling over the engine's
+/// estimate, while the network fee stays priced at the estimate: 2_000
+/// lamports plus the 5_000 signature fee.
+#[tokio::test]
+async fn quote_settlement_declares_the_compute_unit_ceiling() {
+    let mut solution = quote_solution("1000");
+    solution["solutions"][0]["cuEstimate"] = serde_json::json!(200_000);
+    let engine = spawn_mock_solver_engine(solution).await;
+    let (solver, _) = solver_with_keypair(engine).await;
+    let mut mocks = Mocks::new();
+    mocks.insert(
+        RpcRequest::GetRecentPrioritizationFees,
+        serde_json::json!([{ "slot": 1, "prioritizationFee": 10_000 }]),
+    );
+    let addr = spawn_server_with_mocks(vec![solver], mocks).await;
+    let mut request = quote_request("sell", "1000");
+    request["owner"] = serde_json::json!(pubkey(0x66).to_string());
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/mock/quote"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let json: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(json["networkFee"], "7000");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(json["transaction"].as_str().unwrap())
+        .unwrap();
+    let transaction: VersionedTransaction = wincode::deserialize(&bytes).unwrap();
+    let VersionedMessage::V1(message) = transaction.message else {
+        panic!("quote settlements are v1 messages");
+    };
+    assert_eq!(message.config.compute_unit_limit, Some(1_400_000));
 }

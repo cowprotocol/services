@@ -1140,6 +1140,7 @@ mod tests {
             executed_buy,
             solver_fee: 0,
             protocol_fee,
+            execution_cost: 0,
         }
     }
 
@@ -1236,7 +1237,7 @@ mod tests {
             FinalizeSettleInput::parse(&finalize.data, &finalize_accounts).unwrap();
 
         let state_pda = find_state_pda(&program_id).0;
-        assert_ne!(state_pda, cow_settlement_interface::pda::state::STATE_PDA);
+        assert_ne!(state_pda, find_state_pda(&cow_settlement_interface::ID).0);
         assert_eq!(*begin_input.state_pda_account, state_pda);
         assert_eq!(*finalize_input.state_pda_account, state_pda);
     }

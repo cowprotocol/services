@@ -18,6 +18,7 @@ use {
         domain,
         event_updater::EventUpdater,
         fast_path::FastPathHandler,
+        fee_engine,
         infra,
         maintenance::Maintenance,
         run_loop::{self, RunLoop},
@@ -94,13 +95,14 @@ async fn ethrpc(url: &Url, ethrpc_args: &shared::web3::Arguments) -> infra::bloc
 }
 
 /// Creates unbuffered Web3 transport.
-async fn unbuffered_ethrpc(url: &Url) -> infra::blockchain::Rpc {
+async fn unbuffered_ethrpc(url: &Url, timeout: Duration) -> infra::blockchain::Rpc {
     ethrpc(
         url,
         &shared::web3::Arguments {
             ethrpc_max_batch_size: 0,
             ethrpc_max_concurrent_requests: 0,
             ethrpc_batch_delay: Default::default(),
+            ethrpc_timeout: timeout,
         },
     )
     .await
@@ -226,7 +228,8 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         );
     }
 
-    let unbuffered_ethrpc = unbuffered_ethrpc(&config.shared.node_url).await;
+    let unbuffered_ethrpc =
+        unbuffered_ethrpc(&config.shared.node_url, ethrpc_args.ethrpc_timeout).await;
     let ethrpc = ethrpc(&config.shared.node_url, &ethrpc_args).await;
     let chain = ethrpc.chain();
     let web3 = ethrpc.web3().clone();
@@ -466,12 +469,13 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
 
     let banned_users =
         Arc::new(order_validation::banned::Users::new(
-            eth.contracts().chainalysis_oracle().clone(),
             config.banned_users.hermod.clone().map(|hermod| {
                 order_validation::banned::HermodConfig {
                     url: hermod.url,
-                    hmac_key: hermod.hmac_key,
-                    api_key: hermod.api_key,
+                    hmac_key: hermod.hmac_key.into_inner(),
+                    api_key: hermod.api_key.map(|key| key.into_inner()),
+                    refresh_interval: hermod.refresh_interval,
+                    max_idle: hermod.max_idle,
                 }
             }),
             config.banned_users.addresses,
@@ -484,12 +488,8 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     // staged competition and settle out-of-band.
     let wake_runloop = Arc::new(tokio::sync::Notify::new());
     let (fast_path_sender, fast_path_receiver) = mpsc::unbounded();
-    infra::order_notify::Notifier::new(
-        banned_users.clone(),
-        wake_runloop.clone(),
-        fast_path_sender,
-    )
-    .spawn(db_write.pool.clone());
+    infra::order_notify::Notifier::new(wake_runloop.clone(), fast_path_sender)
+        .spawn(db_write.pool.clone());
 
     let penalty_cap_calculator = match &config.penalty_cap {
         Some(penalty_cap_config) => Some(Arc::new(
@@ -504,17 +504,15 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         None => None,
     };
 
-    let protocol_fees = Arc::new(domain::ProtocolFees::new(
-        &config.fee_policies,
-        config
-            .shared
-            .volume_fee_bucket_overrides
-            .iter()
-            .map(Into::into)
-            .collect(),
-        config.shared.enable_sell_equals_buy_volume_fee,
-        *eth.contracts().weth().address(),
-    ));
+    let protocol_fees = Arc::new(
+        fee_engine::FeeEngineFees::new(
+            &config.fee_engine,
+            *eth.contracts().weth().address(),
+            &config.surplus_capturing_jit_order_owners,
+            config.run_loop.canonical_batch_interval.is_some(),
+        )
+        .expect("fee engine rules must load"),
+    );
     let surplus_capturing_jit_order_owners =
         Arc::new(config.surplus_capturing_jit_order_owners.clone());
 

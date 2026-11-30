@@ -30,6 +30,11 @@ pub fn config_tmp_file<C: AsRef<[u8]>>(content: C) -> TempPath {
     file.into_temp_path()
 }
 
+/// The `[fee-engine]` section of a service config from its TOML.
+pub fn fee_engine_config(toml: &str) -> configs::fee_engine::FeeEngineConfig {
+    toml::from_str(toml).expect("fee engine section must parse")
+}
+
 /// Reasonable default timeout for `wait_for_condition`.
 ///
 /// The correct timeout depends on the condition and where the test is run. For
@@ -88,6 +93,7 @@ const DEFAULT_FILTERS: &[&str] = &[
     "autopilot=debug",
     "driver=debug",
     "e2e=debug",
+    "leader_lock=debug",
     "orderbook=debug",
     "shared=debug",
     "solver=debug",

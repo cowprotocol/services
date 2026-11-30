@@ -1512,6 +1512,7 @@ dependencies = [
  "humantime-serde",
  "indexmap 2.14.0",
  "itertools 0.14.0",
+ "leader-lock",
  "maplit",
  "mockall",
  "model",
@@ -1525,7 +1526,6 @@ dependencies = [
  "protocol-fees",
  "rand 0.9.4",
  "reqwest 0.13.4",
- "rust_decimal",
  "s3",
  "serde",
  "serde_json",
@@ -1557,7 +1557,6 @@ dependencies = [
  "async-trait",
  "axum",
  "bigdecimal",
- "bincode",
  "chain-types",
  "chrono",
  "clap",
@@ -1569,6 +1568,7 @@ dependencies = [
  "database",
  "futures",
  "humantime-serde",
+ "leader-lock",
  "moka",
  "observe",
  "prometheus",
@@ -1597,6 +1597,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "url",
+ "wincode",
  "winner-selection",
 ]
 
@@ -2219,6 +2220,27 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "banned-users"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "const-hex",
+ "futures",
+ "hmac 0.12.1",
+ "moka",
+ "observe",
+ "prometheus",
+ "prometheus-metric-storage",
+ "reqwest 0.13.4",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2892,6 +2914,7 @@ dependencies = [
  "rate-limit",
  "s3",
  "serde",
+ "serde-ext",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3047,7 +3070,6 @@ dependencies = [
  "cow-contract-balancerv3batchrouter",
  "cow-contract-balances",
  "cow-contract-baoswaprouter",
- "cow-contract-chainalysisoracle",
  "cow-contract-counter",
  "cow-contract-cowprotocoltoken",
  "cow-contract-cowswapethflow",
@@ -3116,9 +3138,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "percent-encoding",
  "time",
@@ -3427,17 +3449,6 @@ dependencies = [
 
 [[package]]
 name = "cow-contract-baoswaprouter"
-version = "0.1.0"
-dependencies = [
- "alloy-contract",
- "alloy-primitives",
- "alloy-provider",
- "alloy-sol-types",
- "anyhow",
-]
-
-[[package]]
-name = "cow-contract-chainalysisoracle"
 version = "0.1.0"
 dependencies = [
  "alloy-contract",
@@ -3931,9 +3942,9 @@ dependencies = [
 
 [[package]]
 name = "cow-settlement-client"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81b83bbfd21e6a8716eed752352c0c8bb32a97603e0250ad3e8a93ec724acbf9"
+checksum = "39ea20b2ad18c530331d552090b999091ef87ed419443efe2b74f9404afc2afe"
 dependencies = [
  "cow-settlement-interface",
  "solana-program-error",
@@ -3941,9 +3952,9 @@ dependencies = [
 
 [[package]]
 name = "cow-settlement-interface"
-version = "0.5.1"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5999b1de9fd9a3187937ecfc57d65c094737b3c1411bd5c3940a95906f6a34d1"
+checksum = "9daa6771e2ed47652816424b2d25c9dfa880656520024d22cabaf7e96787bb4c"
 dependencies = [
  "arrayref",
  "const-crypto",
@@ -4285,7 +4296,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab67060fc6b8ef687992d439ca0fa36e7ed17e9a0b16b25b601e8757df720de"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.118",
 ]
 
 [[package]]
@@ -5044,9 +5055,9 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -6140,6 +6151,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "leader-lock"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "observe",
+ "prometheus",
+ "prometheus-metric-storage",
+ "sqlx",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6912,22 +6936,10 @@ dependencies = [
  "alloy-primitives",
  "alloy-provider",
  "alloy-sol-types",
- "async-trait",
- "const-hex",
+ "banned-users",
  "contracts",
  "ethrpc",
- "futures",
- "hmac 0.12.1",
- "moka",
- "observe",
- "prometheus",
- "prometheus-metric-storage",
- "reqwest 0.13.4",
- "sha2 0.10.9",
- "thiserror 1.0.69",
  "tokio",
- "tracing",
- "url",
 ]
 
 [[package]]
@@ -6954,7 +6966,6 @@ dependencies = [
  "eth-domain-types",
  "ethrpc",
  "event-bus-dto",
- "fee-engine",
  "futures",
  "gas-price-estimation",
  "hex-literal",
@@ -7247,7 +7258,6 @@ dependencies = [
  "axum",
  "bigdecimal",
  "clap",
- "configs",
  "contracts",
  "ethrpc",
  "futures",
@@ -8746,6 +8756,7 @@ dependencies = [
  "const-hex",
  "serde",
  "serde-ext",
+ "serde_json",
  "serde_with",
  "solana-pubkey 4.2.0",
  "url",
@@ -9046,7 +9057,6 @@ dependencies = [
  "regex",
  "request-sharing",
  "reqwest 0.13.4",
- "rust_decimal",
  "serde",
  "serde_json",
  "serde_with",
@@ -10064,6 +10074,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "url",
+ "wincode",
 ]
 
 [[package]]
@@ -12568,9 +12579,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -12891,7 +12902,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

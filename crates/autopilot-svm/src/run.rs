@@ -14,6 +14,7 @@ use {
             listen::ListenSession,
             observation::SettlementWindows,
             observer::CompetitionObserver,
+            order_execution,
             prices::NativePrices,
             provider::DbAuctionProvider,
             sponsor::Sponsor,
@@ -24,7 +25,7 @@ use {
     chain_types::solana::Pubkey,
     clap::Parser,
     cow_solana_rpc::{CommitmentConfig, SolanaRPC},
-    database::leader_pg_lock::LeaderLock,
+    leader_lock::LeaderPgLock,
     observe::metrics::LivenessChecking,
     sqlx::postgres::PgPoolOptions,
     std::{
@@ -99,6 +100,7 @@ async fn run(config: Config) {
         .expect("database connection");
     db::spawn_table_rows_metric(pool.clone());
     cleanup::spawn(pool.clone(), config.db_cleanup);
+    order_execution::spawn(pool.clone());
 
     let rpc = SolanaRPC::new_with_timeout_and_commitment(
         &config.rpc.endpoint,
@@ -172,13 +174,9 @@ async fn run(config: Config) {
             .expect("bind the HTTP API"),
         prices.clone(),
     );
-    let leader_lock = config.enable_leader_lock.then(|| {
-        LeaderLock::new(
-            pool.clone(),
-            "solana_autopilot".to_string(),
-            Duration::from_millis(200),
-        )
-    });
+    let leader_lock = config
+        .enable_leader_lock
+        .then(|| LeaderPgLock::spawn(&pool, "solana_autopilot".to_string()));
     let liveness = Arc::new(Liveness::new(config.max_auction_age));
     let startup = Arc::new(Some(AtomicBool::new(false)));
     let auction_loop = AuctionLoop::new(
@@ -192,6 +190,7 @@ async fn run(config: Config) {
                 "auction_provider",
             ),
             config.max_indexer_lag_slots,
+            config.quote_link_grace_period,
             prices,
             config.contracts.state_pda(),
             ProtocolFees::new(config.fee_policies.clone()),

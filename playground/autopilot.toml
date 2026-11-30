@@ -2,7 +2,7 @@ node-url = "http://chain:8545"
 simulation-node-url = "http://chain:8545"
 
 [logging]
-filter = "warn,autopilot=debug,shared=info,price_estimation=info"
+filter = "warn,autopilot=debug,leader_lock=debug,shared=info,price_estimation=info"
 
 [current-block]
 poll-interval = "1s"
@@ -17,8 +17,6 @@ type = "Alloy"
 name = "baseline"
 url = "http://driver/baseline"
 address = "0xa0Ee7A142d267C1f36714E4a8F75612F20a79720"
-
-[fee-policies]
 
 [database]
 write-url = "%DB_WRITE_URL"

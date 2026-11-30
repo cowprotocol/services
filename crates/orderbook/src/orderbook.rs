@@ -1,9 +1,6 @@
 use {
     crate::{
-        database::{
-            orders::{InsertionError, OrderStoring},
-            trades::{TradeFilter, TradeRetrieving},
-        },
+        database::orders::{InsertionError, OrderStoring},
         dto::{self, OrderSimulationRequest, OrderSimulationResult},
         solver_competition::LoadSolverCompetitionError,
     },
@@ -589,14 +586,11 @@ impl Orderbook {
         };
 
         // Once an order was executed we always want to return `Traded` with the
-        // competition data of the **first** time it was traded for a stable
-        // result. Under some circumstances it can happen that the
-        // latest state of an already executed order is not `Traded`. To
-        // detect that we first check the trades table and return the
-        // appropriate competition data.
-        let trades = self.database.trades(&TradeFilter::OrderUid(*uid)).await?;
-
-        match trades.first().map(|trade| trade.tx_hash) {
+        // competition data of its latest trade, not of the latest auction.
+        // Under some circumstances it can happen that the latest state of an
+        // already executed order is not `Traded`. To detect that we first check
+        // the trades table and return the appropriate competition data.
+        match self.database.latest_trade_tx_hash(uid).await? {
             Some(Some(tx_hash)) => {
                 let competition = self
                     .database
@@ -785,8 +779,10 @@ pub enum OrderSimulationError {
 
 #[async_trait::async_trait]
 impl LivenessChecking for Orderbook {
+    /// Answering at all proves the runtime is responsive, which is all a
+    /// restart can fix.
     async fn is_alive(&self) -> bool {
-        self.get_auction().await.is_ok()
+        true
     }
 }
 

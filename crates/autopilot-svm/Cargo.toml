@@ -18,7 +18,6 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 bigdecimal = { workspace = true }
-bincode = { workspace = true }
 chain-types = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true }
@@ -30,6 +29,7 @@ cow-solana-signer = { workspace = true }
 database = { workspace = true }
 futures = { workspace = true }
 humantime-serde = { workspace = true }
+leader-lock = { workspace = true }
 moka = { workspace = true }
 observe = { workspace = true }
 prometheus = { workspace = true }
@@ -57,10 +57,12 @@ tower = { workspace = true }
 tower-http = { workspace = true, features = ["trace"] }
 tracing = { workspace = true }
 url = { workspace = true }
+wincode = { workspace = true }
 winner-selection = { workspace = true }
 
 [dev-dependencies]
 cow-solana-rpc = { workspace = true, features = ["test-util"] }
+leader-lock = { workspace = true, features = ["test-util"] }
 solana-testlib = { workspace = true }
 
 [lints]
