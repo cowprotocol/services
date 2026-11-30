@@ -180,6 +180,9 @@ clippy.cast_possible_wrap = "deny"
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
 [patch.crates-io]
 cow-settlement-client = {
   git = "https://github.com/cowprotocol/solana-programs.git",
@@ -189,6 +192,3 @@ cow-settlement-interface = {
   git = "https://github.com/cowprotocol/solana-programs.git",
   branch = "relax-interface-solana-address-cap"
 }
-
-[profile.dev]
-debug = "line-tables-only"
