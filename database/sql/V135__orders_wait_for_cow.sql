@@ -5,4 +5,4 @@
 --
 -- Rollback: `ALTER TABLE orders DROP COLUMN wait_for_cow;` (also drops the
 -- `orders_wait_for_cow_pending` index from V136).
-ALTER TABLE orders ADD COLUMN wait_for_cow boolean NOT NULL DEFAULT false;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS wait_for_cow boolean NOT NULL DEFAULT false;
