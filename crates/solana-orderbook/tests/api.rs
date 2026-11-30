@@ -9,17 +9,11 @@ use {
         solana::{OrderEventLabel, OrderKind},
     },
     solana_orderbook::infra::{
-        api::Api,
-        db,
-        prices::NativePrices,
-        quoter::Quoter,
-        verifier::Verifier,
+        api::Api, db, prices::NativePrices, quoter::Quoter, verifier::Verifier,
     },
     solana_sdk::{program_pack::Pack, signer::Signer},
     spl_token_2022_interface::extension::{
-        BaseStateWithExtensionsMut,
-        ExtensionType,
-        transfer_fee::TransferFeeConfig,
+        BaseStateWithExtensionsMut, ExtensionType, transfer_fee::TransferFeeConfig,
     },
     sqlx::PgPool,
     std::{net::SocketAddr, num::NonZero, time::Duration},
@@ -2103,6 +2097,17 @@ async fn post_order_body(
     addr: SocketAddr,
     body: serde_json::Value,
 ) -> (reqwest::StatusCode, String) {
+    let (status, json) = post_order_response(addr, body).await;
+    (
+        status,
+        json["errorType"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
+async fn post_order_response(
+    addr: SocketAddr,
+    body: serde_json::Value,
+) -> (reqwest::StatusCode, serde_json::Value) {
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/orders"))
         .json(&body)
@@ -2110,11 +2115,7 @@ async fn post_order_body(
         .await
         .unwrap();
     let status = response.status();
-    let json: serde_json::Value = response.json().await.unwrap();
-    (
-        status,
-        json["errorType"].as_str().unwrap_or_default().to_owned(),
-    )
+    (status, response.json().await.unwrap())
 }
 
 /// Placement validation runs before any database access: every rejection
@@ -2606,7 +2607,7 @@ async fn create_order_rejects_creating_the_buy_token_account() {
 async fn create_order_requires_the_owner_as_signer() {
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
     let owner = solana_sdk::signer::keypair::Keypair::new();
-    let stranger = solana_sdk::pubkey::Pubkey::new_unique();
+    let stranger = solana_sdk::signer::keypair::Keypair::new();
     let addr =
         spawn_sponsored_server(PgPool::connect_lazy("postgresql://").unwrap(), funder, true).await;
     let intent = sponsored_intent(owner.pubkey(), false);
@@ -2617,15 +2618,30 @@ async fn create_order_requires_the_owner_as_signer() {
     }
     let message = solana_sdk::message::Message::new_with_blockhash(
         &[
-            solana_system_interface::instruction::transfer(&stranger, &stranger, 1),
+            solana_system_interface::instruction::transfer(
+                &stranger.pubkey(),
+                &stranger.pubkey(),
+                1,
+            ),
             create,
         ],
         Some(&funder),
         &solana_sdk::hash::Hash::new_unique(),
     );
     assert_eq!(message.header.num_required_signatures, 2);
+    let serialized = message.serialize();
+    let signatures = message.account_keys[..2]
+        .iter()
+        .map(|key| {
+            if *key == stranger.pubkey() {
+                stranger.sign_message(&serialized)
+            } else {
+                solana_sdk::signature::Signature::default()
+            }
+        })
+        .collect();
     let tx = solana_sdk::transaction::VersionedTransaction {
-        signatures: vec![solana_sdk::signature::Signature::default(); 2],
+        signatures,
         message: solana_sdk::message::VersionedMessage::Legacy(message),
     };
     let transaction = base64::prelude::BASE64_STANDARD.encode(bincode::serialize(&tx).unwrap());
@@ -2678,34 +2694,204 @@ async fn create_order_rejects_an_extra_required_signer() {
         message: solana_sdk::message::VersionedMessage::Legacy(message),
     };
     let transaction = base64::prelude::BASE64_STANDARD.encode(bincode::serialize(&tx).unwrap());
-    let (status, kind) = post_order(addr, transaction).await;
+    let (status, json) = post_order_response(
+        addr,
+        serde_json::json!({ "partiallySignedTx": transaction }),
+    )
+    .await;
     assert_eq!(
-        (status, kind.as_str()),
-        (reqwest::StatusCode::BAD_REQUEST, "InvalidTransaction")
+        (
+            status,
+            json["errorType"].as_str(),
+            json["description"].as_str()
+        ),
+        (
+            reqwest::StatusCode::BAD_REQUEST,
+            Some("InvalidTransaction"),
+            Some(
+                "a creation transaction must have exactly two required signers: the funder and \
+                 the owner"
+            )
+        )
     );
 }
 
 #[tokio::test]
-async fn create_order_rejects_an_extra_signature_slot() {
+async fn create_order_requires_exactly_two_signature_slots() {
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
     let owner = solana_sdk::signer::keypair::Keypair::new();
     let addr =
         spawn_sponsored_server(PgPool::connect_lazy("postgresql://").unwrap(), funder, true).await;
-    let transaction = sponsored_creation_tx(funder, &owner, true);
-    let bytes = base64::prelude::BASE64_STANDARD
-        .decode(transaction)
-        .unwrap();
-    let mut tx: solana_sdk::transaction::VersionedTransaction =
-        bincode::deserialize(&bytes).unwrap();
-    assert_eq!(tx.message.header().num_required_signatures, 2);
-    tx.signatures
-        .push(solana_sdk::signature::Signature::default());
-    let transaction = base64::prelude::BASE64_STANDARD.encode(bincode::serialize(&tx).unwrap());
-    let (status, kind) = post_order(addr, transaction).await;
-    assert_eq!(
-        (status, kind.as_str()),
-        (reqwest::StatusCode::BAD_REQUEST, "InvalidTransaction")
+    for slots in [1, 3] {
+        let transaction = sponsored_creation_tx(funder, &owner, true);
+        let bytes = base64::prelude::BASE64_STANDARD
+            .decode(transaction)
+            .unwrap();
+        let mut tx: solana_sdk::transaction::VersionedTransaction =
+            bincode::deserialize(&bytes).unwrap();
+        assert_eq!(tx.message.header().num_required_signatures, 2);
+        tx.signatures
+            .resize(slots, solana_sdk::signature::Signature::default());
+        let transaction = base64::prelude::BASE64_STANDARD.encode(bincode::serialize(&tx).unwrap());
+        let (status, json) = post_order_response(
+            addr,
+            serde_json::json!({ "partiallySignedTx": transaction }),
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                json["errorType"].as_str(),
+                json["description"].as_str()
+            ),
+            (
+                reqwest::StatusCode::BAD_REQUEST,
+                Some("InvalidTransaction"),
+                Some(
+                    "a creation transaction must have exactly one signature slot per required \
+                     signer"
+                )
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_order_requires_the_instruction_owner_to_match_the_intent() {
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let addr =
+        spawn_sponsored_server(PgPool::connect_lazy("postgresql://").unwrap(), funder, true).await;
+    let intent = sponsored_intent(owner.pubkey(), false);
+    let mut create = create_order(funder, owner.pubkey(), &intent);
+    create.accounts[0] = solana_sdk::instruction::AccountMeta::new_readonly(
+        solana_sdk::pubkey::Pubkey::new_unique(),
+        false,
     );
+    let mut padding =
+        solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(200_000);
+    padding
+        .accounts
+        .push(solana_sdk::instruction::AccountMeta::new_readonly(
+            owner.pubkey(),
+            true,
+        ));
+    let transaction = signed_creation_tx(funder, &owner, vec![create, padding], true);
+    let (status, json) = post_order_response(
+        addr,
+        serde_json::json!({ "partiallySignedTx": transaction }),
+    )
+    .await;
+    assert_eq!(
+        (
+            status,
+            json["errorType"].as_str(),
+            json["description"].as_str()
+        ),
+        (
+            reqwest::StatusCode::BAD_REQUEST,
+            Some("InvalidTransaction"),
+            Some("the instruction owner must match the order owner")
+        )
+    );
+}
+
+#[tokio::test]
+async fn create_order_rejects_unsanitized_messages() {
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let addr =
+        spawn_sponsored_server(PgPool::connect_lazy("postgresql://").unwrap(), funder, true).await;
+    let intent = sponsored_intent(owner.pubkey(), false);
+    let transaction = || {
+        let encoded = signed_creation_tx(
+            funder,
+            &owner,
+            vec![
+                create_order(funder, owner.pubkey(), &intent),
+                solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(
+                    200_000,
+                ),
+            ],
+            true,
+        );
+        let bytes = base64::prelude::BASE64_STANDARD.decode(encoded).unwrap();
+        let transaction: solana_sdk::transaction::VersionedTransaction =
+            bincode::deserialize(&bytes).unwrap();
+        transaction
+    };
+    let resign = |transaction: &mut solana_sdk::transaction::VersionedTransaction| {
+        let serialized = transaction.message.serialize();
+        for (index, key) in transaction
+            .message
+            .static_account_keys()
+            .iter()
+            .take(2)
+            .enumerate()
+        {
+            if *key == owner.pubkey() {
+                transaction.signatures[index] = owner.sign_message(&serialized);
+            }
+        }
+    };
+
+    let mut duplicate = transaction();
+    let solana_sdk::message::VersionedMessage::Legacy(message) = &mut duplicate.message else {
+        unreachable!()
+    };
+    message.account_keys.push(funder);
+    resign(&mut duplicate);
+
+    let mut readonly_payer = transaction();
+    let solana_sdk::message::VersionedMessage::Legacy(message) = &mut readonly_payer.message else {
+        unreachable!()
+    };
+    message.header.num_readonly_signed_accounts = 2;
+    resign(&mut readonly_payer);
+
+    let mut out_of_bounds = transaction();
+    let solana_sdk::message::VersionedMessage::Legacy(message) = &mut out_of_bounds.message else {
+        unreachable!()
+    };
+    let compute_budget = message
+        .instructions
+        .iter()
+        .position(|instruction| {
+            message.account_keys[usize::from(instruction.program_id_index)]
+                == solana_compute_budget_interface::ID
+        })
+        .unwrap();
+    message.instructions[compute_budget].accounts.push(u8::MAX);
+    resign(&mut out_of_bounds);
+
+    for (transaction, description) in [
+        (
+            duplicate,
+            "a creation transaction must not contain duplicate account keys",
+        ),
+        (readonly_payer, "the transaction is malformed"),
+        (out_of_bounds, "the transaction is malformed"),
+    ] {
+        let transaction =
+            base64::prelude::BASE64_STANDARD.encode(bincode::serialize(&transaction).unwrap());
+        let (status, json) = post_order_response(
+            addr,
+            serde_json::json!({ "partiallySignedTx": transaction }),
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                json["errorType"].as_str(),
+                json["description"].as_str()
+            ),
+            (
+                reqwest::StatusCode::BAD_REQUEST,
+                Some("InvalidTransaction"),
+                Some(description)
+            )
+        );
+    }
 }
 
 /// Preparation instructions outside the template, touching the funder, or

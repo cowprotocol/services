@@ -23,10 +23,7 @@ use {
     cow_settlement_interface::{
         SettlementError,
         data::intent::{
-            Asset,
-            ENCODED_NATIVE_SOL_TRANSFER,
-            OrderIntent,
-            OrderKind as IntentOrderKind,
+            Asset, ENCODED_NATIVE_SOL_TRANSFER, OrderIntent, OrderKind as IntentOrderKind,
             hash_bytes,
         },
         instruction::{InstructionInputParsing, create_order::CreateOrderInput},
@@ -404,6 +401,15 @@ fn validate(
             "a creation transaction must have exactly one signature slot per required signer",
         ));
     }
+    transaction
+        .sanitize()
+        .map_err(|_| PlacementError::InvalidTransaction("the transaction is malformed"))?;
+    let unique_keys: std::collections::HashSet<_> = keys.iter().collect();
+    if unique_keys.len() != keys.len() {
+        return Err(PlacementError::InvalidTransaction(
+            "a creation transaction must not contain duplicate account keys",
+        ));
+    }
     // Wallets wrap the bundle in instructions of their own, before and after
     // ours, so those sit outside the template.
     let mut bundle = Vec::with_capacity(message.instructions().len());
@@ -454,15 +460,21 @@ fn validate(
     })?;
     let uid = hash_bytes(&input.intent_bytes);
     // The signature loop below skips the funder's slot, so a funder-owned
-    // intent would be authorized by the countersign alone. The owner must
-    // also sit among the required signers: the header is client-controlled,
-    // and an owner outside it would fail only at broadcast, after winning.
+    // intent would be authorized by the countersign alone.
     if intent.owner == sponsoring.funder {
         return Err(PlacementError::InvalidTransaction(
             "the funder cannot own a sponsored order",
         ));
     }
-    if !keys.iter().take(signers).any(|key| *key == intent.owner) {
+    // The program authenticates the instruction's owner account, so that
+    // account must match the intent and occupy a required-signer index.
+    if *input.owner != intent.owner {
+        return Err(PlacementError::InvalidTransaction(
+            "the instruction owner must match the order owner",
+        ));
+    }
+    let owner_index = usize::from(instruction.accounts[0]);
+    if owner_index >= signers {
         return Err(PlacementError::InvalidSignature);
     }
     // Buying native SOL counts as buying wSOL.
