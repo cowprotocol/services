@@ -1,5 +1,6 @@
 //! Banned user detection: hardcoded list + optional Hermod (zeroShadow)
-//! behind a cache layer. An address is any type that works as bytes.
+//! behind a cache layer. An address is any type that works as bytes and
+//! gives the text form that Hermod expects for its chain.
 
 mod cached;
 mod hermod;
@@ -12,9 +13,26 @@ use {
 };
 
 /// An account address: a value type that gives its bytes.
-pub trait Address: AsRef<[u8]> + Copy + Eq + Hash + Send + Sync + 'static {}
+pub trait Address: AsRef<[u8]> + Copy + Eq + Hash + Send + Sync + 'static {
+    /// Returns the text form that Hermod signs for the address's chain.
+    fn encode(&self) -> String;
+}
 
-impl<T: AsRef<[u8]> + Copy + Eq + Hash + Send + Sync + 'static> Address for T {}
+/// EVM addresses are sent as lowercase `0x`-prefixed hex.
+#[cfg(feature = "alloy")]
+impl Address for alloy_primitives::Address {
+    fn encode(&self) -> String {
+        const_hex::encode_prefixed(self)
+    }
+}
+
+/// Solana addresses are sent as base58.
+#[cfg(feature = "solana")]
+impl Address for solana_pubkey::Pubkey {
+    fn encode(&self) -> String {
+        self.to_string()
+    }
+}
 
 /// A list of banned users and optional registries that can be checked.
 pub struct Users<A: Address> {
@@ -90,18 +108,18 @@ impl<A: Address> Users<A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, alloy_primitives::Address as EvmAddress};
 
     #[tokio::test]
     async fn bans_listed_addresses() {
-        let (listed, other) = ([1u8; 20], [2u8; 20]);
+        let (listed, other) = (EvmAddress::repeat_byte(1), EvmAddress::repeat_byte(2));
         let users = Users::from_set(HashSet::from([listed]));
         assert_eq!(users.banned([listed, other]).await, HashSet::from([listed]));
     }
 
     #[tokio::test]
     async fn never_bans_the_zero_address() {
-        let zero = [0u8; 20];
+        let zero = EvmAddress::ZERO;
         let users = Users::from_set(HashSet::from([zero]));
         assert!(users.banned([zero]).await.is_empty());
     }

@@ -98,13 +98,12 @@ impl<A: Address> Client<A> {
         }
     }
 
-    /// HMAC-SHA256 of the address bytes as lowercase `0x`-prefixed hex (42
-    /// chars for an EVM address).
+    /// HMAC-SHA256 of the text form of the address for its chain.
     fn sign(&self, address: A) -> Signature {
         self.signatures.get_with(address, || {
             let mut mac = Hmac::<Sha256>::new_from_slice(&self.hmac_key)
                 .expect("HMAC accepts keys of any length");
-            mac.update(const_hex::encode_prefixed(address).as_bytes());
+            mac.update(address.encode().as_bytes());
             mac.finalize().into_bytes().into()
         })
     }
@@ -192,9 +191,14 @@ fn statuses_of_batch<A: Address>(
 
 #[cfg(test)]
 mod tests {
-    use {super::*, hex_literal::hex};
+    use {
+        super::*,
+        alloy_primitives::{Address as EvmAddress, address},
+        hex_literal::hex,
+        solana_pubkey::Pubkey,
+    };
 
-    fn client(url: &str) -> Client<[u8; 20]> {
+    fn client<A: Address>(url: &str) -> Client<A> {
         Client::new(
             Config {
                 url: url.parse().unwrap(),
@@ -213,8 +217,21 @@ mod tests {
         //   | openssl dgst -sha256 -hmac key
         let hermod = client("http://hermod:3000");
         assert_eq!(
-            hermod.sign(hex!("dead000000000000000000000000000000000000")),
+            hermod.sign(address!("dead000000000000000000000000000000000000")),
             hex!("e146f8bc38fe78f9356be67706a02eb3ce386b4b12a14ab1f76d022020b6cef0"),
+        );
+    }
+
+    #[test]
+    fn solana_signature_matches_reference() {
+        // printf '%s' 9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB \
+        //   | openssl dgst -sha256 -hmac key
+        let hermod = client("http://hermod:3000");
+        assert_eq!(
+            hermod.sign(Pubkey::from_str_const(
+                "9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"
+            )),
+            hex!("bf5f8ce5b98308e7aa87f87b714c334daef7f2064996df529f4972f80c404aa0"),
         );
     }
 
@@ -233,7 +250,7 @@ mod tests {
 
     #[test]
     fn batch_statuses_follow_the_response() {
-        let (safe, threat) = ([1u8; 20], [2u8; 20]);
+        let (safe, threat) = (EvmAddress::repeat_byte(1), EvmAddress::repeat_byte(2));
         let batch = [([1; 32], safe), ([2; 32], threat)];
         let hits = [Hit {
             hashed_address: [2; 32],
@@ -251,7 +268,7 @@ mod tests {
 
     #[test]
     fn base_url_without_trailing_slash_is_normalised() {
-        let hermod = client("http://hermod:3000/v1");
+        let hermod = client::<EvmAddress>("http://hermod:3000/v1");
         assert_eq!(
             hermod.endpoint.as_str(),
             "http://hermod:3000/v1/address_batches"

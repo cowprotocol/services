@@ -2226,6 +2226,8 @@ dependencies = [
 name = "banned-users"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
+ "banned-users",
  "const-hex",
  "futures",
  "hex-literal",
@@ -2238,6 +2240,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solana-pubkey 4.2.0",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

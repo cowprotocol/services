@@ -130,11 +130,11 @@ fn verdict_cache<A: Address>(max_entries: u64, max_idle: Duration) -> Cache<A, V
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, alloy_primitives::Address as EvmAddress};
 
     #[test]
     fn unknown_status_keeps_the_cached_verdict() {
-        let address = |byte: u8| [byte; 20];
+        let address = EvmAddress::repeat_byte;
         let entry = |byte, banned: bool| (Arc::new(address(byte)), Verdict::new(banned.into()));
         let cached = [
             entry(1, true),
@@ -159,8 +159,8 @@ mod tests {
     #[test]
     fn full_cache_evicts_the_oldest_address() {
         let verdicts = verdict_cache(1, Duration::from_secs(60));
-        let old = [1u8; 20];
-        let new = [2u8; 20];
+        let old = EvmAddress::repeat_byte(1);
+        let new = EvmAddress::repeat_byte(2);
 
         verdicts.insert(old, Verdict::default());
         verdicts.insert(new, Verdict::default());
@@ -174,7 +174,7 @@ mod tests {
     fn iterating_does_not_keep_an_address_cached() {
         let max_idle = Duration::from_millis(50);
         let verdicts = verdict_cache(10, max_idle);
-        let address = [1u8; 20];
+        let address = EvmAddress::repeat_byte(1);
         verdicts.insert(address, Verdict::default());
 
         // No pause is longer than `max_idle`, so an iteration that counted
