@@ -2685,6 +2685,29 @@ async fn create_order_rejects_an_extra_required_signer() {
     );
 }
 
+#[tokio::test]
+async fn create_order_rejects_an_extra_signature_slot() {
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let addr =
+        spawn_sponsored_server(PgPool::connect_lazy("postgresql://").unwrap(), funder, true).await;
+    let transaction = sponsored_creation_tx(funder, &owner, true);
+    let bytes = base64::prelude::BASE64_STANDARD
+        .decode(transaction)
+        .unwrap();
+    let mut tx: solana_sdk::transaction::VersionedTransaction =
+        bincode::deserialize(&bytes).unwrap();
+    assert_eq!(tx.message.header().num_required_signatures, 2);
+    tx.signatures
+        .push(solana_sdk::signature::Signature::default());
+    let transaction = base64::prelude::BASE64_STANDARD.encode(bincode::serialize(&tx).unwrap());
+    let (status, kind) = post_order(addr, transaction).await;
+    assert_eq!(
+        (status, kind.as_str()),
+        (reqwest::StatusCode::BAD_REQUEST, "InvalidTransaction")
+    );
+}
+
 /// Preparation instructions outside the template, touching the funder, or
 /// out of order are rejected. All rejections come from validation, so no
 /// database or RPC probe is consumed.
