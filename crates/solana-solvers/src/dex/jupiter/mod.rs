@@ -44,6 +44,7 @@ pub struct Jupiter {
     slippage_bps: u16,
     enable_buy_orders: bool,
     api_version: JupiterApiVersion,
+    max_accounts: u16,
 }
 
 impl Jupiter {
@@ -60,6 +61,7 @@ impl Jupiter {
             slippage_bps: config.slippage_bps,
             enable_buy_orders: config.enable_buy_orders,
             api_version: config.api_version,
+            max_accounts: config.max_accounts,
         })
     }
 
@@ -126,6 +128,8 @@ impl Jupiter {
             // Jupiter bakes the resulting bounds into the returned instruction
             // data; nothing downstream re-applies slippage.
             .append_pair("slippageBps", &self.slippage_bps.to_string())
+            // Leaves room for the settlement's own accounts.
+            .append_pair("maxAccounts", &self.max_accounts.to_string())
             // The swap pays into the settlement's buffer, which the taker does
             // not own, and GoonFi V2 fails that with `InvalidAccountOwner`.
             .append_pair("excludeDexes", "GoonFi V2");
@@ -179,6 +183,8 @@ impl Jupiter {
             // The driver settles with v1 transactions, which have no address
             // lookup tables, and sets their compute budget itself.
             .append_pair("transactionVersion", "1")
+            // Leaves room for the settlement's own accounts.
+            .append_pair("maxAccounts", &self.max_accounts.to_string())
             // The swap pays into the settlement's buffer, which the taker does
             // not own, and GoonFi V2 fails that with `InvalidAccountOwner`.
             .append_pair("excludeDexes", "GoonFi V2");
@@ -281,6 +287,7 @@ mod tests {
             slippage_bps: 50,
             enable_buy_orders,
             api_version,
+            max_accounts: 64,
         }
     }
 

@@ -31,3 +31,7 @@ slippage-bps = 50
 # Serve buy orders via ExactOut swaps. Off by default. v1 only: enabling it
 # with api-version "v2" fails at startup.
 enable-buy-orders = false
+# Caps the accounts Jupiter's route may use, sent as maxAccounts. Lower it to
+# leave room for the settlement around the route in the 64 a transaction can
+# lock. Defaults to 64, Jupiter's own default.
+max-accounts = 64

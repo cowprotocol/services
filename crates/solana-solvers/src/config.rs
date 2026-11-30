@@ -101,6 +101,17 @@ pub struct JupiterConfig {
     /// Which Jupiter swap API to call. Defaults to v1.
     #[serde(default)]
     pub api_version: JupiterApiVersion,
+
+    /// Caps the accounts Jupiter's route may use, sent as `maxAccounts`.
+    /// Lower it to leave room for the settlement around the route in the 64
+    /// a transaction can lock.
+    #[serde(default = "default_jupiter_max_accounts")]
+    pub max_accounts: u16,
+}
+
+/// Jupiter's own default: all a transaction can lock.
+fn default_jupiter_max_accounts() -> u16 {
+    64
 }
 
 /// The Jupiter swap API version the adapter talks to.
@@ -174,6 +185,7 @@ mod tests {
         assert!(config.dex.api_key.is_some());
         assert!(!config.dex.enable_buy_orders);
         assert_eq!(config.dex.api_version, JupiterApiVersion::V1);
+        assert_eq!(config.dex.max_accounts, 64);
         assert_eq!(config.concurrent_requests.get(), 8);
         assert_eq!(config.max_batch_size.get(), 4);
         let strategy = config.rate_limiting();
@@ -193,6 +205,7 @@ slippage-bps = 50
         assert_eq!(config.concurrent_requests.get(), 8);
         assert_eq!(config.max_batch_size.get(), 1);
         assert!(!config.dex.enable_buy_orders);
+        assert_eq!(config.dex.max_accounts, 64);
         assert_eq!(config.dex.api_version, JupiterApiVersion::V1);
         let strategy = config.rate_limiting();
         assert_eq!(strategy.back_off_growth_factor, 2.0);
