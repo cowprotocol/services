@@ -53,12 +53,11 @@ pub fn app_data(protocol: &ProtocolAppData, app_code: Option<String>) -> fee_eng
     }
 }
 
-/// The native prices a quote was computed with. A quote read from the
-/// database has no buy token price.
+/// The native prices a quote was computed with.
 pub fn quote_native_prices(quote: &Quote) -> NativePrices {
     NativePrices {
         sell_token: native_price(quote.data.fee_parameters.sell_token_price),
-        buy_token: quote.buy_token_price.and_then(native_price),
+        buy_token: quote.data.buy_token_price.and_then(native_price),
     }
 }
 
@@ -546,7 +545,7 @@ fee = "[surplus(50, 98), volume(2)]"
             }
         );
         quote.data.fee_parameters.sell_token_price = 0.;
-        quote.buy_token_price = Some(3.);
+        quote.data.buy_token_price = Some(3.);
         assert_eq!(
             quote_native_prices(&quote),
             NativePrices {

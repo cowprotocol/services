@@ -563,6 +563,7 @@ mod tests {
                 quoted_sell_amount: sell_amount,
                 quoted_buy_amount: buy_amount,
                 fee_parameters: Default::default(),
+                buy_token_price: None,
                 kind: model::order::OrderKind::Sell,
                 expiration: chrono::Utc::now(),
                 quote_kind: database::quotes::QuoteKind::Standard,
@@ -573,7 +574,6 @@ mod tests {
             sell_amount,
             buy_amount,
             fee_amount: U256::ZERO,
-            buy_token_price: None,
         }
     }
 

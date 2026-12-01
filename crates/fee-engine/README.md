@@ -282,10 +282,7 @@ that the user sets. A price is absent when the host has none: read it with
 - Autopilot fast path: the prices stored with the quote's competition.
 - Orderbook quote: the prices the quote was computed with.
 - Orderbook order placement (fast-path check): the prices of the order's
-  quote. A quote read from the database has no buy token price, because the
-  database does not store it. A rule that reads `buyTokenNativePrice` can
-  therefore give a fast-path order a different fee in this check than in
-  the quote and in the autopilot.
+  quote, which the database stores with it.
 
 The quote and the auction get their prices from different estimators at
 different times. An order near a threshold can therefore match one rule

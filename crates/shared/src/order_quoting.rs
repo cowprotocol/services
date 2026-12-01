@@ -141,10 +141,6 @@ pub struct Quote {
     /// The fee amount for any order created for this quote. The fee is
     /// denoted in the sell token.
     pub fee_amount: U256,
-    /// The native price of the buy token, like
-    /// `FeeParameters::sell_token_price` for the sell token. `None` for a
-    /// quote read from the database, which does not store it.
-    pub buy_token_price: Option<f64>,
 }
 
 impl Quote {
@@ -155,7 +151,6 @@ impl Quote {
             sell_amount: data.quoted_sell_amount,
             buy_amount: data.quoted_buy_amount,
             fee_amount: data.fee_parameters.fee(),
-            buy_token_price: None,
             data,
         }
     }
@@ -242,6 +237,10 @@ pub struct QuoteData {
     /// exactly `sell_amount` were traded.
     pub quoted_buy_amount: U256,
     pub fee_parameters: FeeParameters,
+    /// The native price of the buy token, like
+    /// `FeeParameters::sell_token_price` for the sell token. `None` for a
+    /// quote stored before the database kept it.
+    pub buy_token_price: Option<f64>,
     pub kind: OrderKind,
     pub expiration: DateTime<Utc>,
     /// Since different quote kinds have different expirations,
@@ -358,6 +357,7 @@ impl QuoteCompetition {
                 gas_price: self.metadata.gas_price,
                 sell_token_price: self.metadata.sell_token_price,
             },
+            buy_token_price: Some(self.metadata.buy_token_price),
             kind: self.request.kind,
             expiration: self.metadata.expiration,
             quote_kind: self.request.quote_kind.clone(),
@@ -373,10 +373,7 @@ impl QuoteCompetition {
     pub fn to_final_quote(&self, parameters: &QuoteParameters) -> Quote {
         let data = self.to_quote_data();
         let additional_cost = parameters.additional_cost(data.verified);
-        let mut quote = Quote {
-            buy_token_price: Some(self.metadata.buy_token_price),
-            ..Quote::new(None, data).with_additional_cost(additional_cost)
-        };
+        let mut quote = Quote::new(None, data).with_additional_cost(additional_cost);
 
         if let OrderQuoteSide::Sell {
             sell_amount:
@@ -411,6 +408,7 @@ impl TryFrom<QuoteRow> for QuoteData {
                 gas_price: row.gas_price,
                 sell_token_price: row.sell_token_price,
             },
+            buy_token_price: row.buy_token_price,
             kind: order_kind_from(row.order_kind),
             expiration: row.expiration_timestamp,
             quote_kind: row.quote_kind,
@@ -1318,6 +1316,7 @@ mod tests {
                         gas_price: 2.,
                         sell_token_price: 0.2,
                     },
+                    buy_token_price: Some(0.2),
                     kind: OrderKind::Sell,
                     expiration: now + chrono::Duration::seconds(60i64),
                     quote_kind: QuoteKind::Standard,
@@ -1328,7 +1327,6 @@ mod tests {
                 sell_amount: U256::from(70),
                 buy_amount: U256::from(29),
                 fee_amount: U256::from(30),
-                buy_token_price: Some(0.2),
             }
         );
     }
@@ -1482,6 +1480,7 @@ mod tests {
                         gas_price: 2.,
                         sell_token_price: 0.2,
                     },
+                    buy_token_price: Some(0.2),
                     kind: OrderKind::Sell,
                     expiration: now + chrono::Duration::seconds(60i64),
                     quote_kind: QuoteKind::Standard,
@@ -1492,7 +1491,6 @@ mod tests {
                 sell_amount: U256::from(100),
                 buy_amount: U256::from(42),
                 fee_amount: U256::from(60),
-                buy_token_price: Some(0.2),
             }
         );
     }
@@ -1641,6 +1639,7 @@ mod tests {
                         gas_price: 2.,
                         sell_token_price: 0.2,
                     },
+                    buy_token_price: Some(0.2),
                     kind: OrderKind::Buy,
                     expiration: now + chrono::Duration::seconds(60i64),
                     quote_kind: QuoteKind::Standard,
@@ -1651,7 +1650,6 @@ mod tests {
                 sell_amount: U256::from(100),
                 buy_amount: U256::from(42),
                 fee_amount: U256::from(30),
-                buy_token_price: Some(0.2),
             }
         );
     }
@@ -1849,6 +1847,7 @@ mod tests {
                 gas_price: 2.,
                 sell_token_price: 0.2,
             },
+            buy_token_price: Some(0.2),
             kind: OrderKind::Sell,
             expiration: now + chrono::Duration::seconds(10),
             quote_kind: QuoteKind::Standard,
@@ -1889,7 +1888,6 @@ mod tests {
                 // market price.
                 buy_amount: U256::from(35),
                 fee_amount: U256::from(30),
-                buy_token_price: None,
             }
         );
     }
@@ -1924,6 +1922,7 @@ mod tests {
                 gas_price: 2.,
                 sell_token_price: 0.2,
             },
+            buy_token_price: Some(0.2),
             kind: OrderKind::Sell,
             expiration: now + chrono::Duration::seconds(10),
             quote_kind: QuoteKind::Standard,
@@ -1961,7 +1960,6 @@ mod tests {
                 sell_amount: U256::from(100),
                 buy_amount: U256::from(42),
                 fee_amount: U256::from(30),
-                buy_token_price: None,
             }
         );
     }
@@ -1995,6 +1993,7 @@ mod tests {
                 gas_price: 2.,
                 sell_token_price: 0.2,
             },
+            buy_token_price: Some(0.2),
             kind: OrderKind::Buy,
             expiration: now + chrono::Duration::seconds(10),
             quote_kind: QuoteKind::Standard,
@@ -2032,7 +2031,6 @@ mod tests {
                 sell_amount: U256::from(100),
                 buy_amount: U256::from(42),
                 fee_amount: U256::from(30),
-                buy_token_price: None,
             }
         );
     }
@@ -2774,6 +2772,25 @@ mod tests {
         // verification gas is added on top.
         let quote = competition(true).to_final_quote(&parameters);
         assert_eq!(quote.fee_amount, U256::from(130_000));
+    }
+
+    #[test]
+    fn stored_quote_keeps_both_native_prices() {
+        let competition = QuoteCompetition::new(
+            QuoteRequest::default(),
+            QuoteResponse::default(),
+            [],
+            QuoteCompetitionMetadata {
+                sell_token_price: 0.2,
+                buy_token_price: 0.4,
+                ..Default::default()
+            },
+        );
+        let row = crate::event_storing_helpers::create_quote_row(&competition).unwrap();
+        let stored = QuoteData::try_from(row).unwrap();
+        assert_eq!(stored, competition.to_quote_data());
+        assert_eq!(stored.fee_parameters.sell_token_price, 0.2);
+        assert_eq!(stored.buy_token_price, Some(0.4));
     }
 
     /// Storage mock that only hands out quote ids, for tests that never get
