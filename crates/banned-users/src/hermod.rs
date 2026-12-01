@@ -191,6 +191,7 @@ mod tests {
                 api_key: None,
                 refresh_interval: Duration::from_secs(5),
                 max_idle: Duration::from_secs(60),
+                ban_ttl: Duration::from_secs(3600),
             },
             100,
         )
