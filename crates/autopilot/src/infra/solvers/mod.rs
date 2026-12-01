@@ -8,10 +8,11 @@ use {
     itertools::Itertools,
     observe::tracing::{distributed::headers::tracing_headers, lazy::Lazy},
     reqwest::{Client, RequestBuilder, StatusCode},
+    serde_ext::PartiallyRedactedUrl,
     std::{borrow::Cow, collections::HashSet, time::Duration},
     thiserror::Error,
     tracing::instrument,
-    url::{Origin, Url},
+    url::Origin,
 };
 
 pub mod dto;
@@ -21,7 +22,7 @@ const RESPONSE_TIME_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Driver {
     pub name: String,
-    pub url: Url,
+    pub url: PartiallyRedactedUrl,
     pub submission_address: eth::Address,
     pub extensions: SupportedExtensions,
     /// Whether to log how long `/solve` bodies take to upload. Off when another
@@ -33,8 +34,13 @@ pub struct Driver {
 }
 
 /// Origins that more than one of the URLs point at.
-pub fn shared_origins<'a>(urls: impl IntoIterator<Item = &'a Url>) -> HashSet<Origin> {
-    urls.into_iter().map(Url::origin).duplicates().collect()
+pub fn shared_origins<'a>(
+    urls: impl IntoIterator<Item = &'a PartiallyRedactedUrl>,
+) -> HashSet<Origin> {
+    urls.into_iter()
+        .map(|url| url.origin())
+        .duplicates()
+        .collect()
 }
 
 /// Optional `/solve` request features a driver opted into.
@@ -67,7 +73,7 @@ pub enum Error {
 impl Driver {
     #[instrument(skip_all)]
     pub async fn try_new(
-        url: Url,
+        url: PartiallyRedactedUrl,
         name: String,
         submission_account: Account,
         extensions: SupportedExtensions,
@@ -89,7 +95,7 @@ impl Driver {
         };
         tracing::info!(
             ?name,
-            host = url.host_str().unwrap_or_default(),
+            ?url,
             ?submission_address,
             ?extensions,
             "creating solver"
@@ -285,7 +291,7 @@ mod tests {
             "http://driver:8080/solver",
             "https://user:password@solver.example.com/",
         ]
-        .map(|url| Url::parse(url).unwrap());
+        .map(|url| url.parse::<PartiallyRedactedUrl>().unwrap());
 
         assert_eq!(shared_origins(&urls), HashSet::from([urls[0].origin()]));
     }
@@ -294,7 +300,7 @@ mod tests {
     type Received = Arc<Mutex<Option<(Option<String>, Bytes)>>>;
 
     /// Serves `/solve` on a local port, recording the request it receives.
-    async fn mock_driver() -> (Url, Received) {
+    async fn mock_driver() -> (PartiallyRedactedUrl, Received) {
         let received = Received::default();
         let app = axum::Router::new().route(
             "/solve",

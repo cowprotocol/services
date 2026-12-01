@@ -640,7 +640,7 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     let run_loop_config = run_loop::Config::from(config.run_loop);
 
     let shared_origins =
-        &infra::solvers::shared_origins(config.drivers.iter().map(|driver| &driver.url.0));
+        &infra::solvers::shared_origins(config.drivers.iter().map(|driver| &driver.url));
     let drivers_futures = config
         .drivers
         .into_iter()
@@ -648,7 +648,7 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
             let extensions = infra::SupportedExtensions::from(&driver);
             let measure_upload = !shared_origins.contains(&driver.url.origin());
             infra::Driver::try_new(
-                driver.url.0,
+                driver.url,
                 driver.name.clone(),
                 driver.submission_account,
                 extensions,
@@ -724,7 +724,7 @@ async fn shadow_mode(config: Configuration) -> ! {
     );
 
     let shared_origins =
-        &infra::solvers::shared_origins(config.drivers.iter().map(|driver| &driver.url.0));
+        &infra::solvers::shared_origins(config.drivers.iter().map(|driver| &driver.url));
     let drivers_futures = config
         .drivers
         .into_iter()
@@ -736,7 +736,7 @@ async fn shadow_mode(config: Configuration) -> ! {
             };
             let measure_upload = !shared_origins.contains(&driver.url.origin());
             infra::Driver::try_new(
-                driver.url.0,
+                driver.url,
                 driver.name.clone(),
                 // HACK: the auction logic expects all drivers
                 // to use a different submission address. But

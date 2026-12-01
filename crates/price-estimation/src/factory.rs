@@ -29,7 +29,7 @@ use {
     http_client::HttpClientFactory,
     number::nonzero::NonZeroU256,
     rate_limit::RateLimiter,
-    reqwest::Url,
+    serde_ext::PartiallyRedactedUrl,
     simulator::{self, simulation_builder::SettlementSimulator, tenderly},
     std::{collections::HashMap, num::NonZeroUsize, sync::Arc},
     token_info::{DenyListedTokens, TokenInfoFetching},
@@ -319,7 +319,7 @@ impl<'a> PriceEstimatorFactory<'a> {
 
     fn get_estimator(&mut self, solver: &ExternalSolver) -> Result<&EstimatorEntry> {
         let params = ExternalEstimatorParams {
-            driver: solver.url.0.clone(),
+            driver: solver.url.clone(),
         };
         if !self.estimators.contains_key(&solver.name) {
             let estimator =
@@ -571,7 +571,7 @@ trait PriceEstimatorCreating: Sized {
 
 #[derive(Debug, Clone)]
 struct ExternalEstimatorParams {
-    driver: Url,
+    driver: PartiallyRedactedUrl,
 }
 
 impl PriceEstimatorCreating for ExternalPriceEstimator {

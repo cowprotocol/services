@@ -32,6 +32,17 @@ impl std::str::FromStr for PartiallyRedactedUrl {
     }
 }
 
+/// Strips `url` down to its scheme, host and port, for a URL that gets printed
+/// outside a [`PartiallyRedactedUrl`], such as the one in a `reqwest::Error`.
+pub fn redact_url(url: &mut Url) {
+    url.set_path("");
+    url.set_query(None);
+    url.set_fragment(None);
+    // Only fails for URLs without a host, which have no credentials to drop.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+}
+
 /// Deserialize a URL and make sure its path ends with a slash.
 pub fn deserialize_url_with_trailing_slash<'de, D>(deserializer: D) -> Result<Url, D::Error>
 where
@@ -69,6 +80,10 @@ mod tests {
                 .unwrap();
         assert_eq!(format!("{url:?}"), r#""node.example""#);
         assert!(url.as_str().contains("SECRET"));
+
+        let mut url = url.0;
+        redact_url(&mut url);
+        assert_eq!(url.as_str(), "https://node.example/");
     }
 
     #[test]

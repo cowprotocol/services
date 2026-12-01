@@ -9,7 +9,8 @@ use {
     },
     ethrpc::block_stream::CurrentBlockWatcher,
     rate_limit::RateLimiter,
-    reqwest::{Client, Url},
+    reqwest::Client,
+    serde_ext::PartiallyRedactedUrl,
     std::sync::Arc,
 };
 
@@ -17,7 +18,7 @@ pub struct ExternalPriceEstimator(TradeEstimator);
 
 impl ExternalPriceEstimator {
     pub fn new(
-        driver: Url,
+        driver: PartiallyRedactedUrl,
         client: Client,
         rate_limiter: Arc<RateLimiter>,
         block_stream: CurrentBlockWatcher,

@@ -25,6 +25,7 @@ use {
     observe::tracing::distributed::headers::tracing_headers,
     request_sharing::{BoxRequestSharing, RequestSharing},
     reqwest::{Client, StatusCode, header},
+    serde_ext::PartiallyRedactedUrl,
     std::sync::Arc,
     tracing::instrument,
     url::Url,
@@ -61,14 +62,21 @@ pub struct ExternalTradeFinder {
 
 impl ExternalTradeFinder {
     pub fn new(
-        driver: Url,
+        driver: PartiallyRedactedUrl,
         client: Client,
         block_stream: CurrentBlockWatcher,
         quote_ids: Arc<QuoteIdAllocator>,
     ) -> Self {
+        // A metric label, so without the URL's credentials. It keeps the path,
+        // which tells apart drivers behind one host.
+        let label = format!(
+            "tradefinder_{}{}",
+            driver.origin().ascii_serialization(),
+            driver.path()
+        );
         Self {
             quote_endpoint: crate::utils::join_url(&driver, "quote"),
-            sharing: RequestSharing::labelled(format!("tradefinder_{driver}")),
+            sharing: RequestSharing::labelled(label),
             client,
             block_stream,
             quote_ids,
@@ -378,7 +386,7 @@ mod tests {
             .expect_generate()
             .returning(|n| async move { Ok((1..=i64::try_from(n).unwrap()).collect()) }.boxed());
         ExternalTradeFinder::new(
-            driver,
+            PartiallyRedactedUrl(driver),
             Client::new(),
             ethrpc::block_stream::mock_single_block(Default::default()),
             Arc::new(QuoteIdAllocator::new(Arc::new(generator))),

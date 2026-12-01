@@ -164,10 +164,14 @@ impl Solver {
     }
 }
 
-/// Drops the URL, because the solver endpoint can hold a token in its path.
+/// Keeps only the host of the URL, because the solver endpoint can hold a
+/// token in its path.
 impl From<reqwest::Error> for Error {
-    fn from(err: reqwest::Error) -> Self {
-        Self::Http(err.without_url())
+    fn from(mut err: reqwest::Error) -> Self {
+        if let Some(url) = err.url_mut() {
+            serde_ext::redact_url(url);
+        }
+        Self::Http(err)
     }
 }
 
