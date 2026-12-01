@@ -2,7 +2,7 @@ use {
     crate::{
         boundary::{self, SolvableOrders},
         domain::{self, auction::Price},
-        fee_engine::FeeEngineFees,
+        fee_engine::{FeeEngineFees, warn_skipped_rules},
         infra::{self},
     },
     account_balances::{BalanceFetching, Query},
@@ -311,9 +311,8 @@ impl SolvableOrdersCache {
         // One time for the whole auction, so time-dependent fees are
         // consistent.
         let now = chrono::Utc::now();
-        let auction = domain::RawAuctionData {
-            block,
-            orders: tracing::info_span!("assemble_orders").in_scope(|| {
+        let (orders, skipped): (Vec<_>, Vec<_>) =
+            tracing::info_span!("assemble_orders").in_scope(|| {
                 // TODO: evaluate the fees of the orders in parallel; the fee
                 // engine takes about 4 µs per order on one thread.
                 orders
@@ -327,12 +326,22 @@ impl SolvableOrdersCache {
                             .penalty_cap_calculator
                             .as_ref()
                             .map(|calculator| calculator.calculate(order, &prices));
-                        let protocol_fees =
+                        let (protocol_fees, skipped) =
                             self.protocol_fees.auction_fees(order, quote.as_ref(), now);
-                        boundary::order::to_domain(order, protocol_fees, quote, penalty_cap_native)
+                        let order = boundary::order::to_domain(
+                            order,
+                            protocol_fees,
+                            quote,
+                            penalty_cap_native,
+                        );
+                        (order, skipped)
                     })
-                    .collect()
-            }),
+                    .unzip()
+            });
+        warn_skipped_rules(skipped.into_iter().flatten());
+        let auction = domain::RawAuctionData {
+            block,
+            orders,
             prices: prices
                 .into_iter()
                 .map(|(key, value)| Price::try_new(value.into()).map(|price| (key.into(), price)))

@@ -33,7 +33,7 @@ use {
     crate::{
         boundary,
         domain,
-        fee_engine::FeeEngineFees,
+        fee_engine::{FeeEngineFees, warn_skipped_rules},
         infra::{
             self,
             persistence::{FastPathOrder, FastPathPromotion, StagedFastPathCompetition, dto},
@@ -218,9 +218,11 @@ impl FastPathHandler {
 
         // Volume-only: fast-path settles at the quoted price, so any
         // policy that requires a surplus baseline doesn't apply.
-        let volume_fee_policies: Vec<_> = self
-            .protocol_fees
-            .auction_fees(&pending.model_order, None, Utc::now())
+        let (fee_policies, skipped) =
+            self.protocol_fees
+                .auction_fees(&pending.model_order, None, Utc::now());
+        warn_skipped_rules(skipped);
+        let volume_fee_policies: Vec<_> = fee_policies
             .into_iter()
             .filter(|fee| matches!(fee.policy, domain::fee::Policy::Volume { .. }))
             .collect();

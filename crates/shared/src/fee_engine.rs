@@ -138,7 +138,10 @@ impl FeeEngineVolumeFees {
                 in_market,
                 canonical_batches: self.canonical_batches,
             });
-        evaluation.warn_skipped();
+        evaluation.count_skipped();
+        for skipped in &evaluation.skipped {
+            tracing::warn!(%skipped, "fee engine skipped a rule");
+        }
         evaluation
     }
 
