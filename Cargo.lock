@@ -2680,6 +2680,7 @@ dependencies = [
  "alloy-primitives",
  "serde",
  "serde_json",
+ "strum",
 ]
 
 [[package]]

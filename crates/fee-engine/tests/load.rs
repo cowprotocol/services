@@ -202,7 +202,8 @@ fn loads_the_tables_of_a_host_config() {
             .map(|rule| rule.name().to_owned())
             .collect()
     };
-    let rules = load_rules_toml(tables.clone(), Chain::Mainnet).unwrap();
+    let (rules, dropped) = load_rules_toml(tables.clone(), Chain::Mainnet).unwrap();
+    assert!(dropped.is_empty());
     assert_eq!(
         rules.max_partner_fee(),
         Some(FeeFactor::try_from(0.05).unwrap())
@@ -212,6 +213,7 @@ fn loads_the_tables_of_a_host_config() {
     assert!(
         load_rules_toml(RulesToml::default(), Chain::Mainnet)
             .unwrap()
+            .0
             .rules()
             .is_empty()
     );
@@ -222,6 +224,7 @@ fn loads_the_tables_of_a_host_config() {
     assert!(
         load_rules_toml(lists_only, Chain::Mainnet)
             .unwrap()
+            .0
             .rules()
             .is_empty()
     );
@@ -236,7 +239,7 @@ fn a_host_list_reaches_the_rules_and_may_not_be_defined() {
     };
     assert!(load_rules_toml(tables.clone(), Chain::Mainnet).is_err());
     tables.add_host_list("host_tokens", [USDC]).unwrap();
-    let rules = load_rules_toml(tables.clone(), Chain::Mainnet).unwrap();
+    let (rules, _) = load_rules_toml(tables.clone(), Chain::Mainnet).unwrap();
     let evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
         order: &order(USDC, USDT),
         app_data: &AppData::default(),
@@ -265,13 +268,11 @@ fn the_host_chain_drops_the_rules_for_other_chains_before_they_compile() {
         };
         load_rules_toml(tables, chain)
     };
-    let names: Vec<_> = load(Chain::Mainnet)
-        .unwrap()
-        .rules()
-        .iter()
-        .map(|rule| rule.name().to_owned())
-        .collect();
+    let (rules, dropped) = load(Chain::Mainnet).unwrap();
+    let names: Vec<_> = rules.rules().iter().map(|rule| rule.name()).collect();
     assert_eq!(names, ["Default"]);
+    let dropped: Vec<_> = dropped.iter().map(|rule| rule.name.as_str()).collect();
+    assert_eq!(dropped, ["Base"]);
     assert!(matches!(
         load(Chain::Base),
         Err(LoadError::Rules(CompileError::Expression { .. }))

@@ -69,7 +69,10 @@ fn parse_chain_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<C
     }
     names
         .iter()
-        .map(|name| name.parse().map_err(de::Error::custom))
+        .map(|name| {
+            name.parse()
+                .map_err(|_| de::Error::custom(format!("chain name `{name}` not supported")))
+        })
         .collect()
 }
 
@@ -112,34 +115,21 @@ pub struct RuleSetDefinition {
 }
 
 impl RuleSetDefinition {
-    /// The definition for `chain`. Each rule whose `specific-to` does not name
-    /// `chain` is left out and logged.
+    /// The definition for `chain`, and the rules whose `specific-to` does not
+    /// name `chain`. The definition leaves those rules out.
     pub fn new(
         lists: BTreeMap<String, Vec<String>>,
         rules: Vec<RuleDefinition>,
         partner_fees: Option<PartnerFees>,
         chain: Chain,
-    ) -> Self {
-        let rules = rules
-            .into_iter()
-            .filter(|rule| {
-                let applies = rule.applies_on(chain);
-                if !applies {
-                    tracing::info!(
-                        rule = %rule.name,
-                        chain = chain.as_str(),
-                        specific_to = ?rule.specific_to,
-                        "fee engine dropped a rule for other chains"
-                    );
-                }
-                applies
-            })
-            .collect();
-        Self {
+    ) -> (Self, Vec<RuleDefinition>) {
+        let (rules, dropped) = rules.into_iter().partition(|rule| rule.applies_on(chain));
+        let definition = Self {
             lists,
             rules,
             partner_fees,
-        }
+        };
+        (definition, dropped)
     }
 }
 
@@ -800,21 +790,40 @@ mod tests {
             specific_to: chains.to_vec(),
             ..rule(name, "true", "volume(1)")
         };
-        let kept = |chain| -> Vec<String> {
+        let split = |chain| {
             let rules = vec![
                 for_chains("Mainnet and BNB", &[Chain::Mainnet, Chain::Bnb]),
                 for_chains("Base", &[Chain::Base]),
                 for_chains("Everywhere", &[]),
             ];
-            RuleSetDefinition::new(Default::default(), rules, None, chain)
-                .rules
-                .into_iter()
-                .map(|rule| rule.name)
-                .collect()
+            let (definition, dropped) =
+                RuleSetDefinition::new(Default::default(), rules, None, chain);
+            let names = |rules: Vec<RuleDefinition>| -> Vec<String> {
+                rules.into_iter().map(|rule| rule.name).collect()
+            };
+            (names(definition.rules), names(dropped))
         };
-        assert_eq!(kept(Chain::Bnb), ["Mainnet and BNB", "Everywhere"]);
-        assert_eq!(kept(Chain::Base), ["Base", "Everywhere"]);
-        assert_eq!(kept(Chain::Gnosis), ["Everywhere"]);
+        assert_eq!(
+            split(Chain::Bnb),
+            (
+                vec!["Mainnet and BNB".to_owned(), "Everywhere".to_owned()],
+                vec!["Base".to_owned()]
+            )
+        );
+        assert_eq!(
+            split(Chain::Base),
+            (
+                vec!["Base".to_owned(), "Everywhere".to_owned()],
+                vec!["Mainnet and BNB".to_owned()]
+            )
+        );
+        assert_eq!(
+            split(Chain::Gnosis),
+            (
+                vec!["Everywhere".to_owned()],
+                vec!["Mainnet and BNB".to_owned(), "Base".to_owned()]
+            )
+        );
     }
 
     #[test]

@@ -37,8 +37,16 @@ pub fn load_host_rules(
     for (name, values) in host_lists {
         tables.add_host_list(name, *values)?;
     }
-    let rules =
+    let (rules, dropped) =
         fee_engine::load_rules_toml(tables, chain).context("loading the fee engine rules")?;
+    for rule in dropped {
+        tracing::info!(
+            rule = %rule.name,
+            chain = chain.as_str(),
+            specific_to = ?rule.specific_to,
+            "fee engine dropped a rule for other chains"
+        );
+    }
     rules.reset_skipped_rule_counters();
     let names: Vec<_> = rules.rules().iter().map(|rule| rule.name()).collect();
     tracing::info!(rules = ?names, "fee engine rules loaded");

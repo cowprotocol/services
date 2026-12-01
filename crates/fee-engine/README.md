@@ -75,9 +75,10 @@ A rule can have `specific-to`, a list of chain names, each as
 `load_rules_from_str` gives a `Toml` error, and `load_rules_toml` gives a
 `MalformedRule` error. A rule without `specific-to` applies on every chain.
 The host gives its `Chain` to `load_rules_toml`; `RulesToml::into_definition`
-passes it to `RuleSetDefinition::new`, which leaves out and logs each rule for
-other chains. Such a rule is not compiled or checked. `load_rules_from_str`
-keeps every rule.
+passes it to `RuleSetDefinition::new`, which leaves out each rule for other
+chains. Such a rule is not compiled or checked. `load_rules_toml` gives these
+rules back to the host, which can log them. `load_rules_from_str` keeps every
+rule.
 
 `load_rules_toml(RulesToml { lists, rules, partner_fees }, chain)` loads the same
 tables as raw `toml::Value`s, e.g. from a section of a host config, so the
