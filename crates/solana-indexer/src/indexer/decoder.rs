@@ -51,8 +51,13 @@ use {
     tokio::sync::mpsc::{self, Receiver},
 };
 
-/// The SPL Memo program.
-const MEMO_PROGRAM: Pubkey = Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+/// The SPL Memo programs, v1, v3 and v4. All three carry the memo as UTF-8
+/// instruction data.
+const MEMO_PROGRAMS: [Pubkey; 3] = [
+    Pubkey::from_str_const("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"),
+    Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"),
+    Pubkey::from_str_const("Memo4c2pN8afCj432Lb7RMVKi9PbQnnW7ewFFaV3oAH"),
+];
 
 /// What a memo naming the quote of the order created next to it starts with.
 /// The quote id follows in decimal, as in `cow:quote:42`.
@@ -843,7 +848,11 @@ fn memo_quote_id(tx: &SubscribeUpdateTransactionInfo, account_keys: &[Pubkey]) -
         .map(|instruction| (instruction.program_id_index, &instruction.data));
     let mut ids = top_level
         .chain(inner)
-        .filter(|(program, _)| account_keys.get(*program as usize) == Some(&MEMO_PROGRAM))
+        .filter(|(program, _)| {
+            account_keys
+                .get(*program as usize)
+                .is_some_and(|key| MEMO_PROGRAMS.contains(key))
+        })
         .filter_map(|(_, data)| {
             std::str::from_utf8(data)
                 .ok()?

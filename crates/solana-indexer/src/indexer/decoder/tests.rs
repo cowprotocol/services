@@ -478,7 +478,7 @@ async fn decode_reads_the_quote_id_from_the_creation_memo() {
     let with_memos = |memos: &[&[u8]]| {
         let mut instructions: Vec<_> = memos
             .iter()
-            .map(|memo| instruction(super::MEMO_PROGRAM, memo))
+            .map(|memo| instruction(super::MEMO_PROGRAMS[0], memo))
             .collect();
         instructions.push(create_order_parts().0);
         tx_from_instructions(pubkey(9), &instructions)
@@ -502,6 +502,18 @@ async fn decode_reads_the_quote_id_from_the_creation_memo() {
     ];
     for memos in ignored {
         assert_eq!(quote_ids(with_memos(memos)), [None], "{memos:?}");
+    }
+
+    // Every Memo program version counts.
+    for program in super::MEMO_PROGRAMS {
+        let memo = tx_from_instructions(
+            pubkey(9),
+            &[
+                instruction(program, b"cow:quote:42"),
+                create_order_parts().0,
+            ],
+        );
+        assert_eq!(quote_ids(memo), [Some(42)], "{program}");
     }
 
     // The same text under another program is no memo.
@@ -538,7 +550,7 @@ async fn decode_reads_the_quote_id_from_the_creation_memo() {
     let two = tx_from_instructions(
         pubkey(9),
         &[
-            instruction(super::MEMO_PROGRAM, b"cow:quote:42"),
+            instruction(super::MEMO_PROGRAMS[0], b"cow:quote:42"),
             create_order_parts().0,
             other,
         ],
