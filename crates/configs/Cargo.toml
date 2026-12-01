@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 s3 = ["dep:s3"]
-test-util = ["banned-users/test-util", "dep:tempfile", "rate-limit/test-util"]
+test-util = ["dep:tempfile", "banned-users/test-util", "rate-limit/test-util"]
 
 [dependencies]
 alloy-primitives = { workspace = true, features = ["map", "serde"] }
