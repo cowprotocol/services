@@ -45,11 +45,9 @@ where
 
 fn redact(mut err: TransportError) -> TransportError {
     if let RpcError::Transport(TransportErrorKind::Custom(inner)) = &mut err
-        && let Some(url) = inner
-            .downcast_mut::<reqwest::Error>()
-            .and_then(reqwest::Error::url_mut)
+        && let Some(http_err) = inner.downcast_mut::<reqwest::Error>()
     {
-        serde_ext::redact_url(url);
+        observe::redact::error_url(http_err);
     }
     err
 }

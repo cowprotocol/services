@@ -67,8 +67,8 @@ impl ExternalTradeFinder {
         block_stream: CurrentBlockWatcher,
         quote_ids: Arc<QuoteIdAllocator>,
     ) -> Self {
-        // A metric label, so without the URL's credentials. It keeps the path,
-        // which tells apart drivers behind one host.
+        // Metric label without credentials. The path tells apart drivers
+        // behind one host.
         let label = format!(
             "tradefinder_{}{}",
             driver.origin().ascii_serialization(),

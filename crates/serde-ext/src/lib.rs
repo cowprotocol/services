@@ -15,5 +15,5 @@ pub use self::{
     hex::Hex,
     nonempty::{deserialize_nonempty_unique_vec, deserialize_nonempty_vec},
     u256::U256,
-    url::{PartiallyRedactedUrl, deserialize_url_with_trailing_slash, redact_url},
+    url::{PartiallyRedactedUrl, deserialize_url_with_trailing_slash},
 };

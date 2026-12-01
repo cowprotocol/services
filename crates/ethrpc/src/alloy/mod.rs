@@ -24,8 +24,8 @@ pub use {evm_ext::EvmProviderExt, instrumentation::ProviderLabelingExt, wallet::
 ///
 /// [`TracingRequestIdLayer`] is installed *before* [`BatchCallLayer`] so it
 /// runs on the caller's task and can capture the tracing request id from the
-/// current span. [`RedactUrlLayer`] is installed after it so it sees the
-/// transport errors before they become strings. [`RpcHeadersLayer`] is
+/// current span. [`RedactUrlLayer`] is installed after [`BatchCallLayer`],
+/// which turns transport errors into strings. [`RpcHeadersLayer`] is
 /// installed last so it runs innermost —
 /// it must observe the packet after [`BatchCallLayer`] has coalesced calls into
 /// a batch.
