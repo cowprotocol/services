@@ -683,6 +683,7 @@ mod tests {
                     to: Some(settlement_contract),
                     input: calldata.into(),
                     from: Default::default(),
+                    error: None,
                     calls: Default::default(),
                 },
                 ..Default::default()
@@ -792,6 +793,7 @@ mod tests {
                     to: Some(settlement_contract),
                     input: calldata.into(),
                     from: Default::default(),
+                    error: None,
                     calls: Default::default(),
                 },
                 ..Default::default()
@@ -935,6 +937,7 @@ mod tests {
                     to: Some(settlement_contract),
                     input: calldata.into(),
                     from: Default::default(),
+                    error: None,
                     calls: Default::default(),
                 },
                 ..Default::default()
@@ -1110,6 +1113,7 @@ mod tests {
                     to: Some(settlement_contract),
                     input: calldata.into(),
                     from: Default::default(),
+                    error: None,
                     calls: Default::default(),
                 },
                 ..Default::default()
@@ -1271,6 +1275,7 @@ mod tests {
                     to: Some(settlement_contract),
                     input: calldata.into(),
                     from: Default::default(),
+                    error: None,
                     calls: Default::default(),
                 },
                 ..Default::default()
@@ -1444,6 +1449,7 @@ mod tests {
                     to: Some(settlement_contract),
                     input: calldata.into(),
                     from: Default::default(),
+                    error: None,
                     calls: Default::default(),
                 },
                 ..Default::default()
@@ -1671,6 +1677,7 @@ mod tests {
                     to: Some(settlement_contract),
                     input: calldata.into(),
                     from: Default::default(),
+                    error: None,
                     calls: Default::default(),
                 },
                 ..Default::default()

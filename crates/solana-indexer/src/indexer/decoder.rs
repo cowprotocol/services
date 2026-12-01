@@ -422,7 +422,8 @@ fn decode_settlement(
                 Ok(Vec::new())
             }
             // No domain event: `Initialize` bootstraps program state,
-            // `ReclaimBuffer` recovers rent, and `TransferAuthority` plus
+            // `ReclaimBuffer` recovers rent, `WithdrawNativeSol` withdraws
+            // lamports from the native SOL buffer, and `TransferAuthority` plus
             // `AddSolver`/`RemoveSolver` manage program governance, none
             // touching order state.
             // TODO: map `ReclaimOrder` to `OrderClosed`.
@@ -431,6 +432,7 @@ fn decode_settlement(
             SettlementInstruction::Initialize
             | SettlementInstruction::ReclaimOrder
             | SettlementInstruction::ReclaimBuffer
+            | SettlementInstruction::WithdrawNativeSol
             | SettlementInstruction::TransferAuthority
             | SettlementInstruction::AddSolver
             | SettlementInstruction::RemoveSolver

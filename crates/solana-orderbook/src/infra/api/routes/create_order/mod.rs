@@ -395,6 +395,29 @@ fn validate(
     if keys.first() != Some(&sponsoring.funder) {
         return Err(PlacementError::WrongFeePayer);
     }
+    let signers = usize::from(message.header().num_required_signatures);
+    // The funder pays the base fee for every required signature, and the
+    // header is client-controlled.
+    if signers != 2 {
+        return Err(PlacementError::InvalidTransaction(
+            "a creation transaction must have exactly two required signers: the funder and the \
+             owner",
+        ));
+    }
+    if transaction.signatures.len() != signers {
+        return Err(PlacementError::InvalidTransaction(
+            "a creation transaction must have exactly one signature slot per required signer",
+        ));
+    }
+    transaction
+        .sanitize()
+        .map_err(|_| PlacementError::InvalidTransaction("the transaction is malformed"))?;
+    let unique_keys: std::collections::HashSet<_> = keys.iter().collect();
+    if unique_keys.len() != keys.len() {
+        return Err(PlacementError::InvalidTransaction(
+            "a creation transaction must not contain duplicate account keys",
+        ));
+    }
     // Wallets wrap the bundle in instructions of their own, before and after
     // ours, so those sit outside the template.
     let mut bundle = Vec::with_capacity(message.instructions().len());
@@ -445,16 +468,21 @@ fn validate(
     })?;
     let uid = hash_bytes(&input.intent_bytes);
     // The signature loop below skips the funder's slot, so a funder-owned
-    // intent would be authorized by the countersign alone. The owner must
-    // also sit among the required signers: the header is client-controlled,
-    // and an owner outside it would fail only at broadcast, after winning.
+    // intent would be authorized by the countersign alone.
     if intent.owner == sponsoring.funder {
         return Err(PlacementError::InvalidTransaction(
             "the funder cannot own a sponsored order",
         ));
     }
-    let signers = usize::from(message.header().num_required_signatures);
-    if !keys.iter().take(signers).any(|key| *key == intent.owner) {
+    // The program authenticates the instruction's owner account, so that
+    // account must match the intent and occupy a required-signer index.
+    if *input.owner != intent.owner {
+        return Err(PlacementError::InvalidTransaction(
+            "the instruction owner must match the order owner",
+        ));
+    }
+    let owner_index = usize::from(instruction.accounts[0]);
+    if owner_index >= signers {
         return Err(PlacementError::InvalidSignature);
     }
     // Buying native SOL counts as buying wSOL.
@@ -1256,6 +1284,38 @@ mod tests {
         let rpc = validity_answers([false, false]);
         let valid = blockhash_valid(&rpc, &Hash::default(), Duration::from_secs(2)).await;
         assert!(!valid.unwrap());
+    }
+
+    #[test]
+    fn a_header_without_exactly_two_required_signers_is_rejected() {
+        let funder = Pubkey::new_unique();
+        let sponsoring = Sponsoring {
+            funder,
+            settlement_program: Pubkey::new_unique(),
+            rpc: validity_answers([]),
+            max_priority_fee_lamports: 0,
+            mints: Default::default(),
+            blockhash_catch_up: Duration::ZERO,
+        };
+        for signers in [1, 3] {
+            let mut message = solana_sdk::message::Message::new_with_blockhash(
+                &[],
+                Some(&funder),
+                &Hash::new_unique(),
+            );
+            message.header.num_required_signatures = signers;
+            let transaction = VersionedTransaction {
+                signatures: Vec::new(),
+                message: VersionedMessage::Legacy(message),
+            };
+            std::assert_matches!(
+                validate(&sponsoring, &transaction, ValidationParameters::default()),
+                Err(PlacementError::InvalidTransaction(
+                    "a creation transaction must have exactly two required signers: the funder \
+                     and the owner"
+                ))
+            );
+        }
     }
 
     fn set_limit(units: u32) -> Vec<u8> {

@@ -472,7 +472,23 @@ pub struct Solution {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Response {
+    // Rejected if two solutions share an id, since follow-up requests
+    // (reveal, settle) identify a solution by its id alone.
+    #[serde(deserialize_with = "deserialize_unique_solution_ids")]
     pub solutions: Vec<Solution>,
+}
+
+fn deserialize_unique_solution_ids<'de, D>(deserializer: D) -> Result<Vec<Solution>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let solutions = Vec::<Solution>::deserialize(deserializer)?;
+    if let Some(id) = solutions.iter().map(|s| s.solution_id).duplicates().next() {
+        return Err(serde::de::Error::custom(format!(
+            "duplicate solution id {id}"
+        )));
+    }
+    Ok(solutions)
 }
 
 #[cfg(test)]
@@ -546,6 +562,39 @@ mod tests {
 
         let response = serde_json::from_str::<Response>(&response).unwrap();
         assert_eq!(response.solutions[0].orders.len(), 2);
+    }
+
+    fn response_with_solution_ids(ids: &[u64]) -> String {
+        let solutions = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "solutionId": id,
+                    "submissionAddress": format!("0x{:040x}", 3),
+                    "orders": { order_uid(1): traded_order() },
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({ "solutions": solutions }).to_string()
+    }
+
+    #[test]
+    fn rejects_duplicate_solution_ids() {
+        let response = response_with_solution_ids(&[1, 2, 1]);
+
+        let err = serde_json::from_str::<Response>(&response).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate solution id 1"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn accepts_distinct_solution_ids() {
+        let response = response_with_solution_ids(&[1, 2]);
+
+        let response = serde_json::from_str::<Response>(&response).unwrap();
+        assert_eq!(response.solutions.len(), 2);
     }
 
     #[test]
