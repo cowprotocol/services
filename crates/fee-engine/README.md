@@ -272,8 +272,10 @@ check it: the host must pass false when the order has no quote.
 as the host passes them: the native token atoms that one atom of the token is
 worth, as a double. `order.sellAmount * order.sellTokenNativePrice` is the
 sell amount in native atoms (wei on mainnet), so a size threshold does not
-need a list of tokens. A price is absent when the host has none: read it
-with `.?`. The hosts pass:
+need a list of tokens. The size of a buy order is
+`order.buyAmount * order.buyTokenNativePrice`: its `sellAmount` is a limit
+that the user sets. A price is absent when the host has none: read it with
+`.?`. The hosts pass:
 
 - Autopilot auction: the auction's native prices. Every order in an
   auction has both.
@@ -281,7 +283,9 @@ with `.?`. The hosts pass:
 - Orderbook quote: the prices the quote was computed with.
 - Orderbook order placement (fast-path check): the prices of the order's
   quote. A quote read from the database has no buy token price, because the
-  database does not store it.
+  database does not store it. A rule that reads `buyTokenNativePrice` can
+  therefore give a fast-path order a different fee in this check than in
+  the quote and in the autopilot.
 
 The quote and the auction get their prices from different estimators at
 different times. An order near a threshold can therefore match one rule
@@ -290,7 +294,7 @@ token is different on each chain (ETH, xDAI, BNB, AVAX, XPL), so a
 threshold in native units is a different amount on each chain.
 
 ```
-when: order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 1e20
+when: order.kind == "sell" && order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 1e20
 fee:  volume(1)
 ```
 
