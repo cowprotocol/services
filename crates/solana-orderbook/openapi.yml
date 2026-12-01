@@ -400,7 +400,8 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           description: |
-            The order owner or the `receiver` is deny-listed (`Forbidden`).
+            The order owner, the `receiver`, or the wallet that gets the payout
+            is deny-listed (`Forbidden`).
           content:
             application/json:
               schema:

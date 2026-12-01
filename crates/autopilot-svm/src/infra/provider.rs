@@ -1080,6 +1080,34 @@ mod tests {
         );
     }
 
+    /// The cut drops the order of a banned owner for the ban, when the lookup
+    /// succeeds and when it fails.
+    #[tokio::test]
+    async fn checked_orders_drops_banned_users() {
+        let banned_order = order([0x01; 32], true);
+        let banned = Pubkey::new_from_array(banned_order.owner.0);
+        // The lookup reads the buy token account, the sell token account,
+        // then the sell and buy mints.
+        let found = serde_json::json!({
+            "context": {"slot": 1u64, "apiVersion": "2.0.0"},
+            "value": [null, null, null, null],
+        });
+        for response in [found, serde_json::json!("not an account list")] {
+            let provider = DbAuctionProvider {
+                banned_users: Arc::new(BannedUsers::from_set(HashSet::from([banned]))),
+                ..provider(Mocks::from([(RpcRequest::GetMultipleAccounts, response)]))
+            };
+            let (kept, dropped, unsettleable, unreceivable, unfunded) =
+                provider.checked_orders(vec![banned_order.clone()]).await;
+            assert!(kept.is_empty());
+            assert_eq!(dropped, [banned_order.uid]);
+            assert_eq!(
+                (unsettleable.len(), unreceivable.len(), unfunded.len()),
+                (0, 0, 0)
+            );
+        }
+    }
+
     /// The sell token account of `order()`, holding and approving its sell
     /// amount.
     fn funded_sell_account() -> serde_json::Value {

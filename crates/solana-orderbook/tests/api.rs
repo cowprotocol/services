@@ -2377,6 +2377,104 @@ async fn banned_accounts_are_refused() {
     assert_eq!(post_order_body(addr, banned_receiver).await, forbidden);
 }
 
+/// A placement is refused when a banned wallet gets the payout, also when
+/// the owner and the receiver are not banned: a banned wallet owns the
+/// existing buy token account, or a native SOL buy pays a banned wallet. The
+/// same accounts of a wallet that is not banned pass the account checks.
+#[tokio::test]
+async fn banned_payout_wallets_are_refused() {
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let banned = solana_sdk::pubkey::Pubkey::new_unique();
+    let allowed = solana_sdk::pubkey::Pubkey::new_unique();
+    let forbidden = (reqwest::StatusCode::FORBIDDEN, "Forbidden".to_owned());
+    let passed = (
+        reqwest::StatusCode::BAD_REQUEST,
+        PASSED_ACCOUNT_CHECKS.to_owned(),
+    );
+
+    let token_buy = sponsored_intent(owner.pubkey(), false);
+    let mint = buy_mint(&token_buy);
+    let mut foreign_account = token_buy.clone();
+    foreign_account.buy = cow_settlement_interface::data::intent::Asset::TokenProgram(
+        cow_settlement_interface::data::intent::TokenAsset {
+            mint,
+            token_account: solana_sdk::pubkey::Pubkey::new_unique(),
+        },
+    );
+    // The lookup reads the sell mint, the buy mint, the Clock sysvar, then
+    // the buy token account.
+    let token_lookup = |wallet| {
+        let mint = solana_testlib::account_json(&mint_account(spl_token_interface::ID));
+        solana_testlib::multiple_accounts_json([
+            mint.clone(),
+            mint,
+            serde_json::Value::Null,
+            solana_testlib::token_account_json(&buy_mint(&token_buy), &wallet),
+        ])
+    };
+    let native_buy = |wallet| {
+        let mut intent = native_buy_intent(owner.pubkey(), 1_000_000_000);
+        intent.buy = cow_settlement_interface::data::intent::Asset::Native(wallet);
+        intent
+    };
+    // The lookup reads the sell mint, the Clock sysvar, then the wallet.
+    let native_lookup = accounts_response(&[
+        Some(mint_account(spl_token_interface::ID)),
+        None,
+        Some(solana_sdk::account::Account {
+            lamports: 2_039_280,
+            owner: solana_system_interface::program::ID,
+            ..Default::default()
+        }),
+    ]);
+
+    for (name, intent, accounts, expected) in [
+        (
+            "token account of a banned wallet",
+            foreign_account.clone(),
+            token_lookup(banned),
+            &forbidden,
+        ),
+        (
+            "token account of a wallet that is not banned",
+            foreign_account,
+            token_lookup(allowed),
+            &passed,
+        ),
+        (
+            "native SOL buy into a banned wallet",
+            native_buy(banned),
+            native_lookup.clone(),
+            &forbidden,
+        ),
+        (
+            "native SOL buy into a wallet that is not banned",
+            native_buy(allowed),
+            native_lookup.clone(),
+            &passed,
+        ),
+    ] {
+        let api = Api {
+            sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
+                funder,
+                settlement_program: program_id(),
+                rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(false, accounts)),
+                max_priority_fee_lamports: 100_000,
+                mints: Default::default(),
+                blockhash_catch_up: Duration::ZERO,
+            }),
+            banned_users: Arc::new(BannedUsers::from_set([banned].into())),
+            ..mock_api().await
+        };
+        let (listener, addr) = api.bind().await.unwrap();
+        let shutdown = CancellationToken::new();
+        tokio::spawn(async move { api.serve(listener, shutdown).await.unwrap() });
+        let transaction = creation_tx(funder, &owner, &intent, vec![], true);
+        assert_eq!(&post_order(addr, transaction).await, expected, "{name}");
+    }
+}
+
 /// Placement validation runs before any database access: every rejection
 /// here answers without a live pool.
 #[tokio::test]

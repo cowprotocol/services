@@ -49,6 +49,7 @@ use {
     solana_system_interface::instruction::SystemInstruction,
     solana_token::receivable_or_creatable,
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
+    spl_token_2022_interface::{extension::StateWithExtensions, state::Account as TokenAccount},
     spl_token_interface::instruction::TokenInstruction,
     std::{
         num::NonZero,
@@ -273,7 +274,13 @@ async fn place(
         state.app_data_size_limit(),
     )
     .map_err(|err| Failure::Replied(err.into()))?;
-    check_accounts(sponsoring, &order, &token_programs).await?;
+    let payout = check_accounts(sponsoring, &order, &token_programs).await?;
+    // An existing buy token account can belong to a wallet other than the
+    // owner and the receiver, and the autopilot drops the order then.
+    state
+        .refuse_banned_users([payout])
+        .await
+        .map_err(Failure::Replied)?;
 
     // The countersign re-checks freshness, so the stored expiry only has to
     // be an upper bound: the tip cannot have moved past the blockhash's own
@@ -559,12 +566,12 @@ fn validate(
 /// account the settlement can neither pay out to nor create for the wallet
 /// it belongs to. Lamports paid to a program or a sysvar revert the
 /// settlement, and a program-owned account strands them. The payout creates
-/// a missing wallet.
+/// a missing wallet. Returns the wallet that gets the payout.
 async fn check_accounts(
     sponsoring: &Sponsoring,
     order: &db::SponsoredOrder,
     token_programs: &[(Pubkey, Pubkey)],
-) -> Result<(), Failure> {
+) -> Result<Pubkey, Failure> {
     let [sell, buy, buy_account, owner] = [
         order.sell_token,
         order.buy_token,
@@ -655,7 +662,16 @@ async fn check_accounts(
         )
         .into());
     }
-    Ok(())
+    // The same wallet as `payout_wallet` in the autopilot: the settlement
+    // creates a missing buy token account for the receiver, or else for the
+    // owner.
+    let payout = wallet.unwrap_or_else(|| {
+        token_account
+            .and_then(|account| accounts.get(&account))
+            .and_then(|account| StateWithExtensions::<TokenAccount>::unpack(&account.data).ok())
+            .map_or(receiver.unwrap_or(owner), |state| state.base.owner)
+    });
+    Ok(payout)
 }
 
 /// The quote copy to store under the order, the EVM `get_or_create_quote`:
