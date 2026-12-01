@@ -318,7 +318,7 @@ impl Solution {
             // Solver generated fulfillment does not include the fee in the
             // executed amount for sell orders.
             let executed = match trade.side() {
-                order::Side::Sell => (trade.executed().0 + trade.fee().0).into(),
+                order::Side::Sell => (trade.executed().0 + trade.network_fee().0).into(),
                 order::Side::Buy => trade.executed(),
             };
             let buy = trade.buy();
