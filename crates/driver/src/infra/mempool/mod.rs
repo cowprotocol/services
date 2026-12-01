@@ -15,35 +15,20 @@ use {
     anyhow::Context,
     dashmap::DashMap,
     eth_domain_types as eth,
+    serde_ext::PartiallyRedactedUrl,
     std::sync::Arc,
-    url::Url,
 };
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub target_confirm_time: std::time::Duration,
     pub retry_interval: std::time::Duration,
     /// Optional block number to use when fetching nonces. If None, uses the
     /// web3 lib's default behavior, which is `latest`.
     pub nonce_block_number: Option<BlockNumberOrTag>,
-    pub url: Url,
+    pub url: PartiallyRedactedUrl,
     pub name: String,
     pub revert_protection: RevertProtection,
-}
-
-/// Prints only the host of `url`, because the rest of the URL can hold
-/// credentials.
-impl std::fmt::Debug for Config {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Config")
-            .field("target_confirm_time", &self.target_confirm_time)
-            .field("retry_interval", &self.retry_interval)
-            .field("nonce_block_number", &self.nonce_block_number)
-            .field("url", &self.url.host_str().unwrap_or_default())
-            .field("name", &self.name)
-            .field("revert_protection", &self.revert_protection)
-            .finish()
-    }
 }
 
 /// Don't submit transactions with high revert risk (i.e. transactions
@@ -254,27 +239,5 @@ fn log_rpc_error_code(err: &TransportError) {
              the sequencer"
         ),
         Some(code) => tracing::warn!("unexpected error code {code}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn debug_prints_only_the_url_host() {
-        let config = Config {
-            target_confirm_time: Default::default(),
-            retry_interval: Default::default(),
-            nonce_block_number: None,
-            url: "https://user:SECRET@node.example/v2/SECRET?key=SECRET"
-                .parse()
-                .unwrap(),
-            name: "node.example".to_owned(),
-            revert_protection: RevertProtection::Disabled,
-        };
-        let debug = format!("{config:?}");
-        assert!(debug.contains(r#"url: "node.example""#), "{debug}");
-        assert!(!debug.contains("SECRET"), "{debug}");
     }
 }

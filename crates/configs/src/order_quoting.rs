@@ -1,4 +1,4 @@
-use {serde::Deserialize, std::time::Duration, url::Url};
+use {serde::Deserialize, serde_ext::PartiallyRedactedUrl, std::time::Duration};
 
 const fn default_eip1271_onchain_quote_validity() -> Duration {
     Duration::from_mins(10)
@@ -14,23 +14,12 @@ const fn default_fast_path_quote_validity() -> Duration {
 }
 
 /// Reference to an external solver used for price estimation during quoting.
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(any(test, feature = "test-util"), derive(serde::Serialize))]
 #[serde(rename_all = "kebab-case")]
 pub struct ExternalSolver {
     pub name: String,
-    pub url: Url,
-}
-
-/// Prints only the host of `url`, because the rest of the URL can hold
-/// credentials.
-impl std::fmt::Debug for ExternalSolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExternalSolver")
-            .field("name", &self.name)
-            .field("url", &self.url.host_str().unwrap_or_default())
-            .finish()
-    }
+    pub url: PartiallyRedactedUrl,
 }
 
 /// Configuration for the order quoting / creation process.

@@ -319,7 +319,7 @@ impl<'a> PriceEstimatorFactory<'a> {
 
     fn get_estimator(&mut self, solver: &ExternalSolver) -> Result<&EstimatorEntry> {
         let params = ExternalEstimatorParams {
-            driver: solver.url.clone(),
+            driver: solver.url.0.clone(),
         };
         if !self.estimators.contains_key(&solver.name) {
             let estimator =

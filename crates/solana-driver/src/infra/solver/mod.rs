@@ -164,11 +164,18 @@ impl Solver {
     }
 }
 
+/// Drops the URL, because the solver endpoint can hold a token in its path.
+impl From<reqwest::Error> for Error {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err.without_url())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     /// An HTTP error occurred while talking to the solver.
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     /// The solver returned a non-success HTTP status.
     #[error("solver returned HTTP {status}: {body}")]
     HttpStatus {

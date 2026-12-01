@@ -170,12 +170,12 @@ struct SubmissionConfig {
 impl SubmissionConfig {
     /// One receiver for each URL, named after the URL host.
     fn to_domain(&self) -> infra::config::Receiver {
-        let mempool = |name, url, revert_protection| infra::mempool::Config {
+        let mempool = |name, url: Url, revert_protection| infra::mempool::Config {
             target_confirm_time: self.target_confirm_time,
             retry_interval: self.retry_interval,
             nonce_block_number: self.nonce_block_number.map(Into::into),
             name,
-            url,
+            url: serde_ext::PartiallyRedactedUrl(url),
             revert_protection,
         };
         match &self.receiver {

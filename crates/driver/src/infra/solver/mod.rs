@@ -184,7 +184,7 @@ impl From<AwsSigner> for Account {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(derive_more::Debug, Clone)]
 pub struct Config {
     /// The endpoint of the solver, including the path (commonly "/solve").
     pub endpoint: url::Url,
@@ -197,7 +197,9 @@ pub struct Config {
     pub account: Account,
     /// How much time to spend for each step of the solving and competition.
     pub timeouts: Timeouts,
-    /// HTTP headers that should be added to every request.
+    /// HTTP headers that should be added to every request. `Debug` shows only
+    /// their names, because the values often hold API keys.
+    #[debug("{:?}", request_headers.keys().collect::<Vec<_>>())]
     pub request_headers: HashMap<String, String>,
     /// Whether this solver supports fast-path (out-of-competition) execution.
     pub fast_path_enabled: bool,

@@ -1,7 +1,36 @@
 use {
-    serde::{Deserialize, Deserializer},
+    serde::{Deserialize, Deserializer, Serialize},
+    std::{fmt, ops::Deref},
     url::Url,
 };
+
+/// A URL whose `Debug` output is only its host, because the rest of a URL can
+/// hold credentials. It (de)serializes as the full URL.
+#[derive(Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct PartiallyRedactedUrl(pub Url);
+
+impl fmt::Debug for PartiallyRedactedUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.0.host_str().unwrap_or_default(), f)
+    }
+}
+
+impl Deref for PartiallyRedactedUrl {
+    type Target = Url;
+
+    fn deref(&self) -> &Url {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for PartiallyRedactedUrl {
+    type Err = url::ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(Self)
+    }
+}
 
 /// Deserialize a URL and make sure its path ends with a slash.
 pub fn deserialize_url_with_trailing_slash<'de, D>(deserializer: D) -> Result<Url, D::Error>
@@ -31,6 +60,15 @@ mod tests {
             url.join("solve").unwrap().as_str(),
             "http://localhost:8001/api/solve"
         );
+    }
+
+    #[test]
+    fn partially_redacted_url_debug_is_only_the_host() {
+        let url: PartiallyRedactedUrl =
+            serde_json::from_str(r#""https://user:SECRET@node.example/v2/SECRET?k=SECRET""#)
+                .unwrap();
+        assert_eq!(format!("{url:?}"), r#""node.example""#);
+        assert!(url.as_str().contains("SECRET"));
     }
 
     #[test]

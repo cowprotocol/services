@@ -1,5 +1,6 @@
 use {
     serde::Deserialize,
+    serde_ext::PartiallyRedactedUrl,
     std::fmt::{self, Display, Formatter},
     url::Url,
 };
@@ -75,23 +76,12 @@ impl Display for NativePriceEstimators {
 }
 
 /// Reference to an external solver by name and URL.
-#[derive(Clone, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[cfg_attr(any(test, feature = "test-util"), derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub struct ExternalSolver {
     pub name: String,
-    pub url: Url,
-}
-
-/// Prints only the host of `url`, because the rest of the URL can hold
-/// credentials.
-impl fmt::Debug for ExternalSolver {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExternalSolver")
-            .field("name", &self.name)
-            .field("url", &self.url.host_str().unwrap_or_default())
-            .finish()
-    }
+    pub url: PartiallyRedactedUrl,
 }
 
 /// A single native-price estimation backend.
@@ -111,7 +101,10 @@ pub enum NativePriceEstimator {
 
 impl NativePriceEstimator {
     pub const fn driver(name: String, url: Url) -> Self {
-        Self::Driver(ExternalSolver { name, url })
+        Self::Driver(ExternalSolver {
+            name,
+            url: PartiallyRedactedUrl(url),
+        })
     }
 
     pub const fn forwarder(url: Url) -> Self {
