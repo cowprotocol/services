@@ -11,7 +11,7 @@ use {
     cow_settlement_interface::token_program::TokenProgram,
     moka::sync::Cache,
     solana_sdk::{
-        account::{Account, from_account},
+        account::Account,
         clock::Clock,
         program_pack::Pack,
         pubkey::Pubkey,
@@ -202,7 +202,7 @@ impl MintLookup<'_> {
     pub fn resolve(mut self, accounts: &HashMap<Pubkey, Account>) -> HashMap<Pubkey, MintVerdict> {
         let epoch = accounts
             .get(&clock::ID)
-            .and_then(from_account::<Clock, _>)
+            .and_then(|account| account.deserialize_data::<Clock>().ok())
             .map(|clock| clock.epoch);
         for mint in self.unread {
             let verdict = mint_verdict(accounts.get(&mint), epoch);
@@ -306,7 +306,7 @@ fn refuses_non_confidential_credits(state: &StateWithExtensions<'_, TokenAccount
 mod tests {
     use {
         super::*,
-        solana_sdk::{account::create_account_for_test, clock::Clock},
+        solana_sdk::{clock::Clock, sysvar},
         solana_testlib::{classic_mint, token_2022_account, token_2022_mint},
         spl_token_2022_interface::extension::{
             BaseStateWithExtensionsMut,
@@ -348,10 +348,15 @@ mod tests {
 
     /// The Clock sysvar account at `epoch`.
     fn clock_at(epoch: u64) -> Account {
-        create_account_for_test(&Clock {
-            epoch,
-            ..Clock::default()
-        })
+        Account::new_data(
+            1,
+            &Clock {
+                epoch,
+                ..Clock::default()
+            },
+            &sysvar::ID,
+        )
+        .unwrap()
     }
 
     /// The program moves classic mints and Token-2022 mints whose extension
@@ -707,8 +712,8 @@ mod tests {
         );
         let receiving = token_2022_account(&mint, &[], |_| {});
         let system = solana_system_interface::program::ID;
-        let lamports_only = Account::new(890_880, 0, &system);
-        let with_data = Account::new(890_880, 1, &system);
+        let lamports_only = Account::empty(890_880, &system);
+        let with_data = Account::new_with_data(890_880, vec![0], &system);
         let program = Some(TokenProgram::Token2022);
         let lands =
             |found, account| receivable_or_creatable(found, account, &mint, &owner, program);
