@@ -142,8 +142,9 @@ pub enum Dex {
 }
 
 impl Dex {
-    /// Price `order` for the settlement signer `user` without building its
-    /// swap.
+    /// Price `order` for the settlement signer `user`.
+    /// The user is necessary because, in some cases, it is necessary to build
+    /// the actual swap instructions.
     pub async fn quote(&self, order: &Order, user: &Pubkey) -> Result<Quote, Error> {
         match self {
             Dex::Jupiter(jupiter) => jupiter.quote(order, user).await,
