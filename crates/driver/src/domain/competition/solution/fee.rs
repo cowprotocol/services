@@ -53,7 +53,6 @@ use {
         error::Math,
         trade::{ClearingPrices, Fulfillment},
     },
-    crate::domain::competition::order::{FeePolicy, Side},
     eth_domain_types as eth,
 };
 
@@ -62,93 +61,25 @@ impl Fulfillment {
     /// one.
     ///
     /// Each fee is taken in the surplus token from the leg the one before
-    /// left. The module docs explain why it has to stay in that token.
-    pub fn with_protocol_fees(&self, prices: ClearingPrices) -> Result<Self, Error> {
-        // No protocol fees means we don't have to adjust `self`.
-        if self.order().protocol_fees.is_empty() {
+    /// left, see [`protocol_fees::apply_protocol_fees`]. The module docs
+    /// explain why it has to stay in that token.
+    ///
+    /// Fails with [`Math::Negative`] when a surplus policy meets a fill under
+    /// its limit price. The settlement contract's limit check rejects such a
+    /// fill, and every later fee only pushes it further under.
+    pub fn with_protocol_fees(&self, prices: ClearingPrices) -> Result<Self, Math> {
+        let policies: Vec<_> = self
+            .order()
+            .protocol_fees
+            .iter()
+            .map(protocol_fees::FeePolicy::from)
+            .collect();
+        if policies.is_empty() {
             return Ok(self.clone());
         }
-        let mut fill = self.fill_at(&prices)?;
-        let mut total_fees = eth::SurplusTokenAmount::default();
-        for policy in &self.order().protocol_fees {
-            let fee_in_surplus_token = self.protocol_fee_from(&fill, policy)?;
-            // Update surplus token side with newly computed fee amount.
-            match self.order().side {
-                Side::Sell => {
-                    fill.executed_buy = fill
-                        .executed_buy
-                        .checked_sub(fee_in_surplus_token.0)
-                        .ok_or(Math::Negative)?
-                }
-                Side::Buy => {
-                    fill.executed_sell = fill
-                        .executed_sell
-                        .checked_add(fee_in_surplus_token.0)
-                        .ok_or(Math::Overflow)?
-                }
-            }
-            total_fees = eth::SurplusTokenAmount(
-                total_fees
-                    .0
-                    .checked_add(fee_in_surplus_token.0)
-                    .ok_or(Math::Overflow)?,
-            );
-        }
-        // After we know the final total fee amount we can simply add that to
-        // `self`.
+        let fee = protocol_fees::apply_protocol_fees(&mut self.fill_at(&prices)?, &policies)?;
         self.clone()
-            .with_additional_protocol_fee(total_fees)
-            .map_err(Into::into)
-    }
-
-    /// The fee `policy` takes from `fill`. Unlike
-    /// [`protocol_fees::fee_shares_before_settlement`], a surplus policy takes
-    /// no surplus share from a fill under its limit price instead of failing.
-    fn protocol_fee_from(
-        &self,
-        fill: &protocol_fees::Order,
-        policy: &FeePolicy,
-    ) -> Result<eth::SurplusTokenAmount, Math> {
-        let generic = protocol_fees::FeePolicy::from(policy);
-        let shares = match (
-            protocol_fees::fee_shares_before_settlement(fill, &generic),
-            generic,
-        ) {
-            (Ok(shares), _) => shares,
-            // A fill under its limit price has no surplus. The settlement
-            // simulation rejects such fills.
-            (
-                Err(chain_types::MathError::Negative),
-                protocol_fees::FeePolicy::Surplus {
-                    max_volume_factor, ..
-                },
-            ) => protocol_fees::FeeShares {
-                surplus: Some(eth::U256::ZERO),
-                volume: protocol_fees::volume_share_before_settlement(fill, max_volume_factor)
-                    .map_err(Math::from)?,
-            },
-            (Err(err), _) => return Err(Math::from(err)),
-        };
-        let protocol_fee = eth::SurplusTokenAmount(shares.fee());
-        match shares.surplus {
-            Some(fee_from_surplus) => tracing::debug!(
-                uid = ?self.order().uid,
-                fee_from_surplus = ?eth::SurplusTokenAmount(fee_from_surplus),
-                fee_from_volume = ?eth::SurplusTokenAmount(shares.volume),
-                ?protocol_fee,
-                executed_sell = ?fill.executed_sell,
-                executed_buy = ?fill.executed_buy,
-                "calculated protocol fee"
-            ),
-            None => tracing::debug!(
-                uid = ?self.order().uid,
-                fee_from_volume = ?eth::SurplusTokenAmount(shares.volume),
-                executed_sell = ?fill.executed_sell,
-                executed_buy = ?fill.executed_buy,
-                "calculated protocol fee"
-            ),
-        }
-        Ok(protocol_fee)
+            .with_additional_protocol_fee(eth::SurplusTokenAmount(fee))
     }
 
     /// The fill as `protocol_fees` sees it: the signed limit and the legs
@@ -168,12 +99,6 @@ impl Fulfillment {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error(transparent)]
-    Math(#[from] Math),
-}
-
 // todo: should be removed once integration tests are implemented
 #[cfg(test)]
 mod tests {
@@ -182,11 +107,10 @@ mod tests {
         crate::{
             domain::competition::{
                 self,
-                order::{self, signature},
+                order::{self, FeePolicy, Side, signature},
             },
             util,
         },
-        rand::{Rng, SeedableRng, rngs::StdRng},
         std::sync::Arc,
     };
 
@@ -240,147 +164,6 @@ mod tests {
                     Side::Buy => buy_amount,
                 })),
             },
-        }
-    }
-
-    fn random_policy(rng: &mut StdRng) -> FeePolicy {
-        let factor = rng.random_range(0.0..=0.5);
-        let max_volume_factor = rng.random_range(0.0..=0.5);
-        match rng.random_range(0..3) {
-            0 => FeePolicy::Volume {
-                factor,
-                contributes_to_score: rng.random_bool(0.5),
-            },
-            1 => FeePolicy::Surplus {
-                factor,
-                max_volume_factor,
-            },
-            _ => {
-                let sell_amount = rng.random_range(1..=1u64 << 48);
-                FeePolicy::PriceImprovement {
-                    factor,
-                    max_volume_factor,
-                    quote: order::Quote {
-                        sell: sell(sell_amount),
-                        buy: buy(rng.random_range(1..=1u64 << 48)),
-                        fee: sell(rng.random_range(0..=sell_amount / 2)),
-                        solver: eth::Address::repeat_byte(9),
-                    },
-                }
-            }
-        }
-    }
-
-    /// A partially filled fulfillment on either side with a fee already in it,
-    /// at uniform prices that mostly put it over its limit and sometimes
-    /// under, the legs scaled by a random factor plus a jitter below that
-    /// factor, so deriving the legs back has to round. A few buy fills
-    /// execute nothing.
-    fn random_fulfillment(rng: &mut StdRng) -> (Fulfillment, ClearingPrices) {
-        let side = if rng.random_bool(0.5) {
-            Side::Sell
-        } else {
-            Side::Buy
-        };
-        let sell_amount = rng.random_range(1..=1u64 << 48);
-        let buy_amount = rng.random_range(1..=1u64 << 48);
-        let policies = (0..rng.random_range(0..=3))
-            .map(|_| random_policy(rng))
-            .collect();
-        let order = order(sell_amount, buy_amount, side, policies);
-        let (executed, fee) = match side {
-            Side::Sell => {
-                let total = rng.random_range(1..=sell_amount);
-                let fee = rng.random_range(0..total);
-                (total - fee, fee)
-            }
-            Side::Buy => (
-                if rng.random_bool(0.02) {
-                    0
-                } else {
-                    rng.random_range(1..=buy_amount)
-                },
-                rng.random_range(0..=sell_amount / 10),
-            ),
-        };
-        let scale = rng.random_range(1..=1_000u64);
-        let jitter = rng.random_range(0..scale);
-        let surplus = rng.random_range(0..=1u64 << 47);
-        let wide = |amount: u64| u128::from(amount);
-        let prices = match side {
-            Side::Sell => {
-                let at_limit =
-                    (wide(buy_amount) * wide(executed + fee)).div_ceil(wide(sell_amount));
-                let bought = at_limit - rng.random_range(0..=at_limit / 50) + wide(surplus);
-                ClearingPrices {
-                    sell: eth::U256::from(bought * wide(scale) + wide(jitter)),
-                    buy: eth::U256::from(wide(executed) * wide(scale)),
-                }
-            }
-            Side::Buy => {
-                let limit = wide(sell_amount) * wide(executed) / wide(buy_amount);
-                let sold = limit
-                    .saturating_sub(wide(fee))
-                    .saturating_sub(wide(surplus))
-                    .max(1);
-                ClearingPrices {
-                    sell: eth::U256::from(wide(executed.max(1)) * wide(scale)),
-                    buy: eth::U256::from(sold * wide(scale) + wide(jitter)),
-                }
-            }
-        };
-        let fulfillment = Fulfillment::new(
-            order,
-            order::TargetAmount(eth::U256::from(executed)),
-            order::SellAmount(eth::U256::from(fee)),
-        )
-        .unwrap();
-        (fulfillment, prices)
-    }
-
-    /// The fees are the ones the generic forward math takes in the surplus
-    /// token, and the fulfillment settles at the legs it leaves.
-    #[test]
-    fn fees_match_the_generic_forward_math() {
-        let mut rng = StdRng::seed_from_u64(0xfee5);
-        let mut compared = Vec::new();
-        for _ in 0..5_000 {
-            let (fulfillment, prices) = random_fulfillment(&mut rng);
-            let policies: Vec<_> = fulfillment
-                .order()
-                .protocol_fees
-                .iter()
-                .map(protocol_fees::FeePolicy::from)
-                .collect();
-            let mut fill = fulfillment.fill_at(&prices).unwrap();
-            // The generic math refuses a surplus policy on a fill under its
-            // limit, which the driver leaves to the settlement simulation.
-            let Ok(expected) = protocol_fees::apply_protocol_fees(&mut fill, &policies) else {
-                continue;
-            };
-            let actual = fulfillment.with_protocol_fees(prices).unwrap();
-            assert_eq!(actual.protocol_fee().0, expected, "{fulfillment:?}");
-            assert_eq!(
-                actual.sell_amount(&prices).unwrap().0,
-                fill.executed_sell,
-                "{fulfillment:?}"
-            );
-            assert_eq!(
-                actual.buy_amount(&prices).unwrap().0,
-                fill.executed_buy,
-                "{fulfillment:?}"
-            );
-            compared.push((fulfillment.order().side, policies.is_empty()));
-        }
-        for side in [Side::Sell, Side::Buy] {
-            let count = compared
-                .iter()
-                .filter(|(s, no_policies)| *s == side && !no_policies)
-                .count();
-            assert!(
-                count > 200,
-                "{side:?}: {count} fulfillments with policies compared"
-            );
         }
     }
 
@@ -506,10 +289,10 @@ mod tests {
         assert_eq!(settled.buy_amount(&prices).unwrap().0, bought - fee);
     }
 
-    /// A surplus policy takes nothing from a fill under its limit price. The
-    /// settlement simulation rejects the fill.
+    /// A surplus policy fails on a fill under its limit price, which the
+    /// settlement contract would reject.
     #[test]
-    fn a_fill_under_its_limit_takes_no_surplus_fee() {
+    fn a_surplus_fee_on_a_fill_under_its_limit_fails() {
         let order = order(
             1_000,
             2_000,
@@ -529,14 +312,16 @@ mod tests {
             sell: eth::U256::from(1_900),
             buy: eth::U256::from(1_000),
         };
-        let applied = fulfillment.with_protocol_fees(prices).unwrap();
-        assert_eq!(applied.protocol_fee().0, eth::U256::ZERO);
+        assert!(matches!(
+            fulfillment.with_protocol_fees(prices),
+            Err(Math::Negative)
+        ));
     }
 
-    /// A fill with nothing executed has no surplus, so a surplus policy takes
-    /// nothing. The settlement simulation rejects the fill.
+    /// A buy fill with nothing executed still pays the network fee, so it is
+    /// under its limit price and a surplus policy fails on it.
     #[test]
-    fn a_fill_with_nothing_executed_takes_no_surplus_fee() {
+    fn a_surplus_fee_on_a_fill_with_nothing_executed_fails() {
         let order = order(
             1_000,
             2_000,
@@ -556,7 +341,9 @@ mod tests {
             sell: eth::U256::from(2),
             buy: eth::U256::from(1),
         };
-        let applied = fulfillment.with_protocol_fees(prices).unwrap();
-        assert_eq!(applied.protocol_fee().0, eth::U256::ZERO);
+        assert!(matches!(
+            fulfillment.with_protocol_fees(prices),
+            Err(Math::Negative)
+        ));
     }
 }

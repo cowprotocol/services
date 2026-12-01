@@ -230,7 +230,9 @@ impl Solution {
                         buy: solution.prices
                             [&fulfillment.order().buy.token.as_erc20(solution.weth)],
                     };
-                    let fulfillment = fulfillment.with_protocol_fees(prices)?;
+                    let fulfillment = fulfillment
+                        .with_protocol_fees(prices)
+                        .map_err(error::Solution::ProtocolFee)?;
                     trades.push(Trade::Fulfillment(fulfillment))
                 }
                 Trade::Jit(_) => trades.push(trade),
@@ -869,7 +871,7 @@ pub mod error {
         #[error("invalid clearing prices")]
         InvalidClearingPrices,
         #[error(transparent)]
-        ProtocolFee(#[from] fee::Error),
+        ProtocolFee(Math),
         #[error("invalid JIT trade")]
         InvalidJitTrade(Trade),
     }
