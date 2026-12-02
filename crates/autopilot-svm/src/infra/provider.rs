@@ -20,10 +20,13 @@ use {
     sqlx::PgPool,
     std::{
         collections::{HashMap, HashSet},
-        sync::Mutex,
+        sync::{Arc, Mutex},
         time::{Duration, SystemTime, UNIX_EPOCH},
     },
 };
+
+/// The accounts banned from trading.
+pub type BannedUsers = banned_users::Users<Pubkey>;
 
 /// Cuts auctions from the open orders the indexer persisted.
 pub struct DbAuctionProvider {
@@ -39,6 +42,8 @@ pub struct DbAuctionProvider {
     protocol_fees: ProtocolFees,
     /// The verdicts on the mints the cuts read so far.
     mints: MintVerdicts,
+    /// The accounts whose orders stay out of every auction.
+    banned_users: Arc<BannedUsers>,
     /// Block height of the last successful lookup.
     last_block_height: Mutex<Option<i64>>,
     /// How long an order may wait for its quote decision before a cut takes
@@ -47,6 +52,7 @@ pub struct DbAuctionProvider {
 }
 
 impl DbAuctionProvider {
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         pool: PgPool,
         rpc: SolanaRPC,
@@ -55,6 +61,7 @@ impl DbAuctionProvider {
         prices: NativePrices,
         state_pda: Pubkey,
         protocol_fees: ProtocolFees,
+        banned_users: Arc<BannedUsers>,
     ) -> Self {
         Self {
             pool,
@@ -64,6 +71,7 @@ impl DbAuctionProvider {
             state_pda,
             protocol_fees,
             mints: MintVerdicts::default(),
+            banned_users,
             last_block_height: Mutex::default(),
             quote_link_grace_period,
         }
@@ -92,23 +100,14 @@ impl DbAuctionProvider {
         }
     }
 
-    /// Drop orders whose settlement would revert: those on a mint the program
-    /// cannot move, then those whose buy token account cannot receive the
-    /// payout, then those whose sell token account cannot fund the sell
-    /// amount. The mints without a cached verdict and both token accounts
-    /// share one lookup. When it fails every order passes, a doomed order then
-    /// costs one failed settlement instead of the whole cut. Returns the kept
-    /// orders and the uids dropped for their mint, for their buy token account
-    /// and for their sell token account.
-    async fn checked_orders(
-        &self,
-        orders: Vec<Order>,
-    ) -> (
-        Vec<Order>,
-        Vec<IntentHash>,
-        Vec<IntentHash>,
-        Vec<IntentHash>,
-    ) {
+    /// Drop orders of banned users, then orders whose settlement would revert:
+    /// those on a mint the program cannot move, then those whose buy token
+    /// account cannot receive the payout, then those whose sell token account
+    /// cannot fund the sell amount. The mints without a cached verdict and both
+    /// token accounts share one lookup. When it fails only the ban check runs,
+    /// without the buy token accounts, and every other order passes. A doomed
+    /// order then costs one failed settlement instead of the whole cut.
+    async fn checked_orders(&self, orders: Vec<Order>) -> CheckedOrders {
         let lookup = self.mints.lookup(orders.iter().flat_map(token_mints));
         let buy_accounts = orders
             .iter()
@@ -124,15 +123,32 @@ impl DbAuctionProvider {
         {
             Ok(accounts) => accounts,
             Err(err) => {
-                tracing::warn!(?err, "order account lookup failed, keeping all orders");
-                return (orders, Vec::new(), Vec::new(), Vec::new());
+                tracing::warn!(
+                    ?err,
+                    "order account lookup failed, skipping the account checks"
+                );
+                let (orders, banned) =
+                    orders_of_unbanned_users(orders, &self.banned_users, &HashMap::new()).await;
+                return CheckedOrders {
+                    orders,
+                    banned,
+                    ..Default::default()
+                };
             }
         };
+        let (orders, banned) =
+            orders_of_unbanned_users(orders, &self.banned_users, &accounts).await;
         let verdicts = lookup.resolve(&accounts);
         let (orders, unsettleable) = settleable_orders(orders, &verdicts);
         let (orders, unreceivable) = receivable_orders(orders, &accounts, &verdicts);
         let (orders, unfunded) = funded_orders(orders, &accounts, &self.state_pda);
-        (orders, unsettleable, unreceivable, unfunded)
+        CheckedOrders {
+            orders,
+            banned,
+            unsettleable,
+            unreceivable,
+            unfunded,
+        }
     }
 
     /// Record each pending sponsored order the cut drops for a dead creation,
@@ -331,7 +347,14 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
         self.track_filtered_orders(OrderFilterReason::ZeroRemainingLeg, unfillable);
         let (orders, unpayable) = payable_orders(orders);
         self.track_filtered_orders(OrderFilterReason::UnpayableNativeBuy, unpayable);
-        let (orders, unsettleable, unreceivable, unfunded) = self.checked_orders(orders).await;
+        let CheckedOrders {
+            orders,
+            banned,
+            unsettleable,
+            unreceivable,
+            unfunded,
+        } = self.checked_orders(orders).await;
+        self.track_filtered_orders(OrderFilterReason::BannedUser, banned);
         self.track_filtered_orders(OrderFilterReason::UnsettleableMint, unsettleable);
         self.track_filtered_orders(OrderFilterReason::UnreceivableBuyTokenAccount, unreceivable);
         self.track_filtered_orders(OrderFilterReason::UnfundedSellTokenAccount, unfunded);
@@ -412,11 +435,30 @@ fn auction_snapshot(tip: u64, auction: &crate::domain::auction::Auction) -> serd
     })
 }
 
+/// The orders that pass the checks of an auction cut, and the uids of the
+/// dropped orders by the check that drops them.
+#[derive(Default)]
+struct CheckedOrders {
+    orders: Vec<Order>,
+    /// The owner, the receiver, the buy token account, or the wallet that
+    /// gets the payout is banned.
+    banned: Vec<IntentHash>,
+    /// The settlement program cannot move the sell or buy mint.
+    unsettleable: Vec<IntentHash>,
+    /// The buy token account cannot receive the payout.
+    unreceivable: Vec<IntentHash>,
+    /// The sell token account cannot fund the sell amount.
+    unfunded: Vec<IntentHash>,
+}
+
 /// Why an auction cut leaves an order out.
 #[derive(Clone, Copy)]
 enum OrderFilterReason {
     /// A settlement from an earlier auction can still land.
     InFlight,
+    /// The owner, the receiver, the buy token account, or the wallet that
+    /// gets the payout is banned.
+    BannedUser,
     /// A prior fill scaled a remaining leg down to zero.
     ZeroRemainingLeg,
     /// The settlement cannot pay out the native SOL buy.
@@ -435,6 +477,7 @@ impl OrderFilterReason {
     fn as_str(self) -> &'static str {
         match self {
             Self::InFlight => "in_flight",
+            Self::BannedUser => "banned_user",
             Self::ZeroRemainingLeg => "zero_remaining_leg",
             Self::UnpayableNativeBuy => "unpayable_native_buy",
             Self::UnsettleableMint => "unsettleable_mint",
@@ -462,6 +505,45 @@ struct Metrics {
 
 fn metrics() -> &'static Metrics {
     Metrics::instance(observe::metrics::get_storage_registry()).unwrap()
+}
+
+/// Drop orders whose owner, receiver, buy token account or payout wallet is
+/// banned. Returns the kept orders and the uids of the dropped ones.
+async fn orders_of_unbanned_users(
+    orders: Vec<Order>,
+    banned_users: &BannedUsers,
+    accounts: &HashMap<Pubkey, Account>,
+) -> (Vec<Order>, Vec<IntentHash>) {
+    // An address can be there twice, which does no harm.
+    let order_addresses = |order: &Order| {
+        [
+            Pubkey::new_from_array(order.owner.0),
+            Pubkey::new_from_array(order.buy_account_owner().0),
+            Pubkey::new_from_array(order.buy_token_account.0),
+            payout_wallet(order, accounts),
+        ]
+    };
+    let banned_addresses = banned_users
+        .banned(orders.iter().flat_map(order_addresses))
+        .await;
+    let (orders, dropped): (Vec<_>, Vec<_>) = orders.into_iter().partition(|order| {
+        !order_addresses(order)
+            .iter()
+            .any(|address| banned_addresses.contains(address))
+    });
+
+    (orders, dropped.into_iter().map(|order| order.uid).collect())
+}
+
+/// The wallet that gets the order's payout.
+fn payout_wallet(order: &Order, accounts: &HashMap<Pubkey, Account>) -> Pubkey {
+    let account = Pubkey::new_from_array(order.buy_token_account.0);
+    solana_token::payout_wallet(
+        accounts.get(&account),
+        &account,
+        &Pubkey::new_from_array(order.buy_token.0),
+        &Pubkey::new_from_array(order.buy_account_owner().0),
+    )
 }
 
 /// Whether the indexer's processed slot trails the tip beyond the allowed
@@ -612,6 +694,7 @@ mod tests {
         crate::domain::auction::OrderKind,
         chain_types::solana::{AppData, IntentHash, NATIVE_SOL, Pubkey as ChainPubkey},
         cow_solana_rpc::{Mocks, RpcRequest},
+        solana_sdk::program_pack::Pack,
         solana_testlib::{account_json, token_2022_mint},
         spl_token_2022_interface::extension::{
             BaseStateWithExtensionsMut,
@@ -656,6 +739,7 @@ mod tests {
             NativePrices::seeded([]),
             Pubkey::new_from_array(crate::tests::STATE_PDA),
             ProtocolFees::default(),
+            Arc::new(BannedUsers::none()),
         )
     }
 
@@ -711,7 +795,11 @@ mod tests {
             order(ata, false),
             prefunded(prefunded_ata),
         ];
-        let (kept, _, dropped, _) = provider.checked_orders(orders).await;
+        let CheckedOrders {
+            orders: kept,
+            unreceivable: dropped,
+            ..
+        } = provider.checked_orders(orders).await;
         let kept: Vec<[u8; 32]> = kept.iter().map(|order| order.buy_token_account.0).collect();
         assert_eq!(kept, [[0x01; 32], ata, prefunded_ata]);
         assert_eq!(
@@ -749,7 +837,11 @@ mod tests {
         let owners_ata =
             associated_token_address(&order([0; 32], false), &spl_token_interface::ID).to_bytes();
         let orders = vec![received(receivers_ata), received(owners_ata)];
-        let (kept, _, dropped, _) = provider.checked_orders(orders).await;
+        let CheckedOrders {
+            orders: kept,
+            unreceivable: dropped,
+            ..
+        } = provider.checked_orders(orders).await;
         let kept: Vec<_> = kept.iter().map(|order| order.uid).collect();
         assert_eq!(kept, [IntentHash(receivers_ata)]);
         assert_eq!(dropped, [IntentHash(owners_ata)]);
@@ -800,7 +892,7 @@ mod tests {
         let kept: Vec<[u8; 32]> = provider
             .checked_orders(orders)
             .await
-            .0
+            .orders
             .iter()
             .map(|order| order.buy_token_account.0)
             .collect();
@@ -918,6 +1010,68 @@ mod tests {
         }
     }
 
+    /// An order stays out when its owner, its receiver, its buy token account
+    /// or the wallet that owns that account is banned.
+    #[tokio::test]
+    async fn drops_orders_of_banned_users() {
+        let banned = ChainPubkey([0x99; 32]);
+        let banned_users = BannedUsers::from_set(HashSet::from([Pubkey::new_from_array(banned.0)]));
+        let kept = order([0x01; 32], true);
+        let banned_owner = Order {
+            owner: banned,
+            ..order([0x02; 32], true)
+        };
+        let banned_receiver = Order {
+            receiver: Some(banned),
+            ..order([0x03; 32], true)
+        };
+        let banned_account = Order {
+            buy_token_account: banned,
+            ..order([0x05; 32], true)
+        };
+        let banned_payout = order([0x04; 32], true);
+        let mut data = vec![0; TokenAccount::LEN];
+        TokenAccount {
+            mint: Pubkey::new_from_array(banned_payout.buy_token.0),
+            owner: Pubkey::new_from_array(banned.0),
+            state: AccountState::Initialized,
+            ..TokenAccount::default()
+        }
+        .pack_into_slice(&mut data);
+        let accounts = HashMap::from([(
+            Pubkey::new_from_array(banned_payout.buy_token_account.0),
+            Account {
+                owner: spl_token_interface::ID,
+                data,
+                ..Account::default()
+            },
+        )]);
+
+        let (orders, dropped) = orders_of_unbanned_users(
+            vec![
+                kept.clone(),
+                banned_owner.clone(),
+                banned_receiver.clone(),
+                banned_account.clone(),
+                banned_payout.clone(),
+            ],
+            &banned_users,
+            &accounts,
+        )
+        .await;
+
+        assert_eq!(orders, vec![kept]);
+        assert_eq!(
+            dropped,
+            vec![
+                banned_owner.uid,
+                banned_receiver.uid,
+                banned_account.uid,
+                banned_payout.uid
+            ]
+        );
+    }
+
     /// The gauge reads the last cut's count, zero once the reason clears.
     #[tokio::test]
     async fn tracks_filtered_orders_per_reason() {
@@ -943,7 +1097,13 @@ mod tests {
             serde_json::json!("not an account list"),
         )]));
         let orders = vec![order([0x01; 32], true)];
-        let (kept, unsettleable, unreceivable, unfunded) = provider.checked_orders(orders).await;
+        let CheckedOrders {
+            orders: kept,
+            unsettleable,
+            unreceivable,
+            unfunded,
+            ..
+        } = provider.checked_orders(orders).await;
         assert_eq!(
             (
                 kept.len(),
@@ -953,6 +1113,39 @@ mod tests {
             ),
             (1, 0, 0, 0)
         );
+    }
+
+    /// The cut drops the order of a banned owner for the ban, when the lookup
+    /// succeeds and when it fails.
+    #[tokio::test]
+    async fn checked_orders_drops_banned_users() {
+        let banned_order = order([0x01; 32], true);
+        let banned = Pubkey::new_from_array(banned_order.owner.0);
+        // The lookup reads the buy token account, the sell token account,
+        // then the sell and buy mints.
+        let found = serde_json::json!({
+            "context": {"slot": 1u64, "apiVersion": "2.0.0"},
+            "value": [null, null, null, null],
+        });
+        for response in [found, serde_json::json!("not an account list")] {
+            let provider = DbAuctionProvider {
+                banned_users: Arc::new(BannedUsers::from_set(HashSet::from([banned]))),
+                ..provider(Mocks::from([(RpcRequest::GetMultipleAccounts, response)]))
+            };
+            let CheckedOrders {
+                orders: kept,
+                banned: dropped,
+                unsettleable,
+                unreceivable,
+                unfunded,
+            } = provider.checked_orders(vec![banned_order.clone()]).await;
+            assert!(kept.is_empty());
+            assert_eq!(dropped, [banned_order.uid]);
+            assert_eq!(
+                (unsettleable.len(), unreceivable.len(), unfunded.len()),
+                (0, 0, 0)
+            );
+        }
     }
 
     /// The sell token account of `order()`, holding and approving its sell
@@ -1053,7 +1246,13 @@ mod tests {
             },
             selling(0x5d, true),
         ];
-        let (kept, unsettleable, unreceivable, unfunded) = provider.checked_orders(orders).await;
+        let CheckedOrders {
+            orders: kept,
+            unsettleable,
+            unreceivable,
+            unfunded,
+            ..
+        } = provider.checked_orders(orders).await;
         let kept: Vec<(IntentHash, Option<u64>)> = kept
             .iter()
             .map(|order| (order.uid, order.sell_balance))
@@ -1144,7 +1343,11 @@ mod tests {
         ];
         let uids = |orders: &[Order]| orders.iter().map(|order| order.uid).collect::<Vec<_>>();
 
-        let (kept, unsettleable, _, _) = provider.checked_orders(orders.clone()).await;
+        let CheckedOrders {
+            orders: kept,
+            unsettleable,
+            ..
+        } = provider.checked_orders(orders.clone()).await;
         assert_eq!(uids(&kept), [IntentHash([0x01; 32])]);
         assert_eq!(
             unsettleable,
@@ -1161,7 +1364,7 @@ mod tests {
                 "value": buy_accounts,
             }),
         )]));
-        let (kept, _, _, _) = provider.checked_orders(orders).await;
+        let kept = provider.checked_orders(orders).await.orders;
         assert_eq!(uids(&kept), [IntentHash([0x01; 32])]);
     }
 
