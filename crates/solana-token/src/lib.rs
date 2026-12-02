@@ -275,6 +275,7 @@ pub fn sellable_token_account(
     mint: &Pubkey,
     owner: &Pubkey,
 ) -> Option<TokenAccount> {
+    // SPL Token or Token-2022.
     TokenProgram::try_from(&account.owner).ok()?;
     let state = StateWithExtensions::<TokenAccount>::unpack(&account.data)
         .ok()?

@@ -48,7 +48,10 @@ use {
     },
     solana_system_interface::instruction::SystemInstruction,
     solana_token::{holds_only_lamports, receivable_or_creatable, sellable_token_account},
-    spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
+    spl_associated_token_account_interface::{
+        address::get_associated_token_address_with_program_id,
+        instruction::AssociatedTokenAccountInstruction,
+    },
     spl_token_interface::instruction::TokenInstruction,
     std::{
         num::NonZero,
@@ -372,19 +375,6 @@ async fn blockhash_valid(
     }
 }
 
-/// What the preparation steps of a creation bundle commit to, for the caller
-/// to check against the chain.
-#[derive(Debug, Default)]
-struct Preparations {
-    /// The `(mint, token program)` pairs the steps name.
-    token_programs: Vec<(Pubkey, Pubkey)>,
-    /// Whether a step creates the sell token account.
-    creates_sell_account: bool,
-    /// Whether that step is a plain `Create`, which fails over an existing
-    /// account where `CreateIdempotent` leaves it be.
-    requires_missing_sell_account: bool,
-}
-
 /// Check the transaction is exactly the sponsored-creation shape and derive
 /// the order and its preparations from it. The expiry and transaction bytes
 /// are filled by the caller.
@@ -392,7 +382,7 @@ fn validate(
     sponsoring: &Sponsoring,
     transaction: &VersionedTransaction,
     validation: ValidationParameters,
-) -> Result<(db::SponsoredOrder, Preparations), PlacementError> {
+) -> Result<(db::SponsoredOrder, Vec<Step>), PlacementError> {
     let message = &transaction.message;
     // A v1 message carries its priority fee in its config, out of reach of
     // the compute-budget pricing below, and the funder would pay it.
@@ -502,20 +492,15 @@ fn validate(
     // at most once, in template order, every step omittable.
     let state_pda =
         Pubkey::find_program_address(&STATE_PDA_SEEDS, &sponsoring.settlement_program).0;
-    let mut last_step = 0;
-    let mut prepared = Preparations::default();
+    let mut steps: Vec<Step> = Vec::new();
     for preparation in preparations {
-        let (step, token_program) = preparation_step(&state_pda, &intent, keys, preparation)?;
-        if step <= last_step {
+        let step = preparation_step(&state_pda, &intent, keys, preparation)?;
+        if steps.last().is_some_and(|last| step.rank() <= last.rank()) {
             return Err(PlacementError::InvalidTransaction(
                 "the instructions do not follow the sponsored template order",
             ));
         }
-        last_step = step;
-        prepared.creates_sell_account |= step == WRAP_CREATE;
-        // `CreateIdempotent` is the data `[1]`.
-        prepared.requires_missing_sell_account |= step == WRAP_CREATE && preparation.data != [1];
-        prepared.token_programs.extend(token_program);
+        steps.push(step);
     }
 
     // Every required signer except the funder must have signed: the funder's
@@ -534,7 +519,7 @@ fn validate(
         }
     }
 
-    Ok((build_order(intent, uid, order_pda), prepared))
+    Ok((build_order(intent, uid, order_pda), steps))
 }
 
 /// Reject an order on a mint the settlement program cannot move, a sell token
@@ -551,7 +536,7 @@ fn validate(
 async fn check_accounts(
     sponsoring: &Sponsoring,
     order: &db::SponsoredOrder,
-    preparations: &Preparations,
+    preparations: &[Step],
 ) -> Result<(), Failure> {
     let [sell, buy, sell_account, buy_account, owner] = [
         order.sell_token,
@@ -584,18 +569,23 @@ async fn check_accounts(
     let existing = accounts
         .get(&sell_account)
         .filter(|found| !holds_only_lamports(found));
-    if let Some(found) = existing {
-        if preparations.requires_missing_sell_account {
+    // A bundle has at most one creation step.
+    let creation = preparations.iter().find_map(|step| match step {
+        Step::WrapCreate { creation, .. } => Some(creation),
+        _ => None,
+    });
+    match (existing, creation) {
+        (Some(_), Some(AssociatedTokenAccountInstruction::Create)) => {
             return Err(PlacementError::InvalidTransaction(
                 "a plain Create fails over the existing sell token account",
             )
             .into());
         }
-        if sellable_token_account(found, &sell, &owner).is_none() {
+        (Some(found), _) if sellable_token_account(found, &sell, &owner).is_none() => {
             return Err(PlacementError::InvalidSellTokenAccount.into());
         }
-    } else if !preparations.creates_sell_account {
-        return Err(PlacementError::InvalidSellTokenAccount.into());
+        (None, None) => return Err(PlacementError::InvalidSellTokenAccount.into()),
+        _ => {}
     }
     // The receiver only names whose account the payout lands in: the wallet
     // itself for a native SOL buy, the wallet the buy token account is the
@@ -653,13 +643,15 @@ async fn check_accounts(
         )
         .into());
     }
-    // The parser matched every preparation step to the sell mint, read
-    // above, so each pair has a verdict.
-    let owned = preparations.token_programs.iter().all(|(mint, program)| {
-        verdicts
-            .get(mint)
-            .is_some_and(|verdict| verdict.is_ok_and(|owner| owner.address() == *program))
-    });
+    // The parser matched every preparation step to the sell mint.
+    let owned = preparations
+        .iter()
+        .filter_map(Step::token_program)
+        .all(|program| {
+            verdicts
+                .get(&sell)
+                .is_some_and(|verdict| verdict.is_ok_and(|owner| owner.address() == program))
+        });
     if !owned {
         return Err(PlacementError::InvalidTransaction(
             "a preparation step names a token program that does not own its mint",
@@ -954,12 +946,43 @@ fn resolve_accounts(
     Ok(accounts)
 }
 
-/// Template positions of the preparation steps. Ascending ranks encode the
-/// only accepted instruction order.
-const WRAP_CREATE: u8 = 1;
-const WRAP_TRANSFER: u8 = 2;
-const WRAP_SYNC: u8 = 3;
-const APPROVE: u8 = 4;
+/// A preparation step of the sponsored template.
+#[derive(Debug)]
+enum Step {
+    WrapCreate {
+        creation: AssociatedTokenAccountInstruction,
+        token_program: Pubkey,
+    },
+    WrapTransfer,
+    WrapSync {
+        token_program: Pubkey,
+    },
+    Approve {
+        token_program: Pubkey,
+    },
+}
+
+impl Step {
+    /// Template position. Ascending ranks encode the only accepted
+    /// instruction order.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::WrapCreate { .. } => 1,
+            Self::WrapTransfer => 2,
+            Self::WrapSync { .. } => 3,
+            Self::Approve { .. } => 4,
+        }
+    }
+
+    fn token_program(&self) -> Option<Pubkey> {
+        match self {
+            Self::WrapCreate { token_program, .. }
+            | Self::WrapSync { token_program }
+            | Self::Approve { token_program } => Some(*token_program),
+            Self::WrapTransfer => None,
+        }
+    }
+}
 
 /// The compute units a transaction can consume at most, whatever it declares.
 /// A transaction that names no limit is priced against this, since the units
@@ -1048,15 +1071,13 @@ impl ComputeBudget {
 
 /// Classify one preparation instruction against the sponsored template and
 /// pin every account it touches to the order. The funder pays for the whole
-/// transaction, so anything the template does not name is rejected. Returns
-/// the step's template position and, for a token step, its mint with the
-/// token program it names.
+/// transaction, so anything the template does not name is rejected.
 fn preparation_step(
     state_pda: &Pubkey,
     intent: &OrderIntent,
     keys: &[Pubkey],
     instruction: &CompiledInstruction,
-) -> Result<(u8, Option<(Pubkey, Pubkey)>), PlacementError> {
+) -> Result<Step, PlacementError> {
     let Some(program) = keys.get(usize::from(instruction.program_id_index)) else {
         return Err(PlacementError::InvalidTransaction(
             "an account index is out of range",
@@ -1096,10 +1117,11 @@ fn preparation_step(
                 "the wrap transfer must fund the sell token account",
             ));
         }
-        Ok((WRAP_TRANSFER, None))
+        Ok(Step::WrapTransfer)
     } else if is_token_program(program) {
+        let token_program = *program;
         // Token-2022 encodes these instructions the way SPL Token does.
-        let step = match TokenInstruction::unpack(&instruction.data) {
+        match TokenInstruction::unpack(&instruction.data) {
             Ok(TokenInstruction::SyncNative) => {
                 let [account] = accounts[..] else {
                     return Err(PlacementError::InvalidTransaction(
@@ -1116,7 +1138,7 @@ fn preparation_step(
                         "the sync must target the sell token account",
                     ));
                 }
-                Ok(WRAP_SYNC)
+                Ok(Step::WrapSync { token_program })
             }
             Ok(TokenInstruction::Approve { .. }) => {
                 let [source, delegate, owner] = accounts[..] else {
@@ -1125,6 +1147,7 @@ fn preparation_step(
                     ));
                 };
                 approve_step(state_pda, intent, source, delegate, owner)
+                    .map(|()| Step::Approve { token_program })
             }
             Ok(TokenInstruction::ApproveChecked { .. }) => {
                 let [source, mint, delegate, owner] = accounts[..] else {
@@ -1138,19 +1161,23 @@ fn preparation_step(
                     ));
                 }
                 approve_step(state_pda, intent, source, delegate, owner)
+                    .map(|()| Step::Approve { token_program })
             }
             _ => Err(PlacementError::InvalidTransaction(
                 "only approve and sync-native are accepted from the token program",
             )),
-        }?;
-        Ok((step, Some((intent.sell.mint, *program))))
+        }
     } else if *program == spl_associated_token_account_interface::program::ID {
         // The data byte selects Create ([] or [0]) or CreateIdempotent ([1]).
-        if !matches!(instruction.data.as_slice(), [] | [0] | [1]) {
-            return Err(PlacementError::InvalidTransaction(
-                "only account creation is accepted from the associated token program",
-            ));
-        }
+        let creation = match instruction.data.as_slice() {
+            [] | [0] => AssociatedTokenAccountInstruction::Create,
+            [1] => AssociatedTokenAccountInstruction::CreateIdempotent,
+            _ => {
+                return Err(PlacementError::InvalidTransaction(
+                    "only account creation is accepted from the associated token program",
+                ));
+            }
+        };
         let [payer, account, owner, mint, system, token_program] = accounts[..] else {
             return Err(PlacementError::InvalidTransaction(
                 "an account creation names six accounts",
@@ -1183,7 +1210,10 @@ fn preparation_step(
                     "the created sell token account must be the owner's associated token account",
                 ));
             }
-            Ok((WRAP_CREATE, Some((mint, token_program))))
+            Ok(Step::WrapCreate {
+                creation,
+                token_program,
+            })
         } else if let Asset::TokenProgram(buy) = &intent.buy
             && account == buy.token_account
             && mint == buy.mint
@@ -1215,7 +1245,7 @@ fn approve_step(
     source: Pubkey,
     delegate: Pubkey,
     owner: Pubkey,
-) -> Result<u8, PlacementError> {
+) -> Result<(), PlacementError> {
     if source != intent.sell.token_account {
         return Err(PlacementError::InvalidTransaction(
             "the approve must cover the sell token account",
@@ -1229,7 +1259,7 @@ fn approve_step(
             "the approve owner must be the order owner",
         ));
     }
-    Ok(APPROVE)
+    Ok(())
 }
 
 /// Assemble the order row from the validated intent.
