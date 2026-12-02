@@ -461,15 +461,21 @@ impl SolvableOrdersCache {
         let (entered, left) =
             update_filtered_orders(&mut self.filtered_orders.lock().unwrap(), reason, orders);
         if !entered.is_empty() || !left.is_empty() {
-            tracing::debug!(%reason, count = orders.len(), ?entered, ?left, "filtered orders");
+            tracing::debug!(
+                %reason,
+                count = orders.len(),
+                entered_count = entered.len(),
+                left_count = left.len(),
+                ?entered,
+                ?left,
+                "filtered orders"
+            );
         }
 
-        if !orders.is_empty() {
-            Metrics::get()
-                .auction_filtered_orders
-                .with_label_values(&[reason.as_str()])
-                .set(i64::try_from(orders.len()).unwrap_or(i64::MAX));
-        }
+        Metrics::get()
+            .auction_filtered_orders
+            .with_label_values(&[reason.as_str()])
+            .set(i64::try_from(orders.len()).unwrap_or(i64::MAX));
     }
 
     pub fn track_auction_update(&self, result: &str) {
