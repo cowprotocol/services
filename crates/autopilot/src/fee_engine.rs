@@ -9,6 +9,7 @@ use {
         },
     },
     alloy::primitives::Address,
+    chain::Chain,
     chrono::{DateTime, Utc},
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
     fee_engine::{Evaluation, Fee, RuleSet},
@@ -28,17 +29,19 @@ pub struct FeeEngineFees {
 }
 
 impl FeeEngineFees {
-    /// Loads the rules of `[fee-engine]`, with the lists `wrapped_native` and
-    /// `jit_owners` added, which the section may not set.
+    /// Loads the rules of `[fee-engine]` for `chain`, with the lists
+    /// `wrapped_native` and `jit_owners` added, which the section may not set.
     /// `canonical_batches` tells whether the autopilot runs canonical batches.
     pub fn new(
         config: &FeeEngineConfig,
+        chain: Chain,
         native_token: Address,
         surplus_capturing_jit_order_owners: &[Address],
         canonical_batches: bool,
     ) -> anyhow::Result<Self> {
         let rules = load_host_rules(
             config,
+            chain,
             native_token,
             &[(JIT_OWNERS, surplus_capturing_jit_order_owners)],
         )?;
@@ -204,7 +207,14 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
     }
 
     fn engine() -> FeeEngineFees {
-        FeeEngineFees::new(&toml::from_str(RULES).unwrap(), WETH, &[JIT_OWNER], false).unwrap()
+        FeeEngineFees::new(
+            &toml::from_str(RULES).unwrap(),
+            Chain::Mainnet,
+            WETH,
+            &[JIT_OWNER],
+            false,
+        )
+        .unwrap()
     }
 
     /// Sells 1000 `sell_token` for 900 `buy_token` or more.
@@ -349,7 +359,7 @@ fee = "volume(2)"
 "#,
         )
         .unwrap();
-        let engine = FeeEngineFees::new(&config, WETH, &[], false).unwrap();
+        let engine = FeeEngineFees::new(&config, Chain::Mainnet, WETH, &[], false).unwrap();
         assert_eq!(
             engine.auction_fees(&order(USDC, WETH, None), None, Utc::now()),
             [volume(0.0002, Origin::Protocol)]
@@ -358,7 +368,14 @@ fee = "volume(2)"
 
     #[test]
     fn no_rules_charge_no_fee() {
-        let engine = FeeEngineFees::new(&FeeEngineConfig::default(), WETH, &[], false).unwrap();
+        let engine = FeeEngineFees::new(
+            &FeeEngineConfig::default(),
+            Chain::Mainnet,
+            WETH,
+            &[],
+            false,
+        )
+        .unwrap();
         let order = order(USDC, WETH, Some(VOLUME_PARTNER_FEES));
         assert_eq!(engine.auction_fees(&order, None, Utc::now()), []);
     }
@@ -367,7 +384,7 @@ fee = "volume(2)"
     fn rules_must_load() {
         let broken =
             toml::from_str("[[rule]]\nname = 'x'\nwhen = 'true'\nfee = 'volume('\n").unwrap();
-        assert!(FeeEngineFees::new(&broken, WETH, &[], false).is_err());
+        assert!(FeeEngineFees::new(&broken, Chain::Mainnet, WETH, &[], false).is_err());
     }
 
     #[test]
@@ -389,9 +406,15 @@ fee = "volume(2)"
         order.metadata.wait_for_cow = true;
         let fees = |canonical_batches| {
             let config = toml::from_str(RULES).unwrap();
-            FeeEngineFees::new(&config, WETH, &[JIT_OWNER], canonical_batches)
-                .unwrap()
-                .auction_fees(&order, None, Utc::now())
+            FeeEngineFees::new(
+                &config,
+                Chain::Mainnet,
+                WETH,
+                &[JIT_OWNER],
+                canonical_batches,
+            )
+            .unwrap()
+            .auction_fees(&order, None, Utc::now())
         };
         assert_eq!(
             fees(true),

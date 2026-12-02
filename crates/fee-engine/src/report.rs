@@ -131,6 +131,7 @@ mod tests {
                 name: name.to_owned(),
                 when: "true".to_owned(),
                 fee: "volume(1)".to_owned(),
+                specific_to: Vec::new(),
             }],
             ..Default::default()
         })
