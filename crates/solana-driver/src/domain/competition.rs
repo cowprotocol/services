@@ -832,14 +832,18 @@ impl Competition {
         }
 
         // The other signers sign first, so a co-sign that fails leaves them
-        // nothing they could send. Nothing has been sent when this fails, so
-        // the autopilot can re-auction the orders.
+        // nothing they could send. Nothing has been sent when this fails, also
+        // at the deadline, so the autopilot can re-auction the orders.
         if transaction.message.header().num_required_signatures > 1 {
             transaction = self
                 .blockchain
                 .until_slot(submission_deadline_slot, self.cosign(&transaction))
                 .await
-                .ok_or(Error::DeadlineExceeded)??;
+                .ok_or_else(|| {
+                    Error::Cosign(crate::infra::solver::Error::Cosign(
+                        "not co-signed by the submission deadline".into(),
+                    ))
+                })??;
         }
         self.solver
             .signer()

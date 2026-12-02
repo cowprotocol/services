@@ -267,7 +267,7 @@ pub enum Error {
         #[source]
         error: cow_solana_signer::Error,
     },
-    /// The engine's co-signed transaction is unusable.
+    /// The engine's co-signed transaction is unusable or missed the deadline.
     #[error("co-signing failed: {0}")]
     Cosign(String),
 }

@@ -27,3 +27,23 @@ impl Transaction {
         wincode::deserialize(&bytes).map_err(|err| format!("transaction bytes: {err}"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The literal the driver crate's `dto::cosign` test pins too.
+    #[test]
+    fn transaction_json_round_trips() {
+        let transaction = VersionedTransaction::default();
+        let json = serde_json::json!({
+            "transaction": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        });
+        assert_eq!(
+            serde_json::to_value(Transaction::new(&transaction)).unwrap(),
+            json
+        );
+        let parsed: Transaction = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.into_transaction().unwrap(), transaction);
+    }
+}

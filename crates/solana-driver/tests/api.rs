@@ -905,7 +905,7 @@ async fn settle_keeps_the_solution_when_cosigning_fails() {
 }
 
 /// A co-sign still pending when the node reaches the deadline slot fails the
-/// settle as `DeadlineExceeded`, with nothing sent.
+/// settle as `CosignFailed`, since nothing was sent.
 #[tokio::test]
 async fn settle_gives_up_on_a_cosign_outliving_the_deadline() {
     let response = engine_response_needing_a_cosigner(&Pubkey::new_unique());
@@ -934,7 +934,7 @@ async fn settle_gives_up_on_a_cosign_outliving_the_deadline() {
 
     assert_eq!(
         settle_error_kind(addr, solution_id, 1000).await,
-        "DeadlineExceeded"
+        "CosignFailed"
     );
     // The deadline passed during the co-sign, not before it.
     assert!(posted.lock().unwrap().is_some());
