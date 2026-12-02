@@ -47,7 +47,7 @@ use {
         transaction::VersionedTransaction,
     },
     solana_system_interface::instruction::SystemInstruction,
-    solana_token::{receivable_or_creatable, spendable_token_account},
+    solana_token::{holds_only_lamports, receivable_or_creatable, sellable_token_account},
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     spl_token_interface::instruction::TokenInstruction,
     std::{
@@ -141,7 +141,8 @@ impl From<PlacementError> for error::Reply {
             PlacementError::InvalidNativeBuy(description) => ("InvalidNativeBuy", description),
             PlacementError::InvalidSellTokenAccount => (
                 "InvalidSellTokenAccount",
-                "the sell token account is frozen or not the owner's account of the sell mint",
+                "the sell token account must be the owner's unfrozen account of the sell mint, \
+                 existing or created by the bundle",
             ),
             PlacementError::InvalidBuyTokenAccount => (
                 "InvalidBuyTokenAccount",
@@ -235,7 +236,7 @@ async fn place(
         .map_err(|_| {
             PlacementError::InvalidTransaction("the bytes do not decode to a transaction")
         })?;
-    let (mut order, token_programs) = validate(sponsoring, &transaction, state.validation())?;
+    let (mut order, preparations) = validate(sponsoring, &transaction, state.validation())?;
     order.presigned_transaction = params.partially_signed_tx;
     // Naming the owner is the same as naming nobody.
     order.receiver = params
@@ -271,7 +272,7 @@ async fn place(
         state.app_data_size_limit(),
     )
     .map_err(|err| Failure::Replied(err.into()))?;
-    check_accounts(sponsoring, &order, &token_programs).await?;
+    check_accounts(sponsoring, &order, &preparations).await?;
 
     // The countersign re-checks freshness, so the stored expiry only has to
     // be an upper bound: the tip cannot have moved past the blockhash's own
@@ -371,15 +372,27 @@ async fn blockhash_valid(
     }
 }
 
+/// What the preparation steps of a creation bundle commit to, for the caller
+/// to check against the chain.
+#[derive(Default)]
+struct Preparations {
+    /// The `(mint, token program)` pairs the steps name.
+    token_programs: Vec<(Pubkey, Pubkey)>,
+    /// Whether a step creates the sell token account.
+    creates_sell_account: bool,
+    /// Whether that step is a plain `Create`, which fails over an existing
+    /// account where `CreateIdempotent` leaves it be.
+    requires_missing_sell_account: bool,
+}
+
 /// Check the transaction is exactly the sponsored-creation shape and derive
-/// the order from it, returning also the `(mint, token program)` pairs the
-/// preparation steps name, for the caller to check against the chain. The
-/// expiry and transaction bytes are filled by the caller.
+/// the order and its preparations from it. The expiry and transaction bytes
+/// are filled by the caller.
 fn validate(
     sponsoring: &Sponsoring,
     transaction: &VersionedTransaction,
     validation: ValidationParameters,
-) -> Result<(db::SponsoredOrder, Vec<(Pubkey, Pubkey)>), PlacementError> {
+) -> Result<(db::SponsoredOrder, Preparations), PlacementError> {
     let message = &transaction.message;
     // A v1 message carries its priority fee in its config, out of reach of
     // the compute-budget pricing below, and the funder would pay it.
@@ -490,7 +503,7 @@ fn validate(
     let state_pda =
         Pubkey::find_program_address(&STATE_PDA_SEEDS, &sponsoring.settlement_program).0;
     let mut last_step = 0;
-    let mut token_programs = Vec::new();
+    let mut prepared = Preparations::default();
     for preparation in preparations {
         let (step, token_program) = preparation_step(&state_pda, &intent, keys, preparation)?;
         if step <= last_step {
@@ -499,7 +512,10 @@ fn validate(
             ));
         }
         last_step = step;
-        token_programs.extend(token_program);
+        prepared.creates_sell_account |= step == WRAP_CREATE;
+        // `CreateIdempotent` is the data `[1]`.
+        prepared.requires_missing_sell_account |= step == WRAP_CREATE && preparation.data != [1];
+        prepared.token_programs.extend(token_program);
     }
 
     // Every required signer except the funder must have signed: the funder's
@@ -518,13 +534,14 @@ fn validate(
         }
     }
 
-    Ok((build_order(intent, uid, order_pda), token_programs))
+    Ok((build_order(intent, uid, order_pda), prepared))
 }
 
-/// Reject an order on a mint the settlement program cannot move, an existing
-/// sell token account that is frozen or not the owner's account of the sell
-/// mint, a preparation step naming a token program that does not own its mint,
-/// a native SOL buy paying an account the System Program does not own or
+/// Reject an order on a mint the settlement program cannot move, a sell token
+/// account that is missing without the bundle creating it, exists under a
+/// plain `Create`, or is not the owner's unfrozen account of the sell mint, a
+/// preparation step naming a token program that does not own its mint, a
+/// native SOL buy paying an account the System Program does not own or
 /// leaving its wallet under the rent-exempt minimum, a receiver the buy
 /// token account does not belong to, and a token buy whose buy token
 /// account the settlement can neither pay out to nor create for the wallet
@@ -534,7 +551,7 @@ fn validate(
 async fn check_accounts(
     sponsoring: &Sponsoring,
     order: &db::SponsoredOrder,
-    token_programs: &[(Pubkey, Pubkey)],
+    preparations: &Preparations,
 ) -> Result<(), Failure> {
     let [sell, buy, sell_account, buy_account, owner] = [
         order.sell_token,
@@ -564,11 +581,20 @@ async fn check_accounts(
         .map_err(|err| Failure::internal(err, "order account lookup"))?;
     let verdicts = lookup.resolve(&accounts);
     ensure_settleable(&verdicts, mints).map_err(Failure::Replied)?;
-    // ATA creation allocates over a system account holding only lamports.
-    if let Some(found) = accounts.get(&sell_account)
-        && (found.owner != solana_system_interface::program::ID || !found.data.is_empty())
-        && !spendable_token_account(found, &sell, &owner)
-    {
+    let existing = accounts
+        .get(&sell_account)
+        .filter(|found| !holds_only_lamports(found));
+    if let Some(found) = existing {
+        if preparations.requires_missing_sell_account {
+            return Err(PlacementError::InvalidTransaction(
+                "a plain Create fails over the existing sell token account",
+            )
+            .into());
+        }
+        if sellable_token_account(found, &sell, &owner).is_none() {
+            return Err(PlacementError::InvalidSellTokenAccount.into());
+        }
+    } else if !preparations.creates_sell_account {
         return Err(PlacementError::InvalidSellTokenAccount.into());
     }
     // The receiver only names whose account the payout lands in: the wallet
@@ -629,7 +655,7 @@ async fn check_accounts(
     }
     // The parser matched every preparation step to the sell mint, read
     // above, so each pair has a verdict.
-    let owned = token_programs.iter().all(|(mint, program)| {
+    let owned = preparations.token_programs.iter().all(|(mint, program)| {
         verdicts
             .get(mint)
             .is_some_and(|verdict| verdict.is_ok_and(|owner| owner.address() == *program))
@@ -1148,6 +1174,13 @@ fn preparation_step(
             if payer != intent.owner {
                 return Err(PlacementError::InvalidTransaction(
                     "the sell token account creation must be paid by the order owner",
+                ));
+            }
+            if account
+                != get_associated_token_address_with_program_id(&owner, &mint, &token_program)
+            {
+                return Err(PlacementError::InvalidTransaction(
+                    "the created sell token account must be the owner's associated token account",
                 ));
             }
             Ok((WRAP_CREATE, Some((mint, token_program))))

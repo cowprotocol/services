@@ -32,7 +32,7 @@ use {
         signer::Signer,
         sysvar,
     },
-    solana_token::{ata_rent, max_ata_rent, receivable_token_account},
+    solana_token::{ata_rent, holds_only_lamports, max_ata_rent, receivable_token_account},
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     spl_token_interface::native_mint,
     std::{cmp::Reverse, collections::HashMap, num::NonZero, time::Duration},
@@ -919,7 +919,7 @@ fn ata_rent_owed(
     // Only the ATA program allocates at its address: anything there but a
     // system account's lamports, which the creation tops up to the minimum,
     // is a token account it leaves as is.
-    if account.owner != solana_system_interface::program::ID || !account.data.is_empty() {
+    if !holds_only_lamports(account) {
         return Err(invalid_buy_token_account(ata, "cannot receive the payout"));
     }
     Ok(rent.saturating_sub(account.lamports))

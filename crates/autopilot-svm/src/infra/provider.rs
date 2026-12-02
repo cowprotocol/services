@@ -11,11 +11,7 @@ use {
     cow_solana_rpc::SolanaRPC,
     database::solana::OrderEventLabel,
     solana_sdk::{account::Account, pubkey::Pubkey, rent::Rent},
-    solana_token::{MintVerdict, MintVerdicts, receivable_or_creatable},
-    spl_token_2022_interface::{
-        extension::StateWithExtensions,
-        state::{Account as TokenAccount, AccountState},
-    },
+    solana_token::{MintVerdict, MintVerdicts, receivable_or_creatable, sellable_token_account},
     spl_token_interface::native_mint,
     sqlx::PgPool,
     std::{
@@ -507,22 +503,14 @@ fn funded_orders(
 }
 
 /// What the account can fund of the order's sell side: the amount both held
-/// and approved to the settlement state PDA, in an initialized, unfrozen
-/// account of either token program holding the order's sell mint. Anything
-/// else funds nothing, the pull at settlement fails.
+/// and approved to the settlement state PDA, in a [`sellable_token_account`]
+/// of the order's owner and sell mint. Anything else funds nothing, the pull
+/// at settlement fails.
 fn funded_sell_balance(account: &Account, order: &Order, state_pda: &Pubkey) -> u64 {
-    if ![spl_token_interface::ID, spl_token_2022_interface::ID].contains(&account.owner) {
-        return 0;
-    }
-    StateWithExtensions::<TokenAccount>::unpack(&account.data).map_or(0, |state| {
-        if state.base.state != AccountState::Initialized
-            || state.base.mint.to_bytes() != order.sell_token.0
-            || Option::from(state.base.delegate) != Some(*state_pda)
-        {
-            return 0;
-        }
-        state.base.amount.min(state.base.delegated_amount)
-    })
+    let [mint, owner] = [order.sell_token, order.owner].map(|key| Pubkey::new_from_array(key.0));
+    sellable_token_account(account, &mint, &owner)
+        .filter(|state| Option::from(state.delegate) == Some(*state_pda))
+        .map_or(0, |state| state.amount.min(state.delegated_amount))
 }
 
 /// Drop orders a prior fill left with a leg scaled down to zero: no solver
@@ -656,8 +644,8 @@ mod tests {
     /// initialized with the buy mint, initialized with a wrong mint for a
     /// pending sponsored order and for a created one, absent at a custom
     /// receiver for a pending sponsored order, absent at a pending owner's
-    /// associated token address, a lamports-only system account at another
-    /// owner's associated token address. The created orders' shared sell
+    /// associated token address, a lamports-only system account at a
+    /// receiver's associated token address. The created orders' shared sell
     /// token account follows, funded, then the sell and buy mints. Only the
     /// two associated token accounts are the settlement's to create.
     /// Pending sponsored orders get the same check as any other.
@@ -681,7 +669,7 @@ mod tests {
         let ata =
             associated_token_address(&order([0; 32], true), &spl_token_interface::ID).to_bytes();
         let prefunded = |buy_token_account| Order {
-            owner: ChainPubkey([0x23; 32]),
+            receiver: Some(ChainPubkey([0x23; 32])),
             ..order(buy_token_account, true)
         };
         let prefunded_ata =
@@ -937,6 +925,7 @@ mod tests {
     /// amount.
     fn funded_sell_account() -> serde_json::Value {
         crate::tests::sell_token_account_json(
+            [0x22; 32],
             [0x33; 32],
             1_000,
             Some(1_000),
@@ -952,11 +941,12 @@ mod tests {
     /// 100, the price of one buy atom. The orders share one receivable buy
     /// token account, answered first — the pending sponsored order's is the
     /// same entry — and the sell and buy mints come last. An account
-    /// approving another delegate funds nothing.
+    /// approving another delegate, or another wallet's account, funds nothing.
     #[tokio::test]
     async fn drops_created_orders_their_sell_account_cannot_fund() {
         let sell = |amount, approved| {
             crate::tests::sell_token_account_json(
+                [0x22; 32],
                 [0x33; 32],
                 amount,
                 approved,
@@ -966,13 +956,26 @@ mod tests {
         let mut token_2022 = sell(1_000, Some(1_000));
         token_2022["owner"] = spl_token_2022_interface::ID.to_string().into();
         let other_mint = crate::tests::sell_token_account_json(
+            [0x22; 32],
             [0x99; 32],
             1_000,
             Some(1_000),
             crate::tests::STATE_PDA,
         );
-        let other_delegate =
-            crate::tests::sell_token_account_json([0x33; 32], 1_000, Some(1_000), [0xBA; 32]);
+        let other_delegate = crate::tests::sell_token_account_json(
+            [0x22; 32],
+            [0x33; 32],
+            1_000,
+            Some(1_000),
+            [0xBA; 32],
+        );
+        let other_owner = crate::tests::sell_token_account_json(
+            [0xBB; 32],
+            [0x33; 32],
+            1_000,
+            Some(1_000),
+            crate::tests::STATE_PDA,
+        );
         let response = serde_json::json!({
             "context": {"slot": 1u64, "apiVersion": "2.0.0"},
             "value": [
@@ -990,6 +993,7 @@ mod tests {
                 sell(99, Some(99)),
                 sell(100, Some(100)),
                 other_delegate,
+                other_owner,
                 crate::tests::mint_account_json(6),
                 crate::tests::mint_account_json(6),
             ],
@@ -1030,6 +1034,7 @@ mod tests {
                 ..partial(0x5c)
             },
             selling(0x5d, true),
+            selling(0x5e, true),
         ];
         let (kept, unsettleable, unreceivable, unfunded) = provider.checked_orders(orders).await;
         let kept: Vec<(IntentHash, Option<u64>)> = kept
@@ -1052,7 +1057,7 @@ mod tests {
         assert_eq!(
             unfunded,
             (0x51..=0x56)
-                .chain([0x5b, 0x5d])
+                .chain([0x5b, 0x5d, 0x5e])
                 .map(|byte| IntentHash([byte; 32]))
                 .collect::<Vec<_>>()
         );

@@ -267,14 +267,20 @@ pub fn receivable_token_account(account: &Account, mint: &Pubkey) -> bool {
         })
 }
 
-/// Whether `account` is an unfrozen token account of `mint` that `owner` owns.
-pub fn spendable_token_account(account: &Account, mint: &Pubkey, owner: &Pubkey) -> bool {
-    TokenProgram::try_from(&account.owner).is_ok()
-        && StateWithExtensions::<TokenAccount>::unpack(&account.data).is_ok_and(|state| {
-            state.base.state == AccountState::Initialized
-                && state.base.mint == *mint
-                && state.base.owner == *owner
-        })
+/// The token account in `account` if `owner` can sell `mint` out of it: an
+/// initialized, unfrozen account of either token program holding `mint` that
+/// `owner` owns.
+pub fn sellable_token_account(
+    account: &Account,
+    mint: &Pubkey,
+    owner: &Pubkey,
+) -> Option<TokenAccount> {
+    TokenProgram::try_from(&account.owner).ok()?;
+    let state = StateWithExtensions::<TokenAccount>::unpack(&account.data)
+        .ok()?
+        .base;
+    (state.state == AccountState::Initialized && state.mint == *mint && state.owner == *owner)
+        .then_some(state)
 }
 
 /// Whether the settlement's payout of `mint` lands in the token account at
@@ -292,16 +298,18 @@ pub fn receivable_or_creatable(
     program: Option<TokenProgram>,
 ) -> bool {
     match found {
-        Some(found)
-            if found.owner != solana_system_interface::program::ID || !found.data.is_empty() =>
-        {
-            receivable_token_account(found, mint)
-        }
+        Some(found) if !holds_only_lamports(found) => receivable_token_account(found, mint),
         _ => program.is_some_and(|program| {
             *account
                 == get_associated_token_address_with_program_id(owner, mint, &program.address())
         }),
     }
+}
+
+/// Whether `account` is a system account holding only lamports, which an
+/// associated token account creation allocates over like a missing account.
+pub fn holds_only_lamports(account: &Account) -> bool {
+    account.owner == solana_system_interface::program::ID && account.data.is_empty()
 }
 
 /// Whether the account's confidential transfer extension refuses credits to
