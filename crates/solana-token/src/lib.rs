@@ -8,7 +8,10 @@
 pub mod quote;
 
 use {
-    cow_settlement_interface::token_program::TokenProgram,
+    cow_settlement_interface::{
+        data::intent::ENCODED_NATIVE_SOL_TRANSFER,
+        token_program::TokenProgram,
+    },
     moka::sync::Cache,
     solana_sdk::{
         account::Account,
@@ -292,6 +295,24 @@ pub fn receivable_or_creatable(
                 == get_associated_token_address_with_program_id(owner, mint, &program.address())
         }),
     }
+}
+
+/// The wallet that gets the payout of `mint` to `account`. A native SOL buy
+/// pays `account` itself. A token buy pays the wallet that owns the token
+/// account `found`, or `owner` when the settlement must create the account.
+pub fn payout_wallet(
+    found: Option<&Account>,
+    account: &Pubkey,
+    mint: &Pubkey,
+    owner: &Pubkey,
+) -> Pubkey {
+    if *mint == ENCODED_NATIVE_SOL_TRANSFER {
+        return *account;
+    }
+    found
+        .filter(|found| TokenProgram::try_from(&found.owner).is_ok())
+        .and_then(|found| StateWithExtensions::<TokenAccount>::unpack(&found.data).ok())
+        .map_or(*owner, |state| state.base.owner)
 }
 
 /// Whether the account's confidential transfer extension refuses credits to
@@ -730,5 +751,45 @@ mod tests {
             Some(TokenProgram::SplToken)
         ));
         assert!(!receivable_or_creatable(None, &ata, &mint, &owner, None));
+    }
+
+    /// A native SOL buy pays the account itself. A token buy pays the wallet
+    /// that owns the token account. A missing account, and one that no token
+    /// program owns, are created for the owner the order names.
+    #[test]
+    fn pays_out_to_the_wallet_behind_the_account() {
+        let (mint, owner, wallet, account) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let mut data = vec![0; TokenAccount::LEN];
+        TokenAccount {
+            mint,
+            owner: wallet,
+            state: AccountState::Initialized,
+            ..TokenAccount::default()
+        }
+        .pack_into_slice(&mut data);
+        let token_account = Account {
+            owner: TokenProgram::SplToken.address(),
+            data,
+            ..Account::default()
+        };
+        let foreign_program = Account {
+            owner: Pubkey::new_unique(),
+            ..token_account.clone()
+        };
+        let lamports_only = Account::empty(890_880, &solana_system_interface::program::ID);
+        let payout = |found, mint| payout_wallet(found, &account, mint, &owner);
+        assert_eq!(payout(Some(&token_account), &mint), wallet);
+        assert_eq!(payout(None, &mint), owner);
+        assert_eq!(payout(Some(&lamports_only), &mint), owner);
+        assert_eq!(payout(Some(&foreign_program), &mint), owner);
+        assert_eq!(
+            payout(Some(&token_account), &ENCODED_NATIVE_SOL_TRANSFER),
+            account
+        );
     }
 }

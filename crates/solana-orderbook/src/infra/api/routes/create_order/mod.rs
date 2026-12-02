@@ -47,9 +47,8 @@ use {
         transaction::VersionedTransaction,
     },
     solana_system_interface::instruction::SystemInstruction,
-    solana_token::receivable_or_creatable,
+    solana_token::{payout_wallet, receivable_or_creatable},
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
-    spl_token_2022_interface::{extension::StateWithExtensions, state::Account as TokenAccount},
     spl_token_interface::instruction::TokenInstruction,
     std::{
         num::NonZero,
@@ -662,16 +661,13 @@ async fn check_accounts(
         )
         .into());
     }
-    // The same wallet as `payout_wallet` in the autopilot: the settlement
-    // creates a missing buy token account for the receiver, or else for the
-    // owner.
-    let payout = wallet.unwrap_or_else(|| {
-        token_account
-            .and_then(|account| accounts.get(&account))
-            .and_then(|account| StateWithExtensions::<TokenAccount>::unpack(&account.data).ok())
-            .map_or(receiver.unwrap_or(owner), |state| state.base.owner)
-    });
-    Ok(payout)
+    // The autopilot checks the same wallet.
+    Ok(payout_wallet(
+        accounts.get(&buy_account),
+        &buy_account,
+        &buy,
+        &receiver.unwrap_or(owner),
+    ))
 }
 
 /// The quote copy to store under the order, the EVM `get_or_create_quote`:

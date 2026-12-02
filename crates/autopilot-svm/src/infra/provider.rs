@@ -514,25 +514,15 @@ async fn orders_of_unbanned_users(
     (orders, dropped.into_iter().map(|order| order.uid).collect())
 }
 
-/// The wallet that gets the order's payout. A native SOL buy pays the buy
-/// token account itself. A token buy pays the wallet that owns the buy token
-/// account. The settlement creates a missing buy token account for the
-/// receiver, or else for the owner, so that wallet gets the payout then.
+/// The wallet that gets the order's payout.
 fn payout_wallet(order: &Order, accounts: &HashMap<Pubkey, Account>) -> Pubkey {
     let account = Pubkey::new_from_array(order.buy_token_account.0);
-    if order.buys_native_sol() {
-        return account;
-    }
-    accounts
-        .get(&account)
-        .filter(|account| {
-            [spl_token_interface::ID, spl_token_2022_interface::ID].contains(&account.owner)
-        })
-        .and_then(|account| StateWithExtensions::<TokenAccount>::unpack(&account.data).ok())
-        .map_or_else(
-            || Pubkey::new_from_array(order.buy_account_owner().0),
-            |state| state.base.owner,
-        )
+    solana_token::payout_wallet(
+        accounts.get(&account),
+        &account,
+        &Pubkey::new_from_array(order.buy_token.0),
+        &Pubkey::new_from_array(order.buy_account_owner().0),
+    )
 }
 
 /// Whether the indexer's processed slot trails the tip beyond the allowed
