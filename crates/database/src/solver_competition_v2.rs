@@ -135,10 +135,13 @@ pub async fn load_by_id(
         return Ok(None);
     };
 
+    // A solver can settle its solution more than once. Only the first
+    // settlement is reported, so that later ones can be told apart from it.
     const FETCH_SETTLEMENTS: &str = r#"
-        SELECT s.solution_uid, s.tx_hash
+        SELECT DISTINCT ON (s.solution_uid) s.solution_uid, s.tx_hash
         FROM settlements s
-        WHERE s.auction_id = $1 AND s.solution_uid IS NOT NULL AND s.solver IS NOT NULL;
+        WHERE s.auction_id = $1 AND s.solution_uid IS NOT NULL AND s.solver IS NOT NULL
+        ORDER BY s.solution_uid, s.block_number, s.log_index;
     "#;
     let settlements: Vec<Settlement> = sqlx::query_as(FETCH_SETTLEMENTS)
         .bind(id)
@@ -830,6 +833,38 @@ mod tests {
             tx_hash
         );
         assert_eq!(solver_competition.auction.id, 1);
+
+        // a later settlement of the same solution is not reported
+        let later_event = EventIndex {
+            block_number: block_number + 1,
+            log_index,
+        };
+        let later_settlement = Settlement {
+            solver: ByteArray([1u8; 20]),
+            transaction_hash: ByteArray([2u8; 32]),
+        };
+        events::insert_settlement(&mut db, &later_event, &later_settlement)
+            .await
+            .unwrap();
+        settlements::update_settlement_auction(
+            &mut db,
+            later_event.block_number,
+            log_index,
+            auction_id,
+        )
+        .await
+        .unwrap();
+        settlements::update_settlement_solver_and_gas(
+            &mut db,
+            later_event.block_number,
+            log_index,
+            ByteArray([1u8; 20]),
+            0,
+            BigDecimal::from(100_000),
+            BigDecimal::from(1_000_000_000),
+        )
+        .await
+        .unwrap();
 
         // proposed_solutions
         let solutions = vec![Solution {
