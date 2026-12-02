@@ -1,6 +1,5 @@
 use {
     crate::{
-        banned_users::BannedUsersConfig,
         database::DatabasePoolConfig,
         fee_engine::FeeEngineConfig,
         fee_factor::FeeFactor,
@@ -81,7 +80,7 @@ pub struct Configuration {
     /// Configuration for the banned users mechanism,
     /// such as their addresses and the size of the banned user's cache.
     #[serde(default)]
-    pub banned_users: BannedUsersConfig,
+    pub banned_users: banned_users::Config<Address>,
 
     /// Configuration for the IPFS gateway, supports token authentication.
     pub ipfs: Option<IpfsConfig>,
@@ -385,6 +384,7 @@ mod tests {
                 max_limit_orders_per_user: 5,
                 max_gas_per_order: 6_000_000,
                 same_tokens_policy: SameTokensPolicy::AllowSell,
+                canonical_batch_interval: None,
             },
             ipfs: Some(IpfsConfig {
                 gateway: "https://gateway.pinata.cloud/ipfs/".parse().unwrap(),

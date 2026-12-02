@@ -33,7 +33,7 @@ use {
     },
     ::winner_selection::state::{HasState, RankedItem, ScoredItem, UnscoredItem},
     eth_domain_types::{self as eth, Address, WrappedNativeToken},
-    std::collections::HashMap,
+    std::collections::{HashMap, hash_map::Entry},
     tracing::instrument,
     winner_selection::{self as winsel},
 };
@@ -62,12 +62,27 @@ impl Arbitrator {
         let context = auction.into();
         let mut bid_by_key = HashMap::with_capacity(bids.len());
         let mut solutions = Vec::with_capacity(bids.len());
+        let mut duplicates = Vec::new();
 
         for bid in bids {
-            let key = SolutionKey::from(bid.solution());
-            let solution = bid.solution().into();
-            bid_by_key.insert(key, bid);
-            solutions.push(solution);
+            // Ranked solutions get matched back to their bid by this key, so
+            // it has to be unique. A [`SolutionKey`] includes the bidding
+            // solver so it can only harm itself by including duplicated ids.
+            match bid_by_key.entry(SolutionKey::from(bid.solution())) {
+                Entry::Vacant(entry) => {
+                    solutions.push(bid.solution().into());
+                    entry.insert(bid);
+                }
+                Entry::Occupied(entry) => {
+                    tracing::warn!(
+                        driver = %bid.driver().name,
+                        solver = ?entry.key().solver,
+                        solution_id = entry.key().solution_id,
+                        "filtering out bid with duplicate solution id"
+                    );
+                    duplicates.push(bid);
+                }
+            }
         }
 
         let ws_ranking = self.0.arbitrate(solutions, &context);
@@ -80,25 +95,39 @@ impl Arbitrator {
             .map(|(solver, score)| (solver, Score(eth::Ether(score))))
             .collect();
 
-        let mut filtered_out = Vec::with_capacity(ws_ranking.filtered_out.len());
+        let mut filtered_out = Vec::with_capacity(ws_ranking.filtered_out.len() + duplicates.len());
         for ws_solution in ws_ranking.filtered_out {
             let key = SolutionKey::from(&ws_solution);
-            let bid = bid_by_key
-                .remove(&key)
-                .expect("every ranked solution has a matching bid");
+            let bid = match bid_by_key.remove(&key) {
+                Some(bid) => bid,
+                None => {
+                    tracing::error!(?key, "filtered out solution has no matching bid");
+                    continue;
+                }
+            };
             let score = ws_solution.score();
             filtered_out.push(
                 bid.with_score(Score(eth::Ether(score)))
                     .with_rank(RankType::FilteredOut),
             );
         }
+        // Duplicates never entered winner selection, so they have no score
+        // (i.e. 0) and should therefore come last.
+        filtered_out.extend(duplicates.into_iter().map(|bid| {
+            bid.with_score(Score::default())
+                .with_rank(RankType::FilteredOut)
+        }));
 
         let mut ranked = Vec::with_capacity(ws_ranking.ranked.len());
         for ranked_solution in ws_ranking.ranked {
             let key = SolutionKey::from(&ranked_solution);
-            let bid = bid_by_key
-                .remove(&key)
-                .expect("every ranked solution has a matching bid");
+            let bid = match bid_by_key.remove(&key) {
+                Some(bid) => bid,
+                None => {
+                    tracing::error!(?key, "ranked solution has no matching bid");
+                    continue;
+                }
+            };
             let score = ranked_solution.score();
             ranked.push(
                 bid.with_score(Score(eth::Ether(score)))
@@ -205,7 +234,7 @@ impl From<fee::Policy> for winsel::primitives::FeePolicy {
     }
 }
 
-#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 struct SolutionKey {
     solver: eth::Address,
     solution_id: u64,
@@ -1140,6 +1169,49 @@ mod tests {
         pub sell_amount: eth::U256,
         #[serde_as(as = "HexOrDecimalU256")]
         pub buy_amount: eth::U256,
+    }
+
+    // Only the first bid per solver and solution id competes, later ones are
+    // filtered out
+    #[tokio::test]
+    async fn duplicate_solution_id() {
+        let order = |uid| {
+            create_order(
+                uid,
+                address(2 * uid).into(),
+                to_e15(1_000).try_into().unwrap(),
+                address(2 * uid + 1).into(),
+                to_e15(1_000).try_into().unwrap(),
+                order::Side::Sell,
+            )
+        };
+        let bid = |order: Order| async move {
+            let trade = create_trade(
+                &order,
+                to_e15(1_000).try_into().unwrap(),
+                to_e15(1_100).try_into().unwrap(),
+            );
+            create_bid(1, address(42), vec![(order.uid, trade)]).await
+        };
+        let (order_1, order_2) = (order(1), order(2));
+        let auction = create_auction(vec![order_1.clone(), order_2.clone()], None);
+
+        let ranking = create_test_arbitrator().arbitrate(
+            vec![bid(order_1.clone()).await, bid(order_2.clone()).await],
+            &auction,
+        );
+
+        let [ranked] = ranking.ranked.as_slice() else {
+            panic!("expected exactly one ranked bid");
+        };
+        assert!(ranked.is_winner());
+        assert!(ranked.solution().orders().contains_key(&order_1.uid));
+
+        let [duplicate] = ranking.filtered_out.as_slice() else {
+            panic!("expected exactly one filtered out bid");
+        };
+        assert!(duplicate.solution().orders().contains_key(&order_2.uid));
+        assert_eq!(duplicate.score(), super::Score::default());
     }
 
     fn create_test_arbitrator() -> super::Arbitrator {
