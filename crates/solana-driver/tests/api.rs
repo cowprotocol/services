@@ -318,15 +318,20 @@ fn decode_transaction(encoded: &serde_json::Value) -> VersionedTransaction {
     wincode::deserialize(&bytes).unwrap()
 }
 
-/// The standard solution plus an interaction that `cosigner` has to sign.
-fn engine_response_needing_a_cosigner(cosigner: &Pubkey) -> serde_json::Value {
-    let mut response = engine_response(&[(42, "2000")]);
+/// `response` with an interaction that `cosigner` has to sign on its first
+/// solution.
+fn needing_a_cosigner(mut response: serde_json::Value, cosigner: &Pubkey) -> serde_json::Value {
     response["solutions"][0]["interactions"] = serde_json::json!([{
         "programId": pubkey(0x99).to_string(),
         "accounts": [{ "pubkey": cosigner.to_string(), "isSigner": true, "isWritable": false }],
         "instructionData": "",
     }]);
     response
+}
+
+/// The standard solution plus an interaction that `cosigner` has to sign.
+fn engine_response_needing_a_cosigner(cosigner: &Pubkey) -> serde_json::Value {
+    needing_a_cosigner(engine_response(&[(42, "2000")]), cosigner)
 }
 
 /// Settle the solution against `deadline`.
@@ -892,9 +897,9 @@ async fn settle_keeps_the_solution_when_cosigning_fails() {
         "CosignFailed"
     );
 
-    // The driver's slot is signed, the co-signer's left empty.
+    // Both slots are empty: the driver signs only after the co-sign.
     let posted = posted.lock().unwrap().take().unwrap();
-    assert_eq!(posted.verify_with_results(), [true, false]);
+    assert_eq!(posted.verify_with_results(), [false, false]);
 }
 
 /// A co-sign still pending when the node reaches the deadline slot fails the
@@ -1677,6 +1682,35 @@ async fn quote_without_a_solution_is_quoting_failed() {
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
     let json: serde_json::Value = response.json().await.unwrap();
     assert_eq!(json["kind"], "QuotingFailed");
+}
+
+/// A route needing another signer is quoted only by a solver whose engine
+/// co-signs, since no other can settle it, and its fee counts both
+/// signatures: 14_000 lamports of priority fee plus two 5_000 signature fees.
+#[tokio::test]
+async fn quote_offers_a_route_needing_another_signer_only_when_cosigning() {
+    let solution = needing_a_cosigner(quote_solution("1000"), &Pubkey::new_unique());
+    let engine = spawn_mock_solver_engine(solution).await;
+    let plain = spawn_server(vec![solver_with_keypair(engine).await.0]).await;
+    let cosigning = spawn_server(vec![cosigning_solver(engine).await]).await;
+    let quote = |addr: SocketAddr| async move {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/mock/quote"))
+            .json(&quote_request("sell", "1000"))
+            .send()
+            .await
+            .unwrap()
+    };
+
+    let response = quote(plain).await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let json: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(json["kind"], "QuotingFailed");
+
+    let response = quote(cosigning).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let json: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(json["networkFee"], "24000");
 }
 
 /// The fee follows the engine's compute unit estimate: 10_000 micro-lamports

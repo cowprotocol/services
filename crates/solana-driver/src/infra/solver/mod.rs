@@ -166,8 +166,8 @@ impl Solver {
             .map_err(Error::BadResponse)
     }
 
-    /// POST the signed `transaction` to this engine's `/cosign` endpoint for
-    /// the signatures of its other required signers.
+    /// POST `transaction`, its payer slot still empty, to this engine's
+    /// `/cosign` endpoint for the signatures of its other required signers.
     #[tracing::instrument(name = "solver_engine", skip_all, fields(solver = %self.name))]
     pub async fn cosign(
         &self,
@@ -199,8 +199,9 @@ impl Solver {
     }
 }
 
-/// The co-signed transaction must be `own` with the empty slots filled: the
-/// same message, the same driver signature, and every signature valid.
+/// The co-signed transaction must be `own` with the co-signers' slots filled:
+/// the same message, the payer's slot still empty for the driver to sign, and
+/// every other signature valid.
 fn verify_cosigned(
     own: &VersionedTransaction,
     cosigned: &VersionedTransaction,
@@ -212,11 +213,16 @@ fn verify_cosigned(
         || cosigned.signatures.first() != own.signatures.first()
     {
         return Err(Error::Cosign(
-            "the signature slots or the driver's signature changed".into(),
+            "the signature slots or the payer's slot changed".into(),
         ));
     }
-    if cosigned.verify_with_results().contains(&false) {
-        return Err(Error::Cosign("a signature does not verify".into()));
+    if cosigned
+        .verify_with_results()
+        .iter()
+        .skip(1)
+        .any(|valid| !valid)
+    {
+        return Err(Error::Cosign("a co-signature does not verify".into()));
     }
     Ok(())
 }
@@ -263,10 +269,10 @@ mod tests {
         solana_testlib::temp_keypair,
     };
 
-    /// A transaction the driver signed and `cosigner` still has to, and the
-    /// same transaction with the co-signature filled in.
-    fn signed_and_cosigned(
-        driver: &Keypair,
+    /// A transaction paid by `payer` with both slots empty, needing
+    /// `cosigner`'s signature, and the same transaction co-signed.
+    fn unsigned_and_cosigned(
+        payer: &Pubkey,
         cosigner: &Keypair,
     ) -> (VersionedTransaction, VersionedTransaction) {
         let instruction = solana_system_interface::instruction::transfer(
@@ -275,12 +281,11 @@ mod tests {
             1,
         );
         let message = VersionedMessage::V0(
-            v0::Message::try_compile(&driver.pubkey(), &[instruction], &[], Hash::new_unique())
-                .unwrap(),
+            v0::Message::try_compile(payer, &[instruction], &[], Hash::new_unique()).unwrap(),
         );
         let bytes = message.serialize();
         let own = VersionedTransaction {
-            signatures: vec![driver.sign_message(&bytes), Signature::default()],
+            signatures: vec![Signature::default(); 2],
             message,
         };
         let mut cosigned = own.clone();
@@ -290,16 +295,18 @@ mod tests {
 
     #[test]
     fn rejects_a_changed_message() {
-        let (driver, cosigner) = (Keypair::new(), Keypair::new());
-        let (own, _) = signed_and_cosigned(&driver, &cosigner);
-        let (_, other) = signed_and_cosigned(&driver, &cosigner);
+        let (payer, cosigner) = (Pubkey::new_unique(), Keypair::new());
+        let (own, _) = unsigned_and_cosigned(&payer, &cosigner);
+        let (_, other) = unsigned_and_cosigned(&payer, &cosigner);
         assert!(verify_cosigned(&own, &other).is_err());
     }
 
+    /// The payer signs after the co-sign, so a filled payer slot is refused.
     #[test]
-    fn rejects_a_replaced_driver_signature() {
-        let (own, mut cosigned) = signed_and_cosigned(&Keypair::new(), &Keypair::new());
-        cosigned.signatures[0] = Signature::default();
+    fn rejects_a_filled_payer_slot() {
+        let payer = Keypair::new();
+        let (own, mut cosigned) = unsigned_and_cosigned(&payer.pubkey(), &Keypair::new());
+        cosigned.signatures[0] = payer.sign_message(&cosigned.message.serialize());
         assert!(verify_cosigned(&own, &cosigned).is_err());
     }
 
@@ -307,7 +314,7 @@ mod tests {
     /// dropped slot would otherwise verify.
     #[test]
     fn rejects_a_dropped_signature() {
-        let (own, mut cosigned) = signed_and_cosigned(&Keypair::new(), &Keypair::new());
+        let (own, mut cosigned) = unsigned_and_cosigned(&Pubkey::new_unique(), &Keypair::new());
         cosigned.signatures.pop();
         assert!(verify_cosigned(&own, &cosigned).is_err());
     }

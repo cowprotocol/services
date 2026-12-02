@@ -3,7 +3,6 @@
 use {
     serde::Deserialize,
     solana_sdk::{
-        message::VersionedMessage,
         pubkey::Pubkey,
         signature::Signature,
         signer::{Signer as _, keypair::Keypair},
@@ -70,20 +69,21 @@ impl Signer {
         Ok(signature)
     }
 
-    /// Sign the message's fee payer slot, which must be the signer's key. The
-    /// slots of any other required signers stay empty for them to fill.
-    pub async fn sign(&self, message: VersionedMessage) -> Result<VersionedTransaction, Error> {
+    /// Sign the transaction's fee payer slot, which must be the signer's key.
+    /// The other slots stay as they are: empty, or already co-signed.
+    pub async fn sign(&self, transaction: &mut VersionedTransaction) -> Result<(), Error> {
         let pubkey = self.pubkey();
+        let message = &transaction.message;
         let required = usize::from(message.header().num_required_signatures);
         if required == 0 || message.static_account_keys().first() != Some(&pubkey) {
             return Err(Error::NotASigner { pubkey });
         }
-        let mut signatures = vec![Signature::default(); required];
-        signatures[0] = self.sign_message(&message.serialize()).await?;
-        Ok(VersionedTransaction {
-            signatures,
-            message,
-        })
+        let signature = self.sign_message(&message.serialize()).await?;
+        transaction
+            .signatures
+            .resize(required, Signature::default());
+        transaction.signatures[0] = signature;
+        Ok(())
     }
 }
 
@@ -180,7 +180,7 @@ mod tests {
         super::*,
         solana_sdk::{
             hash::Hash,
-            message::{v0, v1},
+            message::{VersionedMessage, v0, v1},
         },
         solana_testlib::temp_keypair,
         std::{path::Path, slice},
@@ -245,7 +245,11 @@ mod tests {
     async fn keypair_signs_a_verifiable_transaction() {
         let signer = Signer::Keypair(Keypair::new());
         for message in messages(&signer.pubkey()) {
-            let transaction = signer.sign(message).await.unwrap();
+            let mut transaction = VersionedTransaction {
+                signatures: vec![],
+                message,
+            };
+            signer.sign(&mut transaction).await.unwrap();
             let serialized = transaction.message.serialize();
             assert!(
                 transaction.signatures[0].verify(signer.pubkey().as_ref(), &serialized),
@@ -259,16 +263,20 @@ mod tests {
     async fn refuses_a_message_without_the_signer() {
         let signer = Signer::Keypair(Keypair::new());
         let [message, _] = messages(&Pubkey::new_unique());
+        let mut transaction = VersionedTransaction {
+            signatures: vec![],
+            message,
+        };
         assert!(matches!(
-            signer.sign(message).await,
+            signer.sign(&mut transaction).await,
             Err(Error::NotASigner { .. })
         ));
     }
 
-    /// A message needing another signer gets the payer's signature and an
-    /// empty slot for the other one.
+    /// A transaction needing another signer gets the payer's signature, and
+    /// the other slot stays as it was.
     #[tokio::test]
-    async fn leaves_the_other_signers_slots_empty() {
+    async fn signs_only_the_payer_slot() {
         let signer = Signer::Keypair(Keypair::new());
         let instruction = solana_system_interface::instruction::transfer(
             &Pubkey::new_unique(),
@@ -278,13 +286,17 @@ mod tests {
         let message = VersionedMessage::V1(
             v1::Message::try_compile(&signer.pubkey(), &[instruction], Hash::new_unique()).unwrap(),
         );
-        let transaction = signer.sign(message).await.unwrap();
-        assert_eq!(transaction.signatures.len(), 2);
+        let cosignature = Signature::new_unique();
+        let mut transaction = VersionedTransaction {
+            signatures: vec![Signature::default(), cosignature],
+            message,
+        };
+        signer.sign(&mut transaction).await.unwrap();
         assert!(
             transaction.signatures[0]
                 .verify(signer.pubkey().as_ref(), &transaction.message.serialize())
         );
-        assert_eq!(transaction.signatures[1], Signature::default());
+        assert_eq!(transaction.signatures[1], cosignature);
     }
 
     /// The KMS public key DER unwraps to the raw 32 bytes.

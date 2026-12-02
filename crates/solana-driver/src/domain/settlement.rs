@@ -31,7 +31,6 @@ use {
         },
         token_program::TokenProgram,
     },
-    cow_solana_signer::Signer,
     itertools::Itertools,
     solana_sdk::{
         hash::Hash,
@@ -401,26 +400,25 @@ impl ResolvedSettlement {
         Ok(message)
     }
 
-    /// Encode the resolved settlement as a transaction signed by the payer.
-    pub async fn encode(
-        self,
-        signer: &Signer,
+    /// Encode the resolved settlement as a transaction with empty signature
+    /// slots, for the payer and any co-signer to fill.
+    pub fn transaction(
+        &self,
         blockhash: Hash,
         priority_fee: Estimate,
     ) -> Result<VersionedTransaction, Error> {
-        let message = self.message(blockhash, priority_fee)?;
-        Ok(signer.sign(VersionedMessage::V1(message)).await?)
-    }
-
-    /// The resolved settlement as an unsigned transaction. Signatures, the
-    /// blockhash and the priority fee are fixed-size, so it has the signed
-    /// transaction's wire size.
-    pub fn unsigned(&self) -> Result<VersionedTransaction, Error> {
-        let message = VersionedMessage::V1(self.message(Hash::default(), Estimate::default())?);
+        let message = VersionedMessage::V1(self.message(blockhash, priority_fee)?);
         Ok(VersionedTransaction {
             signatures: vec![Signature::default(); message.header().num_required_signatures.into()],
             message,
         })
+    }
+
+    /// The resolved settlement as a placeholder transaction. Signatures, the
+    /// blockhash and the priority fee are fixed-size, so it has the settled
+    /// transaction's wire size.
+    pub fn unsigned(&self) -> Result<VersionedTransaction, Error> {
+        self.transaction(Hash::default(), Estimate::default())
     }
 }
 
@@ -458,6 +456,19 @@ pub(crate) fn writable_accounts(payer: Pubkey, instructions: &[Instruction]) -> 
             .map(|meta| meta.pubkey)
     });
     std::iter::once(payer).chain(written).unique().collect()
+}
+
+/// The signatures a transaction of `instructions` paid by `payer` carries:
+/// the payer's, and one per other signer the instructions name.
+pub(crate) fn required_signatures(payer: Pubkey, instructions: &[Instruction]) -> usize {
+    let others = instructions
+        .iter()
+        .flat_map(|instruction| &instruction.accounts)
+        .filter(|meta| meta.is_signer && meta.pubkey != payer)
+        .map(|meta| meta.pubkey)
+        .unique()
+        .count();
+    1 + others
 }
 
 /// `owner`'s associated token account for `mint`.
@@ -1072,6 +1083,7 @@ mod tests {
             },
         },
         cow_solana_rpc::{MocksMap, RpcRequest, SolanaRPC},
+        cow_solana_signer::Signer,
         serde_json::Value,
         solana_sdk::signer::keypair::Keypair,
         solana_testlib::{
@@ -1396,10 +1408,10 @@ mod tests {
         for interaction_bytes in [0, 1_300] {
             let resolved = sized_settlement(signer.pubkey(), interaction_bytes);
             let unsigned = resolved.unsigned().unwrap();
-            let signed = resolved
-                .encode(&signer, Hash::new_unique(), priority_fee())
-                .await
+            let mut signed = resolved
+                .transaction(Hash::new_unique(), priority_fee())
                 .unwrap();
+            signer.sign(&mut signed).await.unwrap();
             assert_eq!(wire_size(&unsigned), wire_size(&signed));
         }
     }
@@ -1413,10 +1425,10 @@ mod tests {
         let resolved = sized_settlement(signer.pubkey(), 1_300);
         let settlement_instructions = resolved.instructions().unwrap().len();
 
-        let transaction = resolved
-            .encode(&signer, Hash::new_unique(), priority_fee())
-            .await
+        let mut transaction = resolved
+            .transaction(Hash::new_unique(), priority_fee())
             .unwrap();
+        signer.sign(&mut transaction).await.unwrap();
 
         let VersionedMessage::V1(message) = &transaction.message else {
             panic!("expected a v1 settlement, got {:?}", transaction.version());

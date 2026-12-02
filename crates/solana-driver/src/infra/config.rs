@@ -167,8 +167,8 @@ pub struct Solver {
     #[serde(default)]
     pub max_native_shortfall_bps: Option<MaxNativeShortfall>,
     /// Settle solutions that need a signer besides the solver by collecting
-    /// the other signatures from the engine's `/cosign`. Off drops them at
-    /// solve time, since they would win the auction and fail to settle.
+    /// the other signatures from the engine's `/cosign`. Off drops them from
+    /// solves and quotes, since the driver could not settle them.
     #[serde(default)]
     pub cosign: bool,
 }

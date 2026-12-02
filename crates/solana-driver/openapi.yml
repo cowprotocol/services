@@ -528,6 +528,7 @@ components:
       enum:
         - InvalidAuctionId
         - SolverFailed
+        - CosignFailed
         - SolutionNotAvailable
         - DeadlineExceeded
         - TooManyPendingSettlements

@@ -13,7 +13,7 @@ use {
         program_error::ProgramError,
         protocol_fee,
         quote,
-        settlement::{self, ResolveError, writable_accounts},
+        settlement::{self, ResolveError, required_signatures, writable_accounts},
         slot::Slot,
         solution::{Solution, Trade},
     },
@@ -409,12 +409,7 @@ impl Competition {
             .with_max_native_shortfall(self.solver.max_native_shortfall());
         // The simulation skips signature checks and replaces every blockhash,
         // so an unsigned transaction saves the signing and the fetch.
-        let transaction = resolved.unsigned()?;
-        let signers = transaction.message.header().num_required_signatures;
-        if signers > 1 && !self.solver.cosigns() {
-            return Err(Error::NeedsCosigner { signers });
-        }
-        bundle.push(transaction);
+        bundle.push(resolved.unsigned()?);
         bundle.iter().try_for_each(check_size)?;
         if let Some(accounts) = bundle
             .iter()
@@ -536,6 +531,28 @@ impl Competition {
             );
         }
 
+        // A solution needing signers the engine can't provide would win and
+        // fail to settle, or quote a price the driver can't deliver.
+        let solutions: Vec<Solution> = solutions
+            .into_iter()
+            .filter(|solution| {
+                let signers = required_signatures(self.solver.pubkey(), &solution.interactions);
+                if signers > 1 && !self.solver.cosigns() {
+                    tracing::warn!(
+                        solver = %self.solver.name(),
+                        solution_id = solution.id,
+                        signers,
+                        "dropping solution, it needs a signer the engine doesn't provide"
+                    );
+                    if buy_token_accounts.is_some() {
+                        self.count_solution("needs_cosigner");
+                    }
+                    return false;
+                }
+                true
+            })
+            .collect();
+
         let Charge::Driver { fee: Some(fee), .. } = &charge else {
             return Ok(solutions);
         };
@@ -578,14 +595,14 @@ impl Competition {
     /// route against the budget.
     fn network_fee_reserve(&self, fees: &[RpcPrioritizationFee]) -> u64 {
         self.priority_fee.estimate(fees, None).map_or_else(
-            |_| self.priority_fee.max_network_fee(),
-            |estimate| estimate.network_fee(),
+            |_| self.priority_fee.max_network_fee(1),
+            |estimate| estimate.network_fee(1),
         )
     }
 
-    /// The network fee of settling `solution`, in lamports: the signature fee
-    /// plus the priority fee over the accounts its interactions write, at its
-    /// compute unit estimate, or else the policy's default.
+    /// The network fee of settling `solution`, in lamports: a signature fee
+    /// per signer plus the priority fee over the accounts its interactions
+    /// write, at its compute unit estimate, or else the policy's default.
     pub async fn network_fee(&self, solution: &Solution) -> Result<u64, Error> {
         let fees = self.prioritization_fees(solution).await?;
         Ok(self.network_fee_at(&fees, solution)?)
@@ -614,7 +631,8 @@ impl Competition {
         solution: &Solution,
     ) -> Result<u64, priority_fee::OverBudget> {
         let estimate = self.priority_fee.estimate(fees, solution.cu_estimate)?;
-        let network_fee = estimate.network_fee();
+        let signers = required_signatures(self.solver.pubkey(), &solution.interactions);
+        let network_fee = estimate.network_fee(signers);
         tracing::debug!(
             solution_id = solution.id,
             compute_unit_price = estimate.compute_unit_price,
@@ -792,9 +810,7 @@ impl Competition {
                     .map_err(Error::Rpc)
             },
         )?;
-        let transaction = resolved
-            .encode(self.solver.signer(), blockhash, estimate)
-            .await?;
+        let mut transaction = resolved.transaction(blockhash, estimate)?;
         observe_transaction(&transaction, compute_unit_limit);
         check_size(&transaction)?;
 
@@ -807,16 +823,21 @@ impl Competition {
             return Err(Error::DeadlineExceeded);
         }
 
-        // Other signers sign the final message, so only now. Nothing has been
-        // sent when this fails, so the autopilot can re-auction the orders.
-        let transaction = if transaction.message.header().num_required_signatures > 1 {
-            self.blockchain
+        // The other signers sign first, so a co-sign that fails leaves them
+        // nothing they could send. Nothing has been sent when this fails, so
+        // the autopilot can re-auction the orders.
+        if transaction.message.header().num_required_signatures > 1 {
+            transaction = self
+                .blockchain
                 .until_slot(submission_deadline_slot, self.cosign(&transaction))
                 .await
-                .ok_or(Error::DeadlineExceeded)??
-        } else {
-            transaction
-        };
+                .ok_or(Error::DeadlineExceeded)??;
+        }
+        self.solver
+            .signer()
+            .sign(&mut transaction)
+            .await
+            .map_err(|err| Error::Settlement(err.into()))?;
 
         // Consume the entry only now, when the transaction is about to reach
         // the network. One atomic removal takes the chosen solution. A
@@ -1163,10 +1184,6 @@ pub(crate) enum Error {
     /// sent.
     #[error("transaction locks {accounts} accounts, over the {MAX_TRANSACTION_ACCOUNTS} limit")]
     TooManyAccounts { accounts: usize },
-    /// The settlement needs signers besides the solver, and the solver's
-    /// engine doesn't co-sign. Nothing was sent.
-    #[error("settlement needs {signers} signers and the solver doesn't co-sign")]
-    NeedsCosigner { signers: u8 },
     #[error("failed to resolve settlement accounts: {0}")]
     Resolve(#[from] super::settlement::ResolveError),
     #[error("failed to encode settlement: {0}")]
@@ -1289,8 +1306,7 @@ fn proves_failure(error: &Error) -> bool {
         Error::Settlement(_)
         | Error::SimulationFailed { .. }
         | Error::TransactionTooLarge { .. }
-        | Error::TooManyAccounts { .. }
-        | Error::NeedsCosigner { .. } => true,
+        | Error::TooManyAccounts { .. } => true,
         Error::Resolve(error) => !matches!(error, ResolveError::Rpc(_)),
         _ => false,
     }
@@ -1319,7 +1335,6 @@ fn error_label(error: &Error) -> &'static str {
         Error::TransactionTooLarge { .. } => "transaction_too_large",
         Error::PriorityFeeTooHigh(_) => "priority_fee_too_high",
         Error::TooManyAccounts { .. } => "too_many_accounts",
-        Error::NeedsCosigner { .. } => "needs_cosigner",
         Error::Resolve(_) => "resolve_failed",
         // v1 compilation refuses more than 64 addresses, the account lock
         // limit, before the bundle's count runs.
