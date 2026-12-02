@@ -2,13 +2,13 @@ use {
     crate::tests::{
         cases::EtherExt,
         setup::{
-            self,
             ab_order,
             ab_pool,
             ab_solution,
             ad_order,
             ad_pool,
             ad_solution,
+            setup,
             test_solver,
         },
     },
