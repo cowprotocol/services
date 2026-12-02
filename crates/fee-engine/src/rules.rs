@@ -21,6 +21,7 @@ use {
             value::Val,
         },
     },
+    chain::Chain,
     chrono::{DateTime, Utc},
     model::order::{EthflowData, OnchainOrderData, Order, OrderData, OrderMetadata},
     rust_decimal::{Decimal, prelude::FromPrimitive},
@@ -32,7 +33,7 @@ use {
     },
 };
 
-/// A rule as written: a name and two CEL expressions.
+/// A rule as written: a name, two CEL expressions and the chains it is for.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleDefinition {
@@ -42,6 +43,37 @@ pub struct RuleDefinition {
     pub when: String,
     #[serde(deserialize_with = "non_empty")]
     pub fee: String,
+    /// The chains the rule applies on, e.g. `["mainnet", "bnb"]`. A host on
+    /// another chain drops the rule. Empty applies the rule on every chain.
+    #[serde(
+        default,
+        rename = "specific-to",
+        deserialize_with = "parse_chain_names"
+    )]
+    pub specific_to: Vec<Chain>,
+}
+
+impl RuleDefinition {
+    /// Whether the rule applies on `chain`: `specific-to` is empty or names it.
+    pub fn applies_on(&self, chain: Chain) -> bool {
+        self.specific_to.is_empty() || self.specific_to.contains(&chain)
+    }
+}
+
+/// At least one chain, each by its [`Chain::as_str`] name. An absent list is
+/// empty through `#[serde(default)]`, but a file may not write an empty one.
+fn parse_chain_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Chain>, D::Error> {
+    let names = Vec::<String>::deserialize(deserializer)?;
+    if names.is_empty() {
+        return Err(de::Error::invalid_length(0, &"at least one chain"));
+    }
+    names
+        .iter()
+        .map(|name| {
+            name.parse()
+                .map_err(|_| de::Error::custom(format!("chain name `{name}` not supported")))
+        })
+        .collect()
 }
 
 /// A string with more than whitespace in it.
@@ -80,6 +112,25 @@ pub struct RuleSetDefinition {
     pub rules: Vec<RuleDefinition>,
     /// Without the table the engine returns no partner fee.
     pub partner_fees: Option<PartnerFees>,
+}
+
+impl RuleSetDefinition {
+    /// The definition for `chain`, and the rules whose `specific-to` does not
+    /// name `chain`. The definition leaves those rules out.
+    pub fn new(
+        lists: BTreeMap<String, Vec<String>>,
+        rules: Vec<RuleDefinition>,
+        partner_fees: Option<PartnerFees>,
+        chain: Chain,
+    ) -> (Self, Vec<RuleDefinition>) {
+        let (rules, dropped) = rules.into_iter().partition(|rule| rule.applies_on(chain));
+        let definition = Self {
+            lists,
+            rules,
+            partner_fees,
+        };
+        (definition, dropped)
+    }
 }
 
 /// How the engine caps an order's partner fees.
@@ -190,7 +241,9 @@ impl Rule {
     /// Compiles both expressions of a definition.
     fn compile(
         env: &Env,
-        RuleDefinition { name, when, fee }: RuleDefinition,
+        RuleDefinition {
+            name, when, fee, ..
+        }: RuleDefinition,
     ) -> Result<Self, CompileError> {
         let compile = |field, source: &str| {
             env.compile(source).map_err(|err| CompileError::Expression {
@@ -254,10 +307,9 @@ impl fmt::Debug for RuleSet {
 }
 
 impl RuleSet {
-    /// Compiles the rules in the order they are tried against the CEL
-    /// stdlib plus its math and strings extensions. Each list becomes a CEL
-    /// list under its name. `partner_fees` caps an order's partner fees
-    /// together; without it there are none. Any failure refuses the whole set.
+    /// Compiles the rules in the order they are tried, with the CEL stdlib and
+    /// its math and strings extensions. Each list becomes a CEL list. Any
+    /// failure refuses the whole set.
     pub fn new(
         RuleSetDefinition {
             lists,
@@ -323,6 +375,7 @@ impl RuleSet {
                 app_data: &sample_app_data(),
                 partner_fees: &[],
                 in_market: false,
+                canonical_batches: true,
             })
             .into_iter()
             .map(error(Sample::Full))
@@ -333,6 +386,7 @@ impl RuleSet {
                 app_data: &AppData::default(),
                 partner_fees: &[],
                 in_market: false,
+                canonical_batches: false,
             })
             .skipped
             .into_iter()
@@ -400,6 +454,7 @@ pub(crate) fn full_sample_order(now: DateTime<Utc>) -> Order {
         onchain_user: Some(Default::default()),
         valid_from: Some(now.timestamp() as u32),
         fast_path: true,
+        wait_for_cow: true,
         ..order.metadata
     };
     order
@@ -442,6 +497,7 @@ mod tests {
             name: name.to_owned(),
             when: when.to_owned(),
             fee: fee.to_owned(),
+            specific_to: Vec::new(),
         }
     }
 
@@ -488,6 +544,7 @@ mod tests {
             app_data: &AppData::default(),
             partner_fees: &[],
             in_market: false,
+            canonical_batches: false,
         });
         assert_eq!(evaluation.matched.len(), 1);
     }
@@ -525,6 +582,7 @@ mod tests {
             app_data: &AppData::default(),
             partner_fees: &[],
             in_market: false,
+            canonical_batches: false,
         });
         assert_eq!(evaluation.matched[0].fees, fees);
         assert_eq!(evaluation.skipped.len(), 1);
@@ -724,6 +782,69 @@ mod tests {
         let message = errors[1].to_string();
         assert!(message.contains("No such key: ethflowData"), "{message}");
         assert!(message.ends_with("on a sample order with no optional field"));
+    }
+
+    #[test]
+    fn drops_the_rules_specific_to_other_chains() {
+        let for_chains = |name: &str, chains: &[Chain]| RuleDefinition {
+            specific_to: chains.to_vec(),
+            ..rule(name, "true", "volume(1)")
+        };
+        let split = |chain| {
+            let rules = vec![
+                for_chains("Mainnet and BNB", &[Chain::Mainnet, Chain::Bnb]),
+                for_chains("Base", &[Chain::Base]),
+                for_chains("Everywhere", &[]),
+            ];
+            let (definition, dropped) =
+                RuleSetDefinition::new(Default::default(), rules, None, chain);
+            let names = |rules: Vec<RuleDefinition>| -> Vec<String> {
+                rules.into_iter().map(|rule| rule.name).collect()
+            };
+            (names(definition.rules), names(dropped))
+        };
+        assert_eq!(
+            split(Chain::Bnb),
+            (
+                vec!["Mainnet and BNB".to_owned(), "Everywhere".to_owned()],
+                vec!["Base".to_owned()]
+            )
+        );
+        assert_eq!(
+            split(Chain::Base),
+            (
+                vec!["Base".to_owned(), "Everywhere".to_owned()],
+                vec!["Mainnet and BNB".to_owned()]
+            )
+        );
+        assert_eq!(
+            split(Chain::Gnosis),
+            (
+                vec!["Everywhere".to_owned()],
+                vec!["Mainnet and BNB".to_owned(), "Base".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn specific_to_is_empty_only_when_absent() {
+        let parse = |extra: &str| {
+            toml::from_str::<RuleDefinition>(&format!(
+                "name = 'x'\nwhen = 'true'\nfee = 'volume(1)'\n{extra}"
+            ))
+        };
+        assert!(parse("").unwrap().specific_to.is_empty());
+        assert_eq!(
+            parse("specific-to = ['bnb', 'arbitrum-one']")
+                .unwrap()
+                .specific_to,
+            [Chain::Bnb, Chain::ArbitrumOne]
+        );
+        assert!(parse("specific-to = []").is_err());
+        let error = parse("specific-to = ['xdai']").unwrap_err().to_string();
+        assert!(error.contains("chain name `xdai` not supported"), "{error}");
+        assert!(parse("specific-to = ['1']").is_err());
+        assert!(parse("specific-to = [1]").is_err());
     }
 
     #[test]

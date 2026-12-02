@@ -8,6 +8,7 @@ use {
     number::serialization::HexOrDecimalU256,
     reqwest::Url,
     serde::{Deserialize, Deserializer},
+    serde_ext::Env,
     serde_with::serde_as,
     solver::solver::Arn,
     std::{collections::HashMap, num::NonZeroUsize, str::FromStr, time::Duration},
@@ -169,18 +170,18 @@ struct SubmissionConfig {
 impl SubmissionConfig {
     /// One receiver for each URL, named after the URL host.
     fn to_domain(&self) -> infra::config::Receiver {
-        let mempool = |name, url, revert_protection| infra::mempool::Config {
+        let mempool = |name, url: Url, revert_protection| infra::mempool::Config {
             target_confirm_time: self.target_confirm_time,
             retry_interval: self.retry_interval,
             nonce_block_number: self.nonce_block_number.map(Into::into),
             name,
-            url,
+            url: observe::redact::PartiallyRedactedUrl(url),
             revert_protection,
         };
         match &self.receiver {
             Receiver::PublicMempool { urls } => infra::config::Receiver::Mempools(
                 urls.iter()
-                    .map(|url| mempool(host(url), url.clone(), RevertProtection::Disabled))
+                    .map(|Env(url)| mempool(host(url), url.clone(), RevertProtection::Disabled))
                     .collect(),
             ),
             Receiver::PrivateRelay {
@@ -244,8 +245,10 @@ enum Receiver {
     /// Nodes that forward settlement transactions to the public mempool.
     PublicMempool {
         /// The RPC URLs of the nodes. The driver submits to all of them.
+        /// A value like `%NODE_URL` reads the URL from that environment
+        /// variable.
         #[serde(deserialize_with = "serde_ext::deserialize_nonempty_vec")]
-        urls: Vec<Url>,
+        urls: Vec<Env<Url, true>>,
     },
     /// A private relay like MEV Blocker.
     PrivateRelay {

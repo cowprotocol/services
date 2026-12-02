@@ -14,7 +14,7 @@ use {
     app_data::Validator,
     chain::Chain,
     clap::Parser,
-    configs::orderbook::Configuration,
+    configs::{canonical_batch::CanonicalBatchInterval, orderbook::Configuration},
     contracts::{
         FlashLoanRouter,
         GPv2AllowListAuthentication,
@@ -26,7 +26,6 @@ use {
     gas_price_estimation::gas_price::InstrumentedGasEstimator,
     http_client::HttpClientFactory,
     model::DomainSeparator,
-    num::ToPrimitive,
     observe::{
         config::EventBusConfig,
         metrics::{DEFAULT_METRICS_PORT, serve_metrics},
@@ -420,23 +419,18 @@ pub async fn run(config: Configuration) {
     // the quote-time volume fee adjustment in `QuoteHandler` so a single
     // configuration change propagates everywhere.
     let volume_fees = Arc::new(
-        shared::fee_engine::FeeEngineVolumeFees::new(&config.fee_engine, *native_token.address())
-            .expect("fee engine rules must load"),
+        shared::fee_engine::FeeEngineVolumeFees::new(
+            &config.fee_engine,
+            chain,
+            *native_token.address(),
+            config.order_validation.canonical_batch_interval.is_some(),
+        )
+        .expect("fee engine rules must load"),
     );
 
-    let order_validator = Arc::new(OrderValidator::new(
+    let order_validator = OrderValidator::new(
         native_token.clone(),
-        Arc::new(order_validation::banned::Users::new(
-            config.banned_users.hermod.clone().map(|hermod| {
-                order_validation::banned::HermodConfig {
-                    url: hermod.url,
-                    hmac_key: hermod.hmac_key,
-                    api_key: hermod.api_key,
-                }
-            }),
-            config.banned_users.addresses,
-            config.banned_users.max_cache_size.get().to_u64().unwrap(),
-        )),
+        Arc::new(order_validation::banned::Users::new(config.banned_users)),
         validity_configuration,
         config.eip1271_skip_creation_validation,
         deny_listed_tokens.clone(),
@@ -452,13 +446,15 @@ pub async fn run(config: Configuration) {
         config.order_validation.same_tokens_policy,
         volume_fees.clone(),
         order_validation::wrappers::Validator::new(authenticator, *settlement_contract.address()),
-    ));
+    )
+    .with_canonical_batch_interval(config.order_validation.canonical_batch_interval);
+    let order_validator = Arc::new(order_validator);
     let ipfs = config
         .ipfs
         .map(|ipfs| {
             let pinata_query = ipfs
                 .auth_token
-                .map(|auth| format!("pinataGatewayToken={auth}"));
+                .map(|auth| format!("pinataGatewayToken={}", *auth));
             Ipfs::new(http_factory.builder(), ipfs.gateway, pinata_query)
         })
         .map(IpfsAppData::new);
@@ -507,6 +503,8 @@ pub async fn run(config: Configuration) {
         config.price_estimation.quote_timeout,
         current_block_stream,
         config.hide_competition_before_deadline,
+        config.order_validation.canonical_batch_interval,
+        config.order_validation.min_order_validity_period,
     );
 
     let mut metrics_address = config.bind_address;
@@ -554,6 +552,8 @@ fn serve_api(
     quote_timeout: Duration,
     current_block_stream: ethrpc::block_stream::CurrentBlockWatcher,
     hide_competition_before_deadline: bool,
+    canonical_batch_interval: Option<CanonicalBatchInterval>,
+    min_order_validity_period: Duration,
 ) -> JoinHandle<()> {
     let app = api::handle_all_routes(
         database,
@@ -565,6 +565,8 @@ fn serve_api(
         quote_timeout,
         current_block_stream,
         hide_competition_before_deadline,
+        canonical_batch_interval,
+        min_order_validity_period,
     );
     tracing::info!(%address, "serving order book");
 

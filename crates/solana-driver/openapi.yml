@@ -120,7 +120,7 @@ components:
       type: string
       example: "0x0000000000000000000000000000000000000000000000000000000000000000"
     Transaction:
-      description: A serialized Solana transaction, base64 encoded.
+      description: A Solana transaction in the wire format, base64 encoded.
       type: string
     DateTime:
       description: An ISO 8601 UTC date time string.
@@ -184,7 +184,7 @@ components:
             - $ref: "#/components/schemas/TokenAmount"
         transaction:
           description: >-
-            The unsigned settlement of the quote, bincode-serialized and
+            The unsigned settlement of the quote, in the wire format and
             base64-encoded. It fills a fill-or-kill order of the quoted
             amounts that the request's `owner` trades through its associated
             token accounts (or its wallet for a native SOL buy), never
@@ -466,9 +466,17 @@ components:
           $ref: "#/components/schemas/TokenAmount"
         executedBuy:
           $ref: "#/components/schemas/TokenAmount"
+        fee:
+          description: |
+            Units the driver took from the fill, in the buy token of a sell
+            order and the sell token of a buy order: the execution cost, the
+            solver fee and the protocol fee.
+          allOf:
+            - $ref: "#/components/schemas/TokenAmount"
       required:
         - executedSell
         - executedBuy
+        - fee
     SettleRequest:
       description: Request to the `/settle` endpoint.
       type: object

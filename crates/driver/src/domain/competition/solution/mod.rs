@@ -230,7 +230,9 @@ impl Solution {
                         buy: solution.prices
                             [&fulfillment.order().buy.token.as_erc20(solution.weth)],
                     };
-                    let fulfillment = fulfillment.with_protocol_fees(prices)?;
+                    let fulfillment = fulfillment
+                        .with_protocol_fees(prices)
+                        .map_err(error::Solution::ProtocolFee)?;
                     trades.push(Trade::Fulfillment(fulfillment))
                 }
                 Trade::Jit(_) => trades.push(trade),
@@ -318,7 +320,7 @@ impl Solution {
             // Solver generated fulfillment does not include the fee in the
             // executed amount for sell orders.
             let executed = match trade.side() {
-                order::Side::Sell => (trade.executed().0 + trade.fee().0).into(),
+                order::Side::Sell => (trade.executed().0 + trade.network_fee().0).into(),
                 order::Side::Buy => trade.executed(),
             };
             let buy = trade.buy();
@@ -869,7 +871,7 @@ pub mod error {
         #[error("invalid clearing prices")]
         InvalidClearingPrices,
         #[error(transparent)]
-        ProtocolFee(#[from] fee::Error),
+        ProtocolFee(Math),
         #[error("invalid JIT trade")]
         InvalidJitTrade(Trade),
     }

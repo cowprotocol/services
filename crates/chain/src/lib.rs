@@ -4,8 +4,10 @@ use {
     std::{error::Error, fmt::Display, time::Duration},
 };
 
-/// Represents each available chain
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Represents each available chain. It parses from the name that
+/// [`Chain::as_str`] gives, e.g. `"arbitrum-one"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
+#[strum(serialize_all = "kebab-case")]
 #[repr(u64)]
 pub enum Chain {
     Mainnet = 1,
@@ -207,6 +209,17 @@ impl Error for ChainIdNotSupported {}
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn reads_the_name_it_gives() {
+        let ids = [
+            1, 100, 11155111, 42161, 8453, 31337, 56, 43114, 10, 137, 59144, 9745, 57073, 4663,
+        ];
+        for chain in ids.map(|id| Chain::try_from(id).unwrap()) {
+            assert_eq!(chain.as_str().parse::<Chain>().unwrap(), chain);
+        }
+        assert!("xdai".parse::<Chain>().is_err());
+    }
 
     #[test]
     fn test_blocks_in() {

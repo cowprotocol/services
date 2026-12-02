@@ -122,22 +122,26 @@ impl Transaction {
                     ..
                 } = GPv2Settlement::GPv2Settlement::settleCall::abi_decode(data)?;
 
-                let uniform_tokens = uniform_tokens(&tokens, &decoded_trades);
+                let uniform_tokens = uniform_tokens(&tokens, &decoded_trades)?;
                 let mut trades = Vec::with_capacity(decoded_trades.len());
                 for trade in decoded_trades {
                     let flags = tokenized::TradeFlags(trade.flags);
-                    let sell_token_index = usize::try_from(trade.sellTokenIndex)
-                        .expect("SC was able to look up this index");
-                    let buy_token_index = usize::try_from(trade.buyTokenIndex)
-                        .expect("SC was able to look up this index");
-                    let sell_token = tokens[sell_token_index];
-                    let buy_token = tokens[buy_token_index];
+                    let sell_token = lookup(&tokens, trade.sellTokenIndex)?;
+                    let buy_token = lookup(&tokens, trade.buyTokenIndex)?;
                     let uniform_sell_token_index =
                         uniform_tokens.iter().position(|token| *token == sell_token);
                     let uniform_buy_token_index =
                         uniform_buy_token_index(uniform_tokens, buy_token, weth);
+                    let uniform_prices = match uniform_sell_token_index.zip(uniform_buy_token_index)
+                    {
+                        Some((sell, buy)) => Some(ClearingPrices {
+                            sell: lookup(&clearing_prices, sell)?,
+                            buy: lookup(&clearing_prices, buy)?,
+                        }),
+                        None => None,
+                    };
                     trades.push(EncodedTrade {
-                        uid: tokenized::order_uid(&trade, &tokens, domain_separator)
+                        uid: tokenized::order_uid(&trade, sell_token, buy_token, domain_separator)
                             .map_err(Error::OrderUidRecover)?,
                         sell: eth::Asset {
                             token: sell_token.into(),
@@ -162,15 +166,10 @@ impl Transaction {
                         .map_err(Error::SignatureRecover)?)
                         .into(),
                         executed: trade.executedAmount.into(),
-                        uniform_prices: uniform_sell_token_index.zip(uniform_buy_token_index).map(
-                            |(sell, buy)| ClearingPrices {
-                                sell: clearing_prices[sell],
-                                buy: clearing_prices[buy],
-                            },
-                        ),
+                        uniform_prices,
                         custom_prices: ClearingPrices {
-                            sell: clearing_prices[sell_token_index],
-                            buy: clearing_prices[buy_token_index],
+                            sell: lookup(&clearing_prices, trade.sellTokenIndex)?,
+                            buy: lookup(&clearing_prices, trade.buyTokenIndex)?,
                         },
                     })
                 }
@@ -185,15 +184,26 @@ impl Transaction {
 fn uniform_tokens<'a>(
     tokens: &'a [eth::Address],
     trades: &[GPv2Settlement::GPv2Trade::Data],
-) -> &'a [eth::Address] {
+) -> Result<&'a [eth::Address], Error> {
     let len = trades
         .iter()
         .flat_map(|trade| [trade.sellTokenIndex, trade.buyTokenIndex])
         .min()
-        .map_or(0, |index| {
-            usize::try_from(index).expect("SC was able to look up this index")
-        });
-    &tokens[..len]
+        .unwrap_or_default();
+    usize::try_from(len)
+        .ok()
+        .and_then(|len| tokens.get(..len))
+        .ok_or(Error::InvalidTradeIndex)
+}
+
+/// Returns the item a trade's index points at.
+fn lookup<T: Copy>(items: &[T], index: impl TryInto<usize>) -> Result<T, Error> {
+    index
+        .try_into()
+        .ok()
+        .and_then(|index| items.get(index))
+        .copied()
+        .ok_or(Error::InvalidTradeIndex)
 }
 
 /// Index of the uniform clearing price of a trade's buy token. The native ETH
@@ -224,6 +234,12 @@ fn find_settlement_trace_and_callers(
     queue.push_back((call_frame, vec![call_frame.from]));
 
     while let Some((call_frame, callers_so_far)) = queue.pop_front() {
+        // A reverted call can't have emitted the settlement event and neither
+        // can any of its children since their effects got rolled back, too.
+        // Its calldata never passed the contract's checks so it's untrusted.
+        if call_frame.error.is_some() {
+            continue;
+        }
         if is_settlement_trace(call_frame, settlement_contract) {
             return Some((call_frame, callers_so_far));
         }
@@ -311,6 +327,8 @@ pub enum Error {
     MissingSolver,
     #[error("missing auction id")]
     MissingAuctionId,
+    #[error("trade references a token or clearing price that does not exist")]
+    InvalidTradeIndex,
     #[error(transparent)]
     Decoding(#[from] alloy::sol_types::Error),
     #[error("failed to recover order uid {0}")]
@@ -335,17 +353,131 @@ mod tests {
             ..Default::default()
         };
         let index = |tokens: &[eth::Address], trades: &[GPv2Settlement::GPv2Trade::Data]| {
-            uniform_buy_token_index(uniform_tokens(tokens, trades), eth, weth.into())
+            uniform_buy_token_index(uniform_tokens(tokens, trades).unwrap(), eth, weth.into())
         };
 
         // Only WETH has a uniform price, so both ETH buys use it.
         let tokens = [a, weth, a, eth, a, eth];
         let trades = [trade(2, 3), trade(4, 5)];
-        assert_eq!(uniform_tokens(&tokens, &trades), [a, weth]);
+        assert_eq!(uniform_tokens(&tokens, &trades).unwrap(), [a, weth]);
         assert_eq!(index(&tokens, &trades), Some(1));
         // An explicit uniform ETH price wins over WETH.
         assert_eq!(index(&[a, weth, eth, a, eth], &[trade(3, 4)]), Some(2));
         // No uniform prices at all.
         assert_eq!(index(&[a, eth], &[trade(0, 1)]), None);
+    }
+
+    struct AllowAll;
+
+    #[async_trait::async_trait]
+    impl Authenticator for AllowAll {
+        async fn is_valid_solver(&self, _: eth::Address, _: BlockId) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+
+    const SETTLEMENT: eth::Address = eth::Address::repeat_byte(0x90);
+
+    fn settle_calldata(trades: Vec<GPv2Settlement::GPv2Trade::Data>, auction_id: i64) -> String {
+        let token = eth::Address::repeat_byte(0x55);
+        let mut calldata = GPv2Settlement::GPv2Settlement::settleCall {
+            tokens: vec![token, token],
+            clearingPrices: vec![U256::ONE],
+            trades,
+            interactions: Default::default(),
+        }
+        .abi_encode();
+        calldata.extend(auction_id.to_be_bytes());
+        alloy::hex::encode_prefixed(calldata)
+    }
+
+    /// Trade whose indices the settlement contract rejects: `clearingPrices`
+    /// has no entry at index 1.
+    fn bad_trade(sell: U256, buy: U256) -> GPv2Settlement::GPv2Trade::Data {
+        GPv2Settlement::GPv2Trade::Data {
+            sellTokenIndex: sell,
+            buyTokenIndex: buy,
+            flags: U256::from(0b11 << 5), // pre-sign
+            signature: vec![0x77; 20].into(),
+            ..Default::default()
+        }
+    }
+
+    async fn decode(trace: serde_json::Value) -> Result<Transaction, Error> {
+        let tx = blockchain::Transaction {
+            trace_calls: serde_json::from_value(trace).unwrap(),
+            ..Default::default()
+        };
+        Transaction::try_new(
+            &tx,
+            &eth::DomainSeparator([0; 32]),
+            SETTLEMENT,
+            eth::Address::repeat_byte(0x44).into(),
+            &AllowAll,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn ignores_reverted_settle_calls() {
+        let [eoa, solver, wrapper] = [0x11, 0x22, 0x33].map(eth::Address::repeat_byte);
+        let bad = settle_calldata(vec![bad_trade(U256::ONE, U256::ONE)], 1);
+        // Shaped like a `callTracer` result of a solver contract making a
+        // reverting `settle()` call (which still shows up in the trace) and
+        // a successful one nested under a reverted call before the real one.
+        let transaction = decode(serde_json::json!({
+            "from": eoa,
+            "to": solver,
+            "input": "0x",
+            "calls": [
+                {
+                    "from": solver,
+                    "to": SETTLEMENT,
+                    "input": bad,
+                    "error": "invalid opcode: INVALID",
+                },
+                {
+                    "from": solver,
+                    "to": wrapper,
+                    "input": "0x",
+                    "error": "execution reverted",
+                    "calls": [{ "from": wrapper, "to": SETTLEMENT, "input": bad }],
+                },
+                {
+                    "from": solver,
+                    "to": SETTLEMENT,
+                    "input": settle_calldata(vec![], 2),
+                },
+            ],
+        }))
+        .await
+        .unwrap();
+
+        assert_eq!(transaction.auction_id, 2);
+        assert!(transaction.trades.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_out_of_bounds_trade_indices() {
+        for trade in [
+            // index out of bounds of `tokens`
+            bad_trade(U256::from(2), U256::from(2)),
+            // index does not fit into `usize`
+            bad_trade(U256::MAX, U256::MAX),
+            // index out of bounds of `clearingPrices` only
+            bad_trade(U256::ZERO, U256::ONE),
+        ] {
+            let result = decode(serde_json::json!({
+                "from": eth::Address::repeat_byte(0x11),
+                "to": SETTLEMENT,
+                "input": settle_calldata(vec![trade], 1),
+            }))
+            .await;
+
+            assert!(
+                matches!(result, Err(Error::InvalidTradeIndex)),
+                "{result:?}"
+            );
+        }
     }
 }
