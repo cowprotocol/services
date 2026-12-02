@@ -35,18 +35,24 @@
 //! `factor / (1 - factor)`. Any rounding in the user's favour is booked as fee
 //! scaled by that ratio: 1 at a factor of 0.5, 9,999 at 0.9999.
 //!
-//! So each fee is taken in atoms of the surplus token, the finest unit the
-//! settlement pays the user in, and is kept apart from the solver's network
-//! fee in sell token. Converted to whole sell token atoms, a sell order's fees
-//! could only move its buy leg in steps of one sell atom's worth: selling a 2
-//! decimal token for USDC that is up to ~11,600 USDC atoms left with the
-//! user, rebuilt as up to ~116 USDC of fee at 0.9999.
+//! Since the autopilot thinks about fees in terms of the surplus token, it's
+//! important that the driver's fee computations also happen in the surplus
+//! token unit. Due to limited precision onchain there is a rounding error of
+//! up to 1 atom. If we were to do the math in a different token and then
+//! convert to the surplus token at the end (using the solution's clearing
+//! prices), the rounding error could only ever be amplified but never reduced.
+//! In other words, doing the math fully in the surplus token limits the
+//! rounding error to 1 atom (per fee policy) while only converting at the end
+//! results in rounding errors that cost up to the value of 1 atom of the other
+//! token. This problem scales with how much more 1 atom of the other token is
+//! worth than 1 atom of the surplus token.
 //!
-//! Each fee is rounded down as it is taken, as the reconstruction rounds down
-//! each policy's fee. Exact arithmetic rounded once at the end is no better:
-//! the settled leg is a whole number of atoms either way. What remains is
-//! under one surplus token atom per policy, scaled by the ratio above, which
-//! is only small while that atom is worth little.
+//! For example, the mainnet order replayed in the test
+//! `a_coarse_sell_token_keeps_the_fees_recoverable` sells WMC, a 2 decimal
+//! token, for USDC. At its clearing prices 1 WMC atom is worth ~11,620 USDC
+//! atoms. Converted to whole WMC atoms, its 9,682 USDC atom (~0.01 USDC) price
+//! improvement fee rounds down to 0, and every WMC atom's worth left with the
+//! user is rebuilt by the 99.99% fee as ~116 USDC (11,620 * 9,999 USDC atoms).
 
 use {
     super::{
