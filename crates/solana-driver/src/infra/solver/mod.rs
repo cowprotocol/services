@@ -143,7 +143,10 @@ impl Solver {
             .timeout(timeout)
             .body(body);
 
-        tracing::debug!(url = %solve_url, "sending solve request");
+        tracing::debug!(
+            origin = %solve_url.origin().ascii_serialization(),
+            "sending solve request"
+        );
 
         let response = request.send().await?;
         let status = response.status();
@@ -161,11 +164,20 @@ impl Solver {
     }
 }
 
+/// Keeps only the origin of the error's URL, because the solver endpoint can
+/// hold a token in its path.
+impl From<reqwest::Error> for Error {
+    fn from(mut err: reqwest::Error) -> Self {
+        observe::redact::error_url(&mut err);
+        Self::Http(err)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     /// An HTTP error occurred while talking to the solver.
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     /// The solver returned a non-success HTTP status.
     #[error("solver returned HTTP {status}: {body}")]
     HttpStatus {

@@ -2,6 +2,7 @@ mod buffering;
 pub mod errors;
 mod evm_ext;
 mod instrumentation;
+mod redact_url;
 mod rpc_headers;
 mod wallet;
 
@@ -11,18 +12,21 @@ use {
     alloy_rpc_client::{ClientBuilder, RpcClient},
     buffering::BatchCallLayer,
     instrumentation::{InstrumentationLayer, LabelingLayer},
+    redact_url::RedactUrlLayer,
     rpc_headers::{RpcHeadersLayer, TracingRequestIdLayer},
     std::time::Duration,
 };
 pub use {evm_ext::EvmProviderExt, instrumentation::ProviderLabelingExt, wallet::MutWallet};
 
 /// Creates an [`RpcClient`] from the given URL with [`LabelingLayer`],
-/// [`InstrumentationLayer`], [`TracingRequestIdLayer`], [`BatchCallLayer`] and
-/// [`RpcHeadersLayer`].
+/// [`InstrumentationLayer`], [`TracingRequestIdLayer`], [`BatchCallLayer`],
+/// [`RedactUrlLayer`] and [`RpcHeadersLayer`].
 ///
 /// [`TracingRequestIdLayer`] is installed *before* [`BatchCallLayer`] so it
 /// runs on the caller's task and can capture the tracing request id from the
-/// current span. [`RpcHeadersLayer`] is installed last so it runs innermost —
+/// current span. [`RedactUrlLayer`] is installed after [`BatchCallLayer`],
+/// which turns transport errors into strings. [`RpcHeadersLayer`] is
+/// installed last so it runs innermost —
 /// it must observe the packet after [`BatchCallLayer`] has coalesced calls into
 /// a batch.
 fn rpc(url: &str, config: Config, label: Option<&str>) -> RpcClient {
@@ -34,6 +38,7 @@ fn rpc(url: &str, config: Config, label: Option<&str>) -> RpcClient {
         .layer(InstrumentationLayer)
         .layer(TracingRequestIdLayer)
         .layer(BatchCallLayer::new(config))
+        .layer(RedactUrlLayer)
         .layer(RpcHeadersLayer)
         .http_with_client(http, url.parse().unwrap())
 }
@@ -61,6 +66,7 @@ fn unbuffered_rpc(url: &str, timeout: Duration, label: Option<&str>) -> RpcClien
         })
         .layer(InstrumentationLayer)
         .layer(TracingRequestIdLayer)
+        .layer(RedactUrlLayer)
         .layer(RpcHeadersLayer)
         .http_with_client(http_client(timeout), url.parse().unwrap())
 }

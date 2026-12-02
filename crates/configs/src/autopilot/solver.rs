@@ -1,8 +1,7 @@
 use {
     alloy_primitives::Address,
-    core::fmt,
+    observe::redact::PartiallyRedactedUrl,
     serde::{Deserialize, Deserializer, Serialize},
-    std::fmt::{Display, Formatter},
     url::Url,
 };
 
@@ -13,7 +12,7 @@ pub struct Solver {
     /// Human-readable solver name (used in logs and metrics).
     pub name: String,
     /// Base URL of the solver's driver API.
-    pub url: Url,
+    pub url: PartiallyRedactedUrl,
     /// Account used to submit settlement transactions on-chain.
     #[serde(flatten)]
     pub submission_account: Account,
@@ -34,17 +33,11 @@ impl Solver {
     pub fn new(name: String, url: Url, account: Account) -> Self {
         Self {
             name,
-            url,
+            url: PartiallyRedactedUrl(url),
             submission_account: account,
             supports_auction_deltas: false,
             supports_compression: false,
         }
-    }
-}
-
-impl Display for Solver {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}({})", self.name, self.url)
     }
 }
 
