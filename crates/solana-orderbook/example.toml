@@ -70,7 +70,8 @@ filter = "info,solana_orderbook=debug"
 # quote-inaccuracy-limit = 0.000001
 
 # Banned users. A banned account gets no quote and no sponsored placement, as
-# the order owner or as the receiver. Omit the section to ban no account.
+# the order owner, as the receiver, or as the wallet that gets the payout.
+# Omit the section to ban no account.
 # [banned-users]
 # Accounts that are always banned.
 # addresses = ["9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"]

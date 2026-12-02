@@ -437,7 +437,7 @@ fn auction_snapshot(tip: u64, auction: &crate::domain::auction::Auction) -> serd
 enum OrderFilterReason {
     /// A settlement from an earlier auction can still land.
     InFlight,
-    /// The owner or the receiver is banned.
+    /// The owner, the receiver, or the wallet that gets the payout is banned.
     BannedUser,
     /// A prior fill scaled a remaining leg down to zero.
     ZeroRemainingLeg,
