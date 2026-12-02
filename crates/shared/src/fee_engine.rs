@@ -6,7 +6,7 @@ use {
         order_quoting::Quote,
         order_validation::{Amounts, is_order_outside_market_price},
     },
-    alloy::primitives::Address,
+    alloy::primitives::{Address, U256},
     anyhow::Context,
     app_data::{FeePolicy, ProtocolAppData, ValidatedAppData},
     chain::Chain,
@@ -14,6 +14,7 @@ use {
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
     fee_engine::{Evaluation, Fee, NativePrices, PartnerFee, RuleSet, RulesToml},
     model::order::Order,
+    price_estimation::native::to_normalized_price,
 };
 
 /// The list every host sets to the chain's wrapped native token.
@@ -61,17 +62,25 @@ pub fn app_data(protocol: &ProtocolAppData, app_code: Option<String>) -> fee_eng
     }
 }
 
-/// The native prices a quote was computed with.
+/// The native prices a quote was computed with, rounded as the autopilot
+/// stores them: the orderbook and the autopilot then give rules the same
+/// prices. A price that the autopilot cannot store is absent.
 pub fn quote_native_prices(quote: &Quote) -> NativePrices {
+    let native_price = |price| {
+        to_normalized_price(price)
+            .as_ref()
+            .map(auction_native_price)
+    };
     NativePrices {
         sell_token: native_price(quote.data.fee_parameters.sell_token_price),
         buy_token: quote.data.buy_token_price.and_then(native_price),
     }
 }
 
-/// A price that is a positive finite number, the only kind a rule can use.
-fn native_price(price: f64) -> Option<f64> {
-    (price.is_finite() && price > 0.).then_some(price)
+/// An auction price (native atoms per 1e18 token atoms) as the native atoms
+/// per token atom that rules read.
+pub fn auction_native_price(price: &U256) -> f64 {
+    f64::from(*price) / 1e18
 }
 
 /// The partner fees of the app data, for the engine to cap.
@@ -235,7 +244,7 @@ mod tests {
     use {
         super::*,
         crate::order_quoting::QuoteData,
-        alloy::primitives::{U256, address},
+        alloy::primitives::address,
         model::order::{BUY_ETH_ADDRESS, OrderData, OrderKind},
     };
 
@@ -559,6 +568,22 @@ fee = "[surplus(50, 98), volume(2)]"
             NativePrices {
                 sell_token: None,
                 buy_token: Some(3.),
+            }
+        );
+    }
+
+    #[test]
+    fn quote_native_prices_are_rounded_as_the_autopilot_stores_them() {
+        let mut quote = quote();
+        // 1033.4 native atoms per 1e18 token atoms: the autopilot stores 1033.
+        quote.data.fee_parameters.sell_token_price = 1033.4e-18;
+        // Less than 1 native atom per 1e18 token atoms: the autopilot has none.
+        quote.data.buy_token_price = Some(0.4e-18);
+        assert_eq!(
+            quote_native_prices(&quote),
+            NativePrices {
+                sell_token: Some(1033e-18),
+                buy_token: None,
             }
         );
     }

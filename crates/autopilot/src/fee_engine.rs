@@ -13,7 +13,7 @@ use {
     chrono::{DateTime, Utc},
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
     fee_engine::{Evaluation, Fee, NativePrices, RuleSet},
-    shared::fee_engine::load_host_rules,
+    shared::fee_engine::{auction_native_price, load_host_rules},
 };
 
 /// The list the autopilot sets to the configured surplus capturing JIT order
@@ -113,10 +113,9 @@ pub fn native_prices<'p>(
     order: &boundary::Order,
     price: impl Fn(&Address) -> Option<&'p U256>,
 ) -> NativePrices {
-    let native_price = |token| price(token).map(|price| f64::from(*price) / 1e18);
     NativePrices {
-        sell_token: native_price(&order.data.sell_token),
-        buy_token: native_price(&order.data.buy_token),
+        sell_token: price(&order.data.sell_token).map(auction_native_price),
+        buy_token: price(&order.data.buy_token).map(auction_native_price),
     }
 }
 

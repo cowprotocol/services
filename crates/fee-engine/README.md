@@ -285,6 +285,10 @@ that the user sets. A price is absent when the host has none: read it with
 - Orderbook order placement (fast-path check): the prices of the order's
   quote, which the database stores with it.
 
+The autopilot stores a price as an integer number of native atoms per 1e18
+token atoms. The orderbook rounds its prices in the same way, so both
+services give a rule the same price for the same quote.
+
 The quote and the auction get their prices from different estimators at
 different times. An order near a threshold can therefore match one rule
 when quoted and another in the auction, as with `inMarket`. The native

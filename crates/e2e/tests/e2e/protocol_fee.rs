@@ -75,6 +75,12 @@ async fn local_node_volume_fee_charged_on_same_token_when_enabled() {
 
 #[tokio::test]
 #[ignore]
+async fn local_node_volume_fee_by_native_order_size() {
+    run_test(volume_fee_by_native_order_size).await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn local_node_volume_fee_dropped_on_wrapped_to_native_token() {
     run_test(volume_fee_dropped_on_wrapped_to_native_token).await;
 }
@@ -1243,15 +1249,44 @@ async fn deploy_with_solver_and_trader(
     (onchain, solver, trader)
 }
 
-/// Wraps 50 ETH for `trader` (approved to the vault relayer) and starts the
-/// protocol with a 1% volume fee and `SameTokensPolicy::Allow`. Without
-/// `enable_sell_equals_buy` the rules of both services exempt same-token
-/// trades from the volume fee, as the rules of prod do.
+/// Starts the protocol with a 1% volume fee and `SameTokensPolicy::Allow`, as
+/// [`start_protocol_with_rules`] does. Without `enable_sell_equals_buy` the
+/// rules of both services exempt same-token trades from the volume fee, as the
+/// rules of prod do.
 async fn start_volume_fee_protocol<'a>(
     onchain: &'a OnchainComponents,
     solver: TestAccount,
     trader: &TestAccount,
     enable_sell_equals_buy: bool,
+) -> Services<'a> {
+    let same_token_rule = r#"
+[[rule]]
+name = "Same token"
+when = 'order.sellToken == order.buyToken || (order.sellToken in wrapped_native && order.buyToken == "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")'
+fee = "no_fee()"
+"#;
+    // 1% volume fee (100 bps).
+    let default_rule = r#"
+[[rule]]
+name = "Default"
+when = "true"
+fee = "volume(100)"
+"#;
+    let rules = if enable_sell_equals_buy {
+        default_rule.to_owned()
+    } else {
+        format!("{same_token_rule}{default_rule}")
+    };
+    start_protocol_with_rules(onchain, solver, trader, &rules).await
+}
+
+/// Wraps 50 ETH for `trader` (approved to the vault relayer) and starts the
+/// protocol with `rules` in both services and `SameTokensPolicy::Allow`.
+async fn start_protocol_with_rules<'a>(
+    onchain: &'a OnchainComponents,
+    solver: TestAccount,
+    trader: &TestAccount,
+    rules: &str,
 ) -> Services<'a> {
     onchain
         .contracts()
@@ -1271,24 +1306,7 @@ async fn start_volume_fee_protocol<'a>(
         .await
         .unwrap();
 
-    let same_token_rule = r#"
-[[rule]]
-name = "Same token"
-when = 'order.sellToken == order.buyToken || (order.sellToken in wrapped_native && order.buyToken == "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")'
-fee = "no_fee()"
-"#;
-    // 1% volume fee (100 bps).
-    let default_rule = r#"
-[[rule]]
-name = "Default"
-when = "true"
-fee = "volume(100)"
-"#;
-    let fee_engine = fee_engine_config(&if enable_sell_equals_buy {
-        default_rule.to_owned()
-    } else {
-        format!("{same_token_rule}{default_rule}")
-    });
+    let fee_engine = fee_engine_config(rules);
 
     let autopilot = Configuration {
         drivers: vec![Solver::test("test_solver", solver.address())],
@@ -1414,6 +1432,87 @@ async fn volume_fee_dropped_on_same_token(web3: Web3) {
 
     let different_token_trade = &services.get_trades(&different_token_uid).await.unwrap()[0];
     assert_volume_fee(different_token_trade, *token.address(), 0.01, sell_amount);
+}
+
+/// A rule reads the native price of the sell token to measure the size of an
+/// order. A large order pays 0.1%, a small one 1%, on the quote and on the
+/// settled trade. The threshold of 5 ETH is far from both orders, so the
+/// price estimates do not change the result.
+async fn volume_fee_by_native_order_size(web3: Web3) {
+    let (onchain, solver, trader) = deploy_with_solver_and_trader(web3).await;
+    let [token] = onchain
+        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
+        .await;
+    let rules = r#"
+[[rule]]
+name = "Large"
+when = "order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 5e18"
+fee = "volume(10)"
+
+[[rule]]
+name = "Default"
+when = "true"
+fee = "volume(100)"
+"#;
+    let services = start_protocol_with_rules(&onchain, solver, &trader, rules).await;
+
+    let weth = *onchain.contracts().weth.address();
+    let valid_to = model::time::now_in_epoch_seconds() + 300;
+    let (small, large) = (1u64.eth(), 10u64.eth());
+
+    let mut uids = Vec::new();
+    for (sell_amount, expected_bps) in [(small, "100"), (large, "10")] {
+        let quote = get_quote(
+            &services,
+            weth,
+            *token.address(),
+            OrderKind::Sell,
+            sell_amount,
+            valid_to,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            quote.protocol_fee_bps.as_deref(),
+            Some(expected_bps),
+            "quote of {sell_amount} WETH"
+        );
+        let order = OrderCreation {
+            sell_amount,
+            buy_amount: quote.quote.buy_amount * U256::from(9) / U256::from(10),
+            ..sell_order_from_quote(&quote)
+        }
+        .sign(
+            EcdsaSigningScheme::Eip712,
+            &onchain.contracts().domain_separator,
+            &trader.signer,
+        );
+        uids.push(services.create_order(&order).await.unwrap());
+    }
+
+    // `executed_fee` is the network fee (non-zero), not the volume fee; waiting
+    // on it ensures the order_execution row with the protocol fees we
+    // assert on is written.
+    tracing::info!("Waiting for both orders to settle.");
+    wait_for_condition(TIMEOUT, || async {
+        onchain.mint_block().await;
+        futures::future::join_all(uids.iter().map(|uid| async {
+            services
+                .get_order(uid)
+                .await
+                .is_ok_and(|order| !order.metadata.executed_fee.is_zero())
+        }))
+        .await
+        .into_iter()
+        .all(std::convert::identity)
+    })
+    .await
+    .expect("Timeout waiting for the orders to settle");
+
+    let small_trade = &services.get_trades(&uids[0]).await.unwrap()[0];
+    assert_volume_fee(small_trade, *token.address(), 0.01, small);
+    let large_trade = &services.get_trades(&uids[1]).await.unwrap()[0];
+    assert_volume_fee(large_trade, *token.address(), 0.001, large);
 }
 
 /// Counterpart to [`volume_fee_dropped_on_same_token`]: without the rule that
