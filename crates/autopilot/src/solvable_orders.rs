@@ -21,6 +21,7 @@ use {
             UnsupportedToken,
         },
     },
+    fee_engine::NativePrices,
     futures::FutureExt,
     model::{
         order::{Order, OrderUid},
@@ -29,7 +30,7 @@ use {
     },
     price_estimation::{native::to_normalized_price, native_price_cache::NativePriceUpdater},
     prometheus::{Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec},
-    shared::remaining_amounts,
+    shared::{fee_engine::auction_native_price, remaining_amounts},
     std::{
         collections::{BTreeMap, HashMap, HashSet},
         future::Future,
@@ -327,10 +328,16 @@ impl SolvableOrdersCache {
                             .penalty_cap_calculator
                             .as_ref()
                             .map(|calculator| calculator.calculate(order, &prices));
+                        let native_prices = NativePrices {
+                            sell_token: prices
+                                .get(&order.data.sell_token)
+                                .map(auction_native_price),
+                            buy_token: prices.get(&order.data.buy_token).map(auction_native_price),
+                        };
                         let protocol_fees = self.protocol_fees.auction_fees(
                             order,
                             quote.as_ref(),
-                            crate::fee_engine::native_prices(order, |token| prices.get(token)),
+                            native_prices,
                             now,
                         );
                         boundary::order::to_domain(order, protocol_fees, quote, penalty_cap_native)

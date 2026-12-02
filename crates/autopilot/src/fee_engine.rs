@@ -8,12 +8,12 @@ use {
             fee::{Origin, Policy, PolicyWithOrigin, Quote, reference_quote},
         },
     },
-    alloy::primitives::{Address, U256},
+    alloy::primitives::Address,
     chain::Chain,
     chrono::{DateTime, Utc},
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
     fee_engine::{Evaluation, Fee, NativePrices, RuleSet},
-    shared::fee_engine::{auction_native_price, load_host_rules},
+    shared::fee_engine::load_host_rules,
 };
 
 /// The list the autopilot sets to the configured surplus capturing JIT order
@@ -107,18 +107,6 @@ impl FeeEngineFees {
     }
 }
 
-/// The native prices of the order's tokens from an auction's prices, which are
-/// native atoms per 1e18 token atoms. `price` looks a token up.
-pub fn native_prices<'p>(
-    order: &boundary::Order,
-    price: impl Fn(&Address) -> Option<&'p U256>,
-) -> NativePrices {
-    NativePrices {
-        sell_token: price(&order.data.sell_token).map(auction_native_price),
-        buy_token: price(&order.data.buy_token).map(auction_native_price),
-    }
-}
-
 /// The fees of the first rule that matched, the one the engine charges, then
 /// the partner fees. `quote` is the reference of price improvement fees.
 fn policies(evaluation: &Evaluation, quote: &domain::Quote) -> Vec<PolicyWithOrigin> {
@@ -168,9 +156,8 @@ fn policy(fee: Fee, quote: &domain::Quote) -> Policy {
 mod tests {
     use {
         super::*,
-        alloy::primitives::address,
+        alloy::primitives::{U256, address},
         model::order::{BUY_ETH_ADDRESS, OrderData, OrderKind, OrderMetadata},
-        std::collections::HashMap,
     };
 
     const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
@@ -414,24 +401,38 @@ fee = "volume(1)"
         )
         .unwrap();
         let engine = FeeEngineFees::new(&config, Chain::Mainnet, WETH, &[], false).unwrap();
-        // The order sells 1000 atoms. An auction price is the native atoms
-        // that 1e18 token atoms are worth.
+        // The order sells 1000 atoms of USDC.
         let order = order(USDC, WETH, None);
-        let fees = |price_per_atom: u64| {
-            let prices = HashMap::from([(
-                USDC,
-                U256::from(price_per_atom) * U256::from(10).pow(U256::from(18)),
-            )]);
-            let native_prices = native_prices(&order, |token| prices.get(token));
-            assert_eq!(native_prices.sell_token, Some(price_per_atom as f64));
-            assert_eq!(native_prices.buy_token, None);
-            engine.auction_fees(&order, None, native_prices, Utc::now())
-        };
+
+        // At 1e17 native atoms per atom of USDC, the order sells 1e20 native
+        // atoms.
         assert_eq!(
-            fees(100_000_000_000_000_000),
+            engine.auction_fees(
+                &order,
+                None,
+                NativePrices {
+                    sell_token: Some(1e17),
+                    buy_token: None,
+                },
+                Utc::now(),
+            ),
             [volume(0.0001, Origin::Protocol)]
         );
-        assert_eq!(fees(10_000_000_000_000_000), []);
+
+        // At 1e16 native atoms per atom of USDC, the order sells 1e19 native
+        // atoms.
+        assert_eq!(
+            engine.auction_fees(
+                &order,
+                None,
+                NativePrices {
+                    sell_token: Some(1e16),
+                    buy_token: None,
+                },
+                Utc::now(),
+            ),
+            []
+        );
     }
 
     #[test]
