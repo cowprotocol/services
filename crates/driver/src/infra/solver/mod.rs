@@ -528,7 +528,7 @@ impl Solver {
                     weth,
                     self.clone(),
                     &flashloan_hints,
-                )?;
+                );
 
                 super::observe::solutions(&solutions, auction.surplus_capturing_jit_order_owners());
                 Ok(solutions)
@@ -717,8 +717,6 @@ pub enum Error {
     Http(#[from] util::http::Error),
     #[error("JSON deserialization error: {0:?}")]
     Deserialize(#[from] serde_json::Error),
-    #[error("solver dto error: {0}")]
-    Dto(#[from] dto::Error),
     #[error("solver returned custom error: {0:?}")]
     CustomError(solvers_dto::solution::SolverError),
 }
