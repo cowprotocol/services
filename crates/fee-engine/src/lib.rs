@@ -25,15 +25,8 @@ pub use {
     fee_factor::FeeFactor,
     loader::{LoadError, RulesToml, load_rules_from_str, load_rules_toml},
     order_view::{AppData, OrderView},
-    partner_fee::{PartnerFee, PartnerFeeBudget},
-    report::{
-        FeeSource,
-        Mismatch,
-        Outcome,
-        report_comparison,
-        reset_comparison_counters,
-        time_evaluation,
-    },
+    partner_fee::PartnerFee,
+    report::time_evaluation,
     rules::{
         CompileError,
         Field,

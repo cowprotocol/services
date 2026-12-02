@@ -38,7 +38,6 @@ use {
     futures::channel::mpsc,
     http_client::HttpClientFactory,
     model::DomainSeparator,
-    num::ToPrimitive,
     observe::{config::EventBusConfig, metrics::LivenessChecking},
     price_estimation::{
         config::price_estimation::BalanceOverridesConfigExt,
@@ -467,18 +466,7 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         config.price_estimation.max_quote_timeout,
     ));
 
-    let banned_users =
-        Arc::new(order_validation::banned::Users::new(
-            config.banned_users.hermod.clone().map(|hermod| {
-                order_validation::banned::HermodConfig {
-                    url: hermod.url,
-                    hmac_key: hermod.hmac_key,
-                    api_key: hermod.api_key,
-                }
-            }),
-            config.banned_users.addresses,
-            config.banned_users.max_cache_size.get().to_u64().unwrap(),
-        ));
+    let banned_users = Arc::new(order_validation::banned::Users::new(config.banned_users));
 
     // New-order notifications from the DB fan out to two subscribers: the run
     // loop wakes on any new order to consider it for the next auction cycle,
@@ -486,12 +474,8 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     // staged competition and settle out-of-band.
     let wake_runloop = Arc::new(tokio::sync::Notify::new());
     let (fast_path_sender, fast_path_receiver) = mpsc::unbounded();
-    infra::order_notify::Notifier::new(
-        banned_users.clone(),
-        wake_runloop.clone(),
-        fast_path_sender,
-    )
-    .spawn(db_write.pool.clone());
+    infra::order_notify::Notifier::new(wake_runloop.clone(), fast_path_sender)
+        .spawn(db_write.pool.clone());
 
     let penalty_cap_calculator = match &config.penalty_cap {
         Some(penalty_cap_config) => Some(Arc::new(
@@ -506,24 +490,16 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         None => None,
     };
 
-    let protocol_fees = domain::ProtocolFees::new(
-        &config.fee_policies,
-        config
-            .shared
-            .volume_fee_bucket_overrides
-            .iter()
-            .map(Into::into)
-            .collect(),
-        config.shared.enable_sell_equals_buy_volume_fee,
-        *eth.contracts().weth().address(),
+    let protocol_fees = Arc::new(
+        fee_engine::FeeEngineFees::new(
+            &config.fee_engine,
+            chain,
+            *eth.contracts().weth().address(),
+            &config.surplus_capturing_jit_order_owners,
+            config.run_loop.canonical_batch_interval.is_some(),
+        )
+        .expect("fee engine rules must load"),
     );
-    let protocol_fees = fee_engine::protocol_fees(
-        config.fee_engine.as_ref(),
-        protocol_fees,
-        *eth.contracts().weth().address(),
-        &config.surplus_capturing_jit_order_owners,
-    )
-    .expect("fee engine rules must load");
     let surplus_capturing_jit_order_owners =
         Arc::new(config.surplus_capturing_jit_order_owners.clone());
 

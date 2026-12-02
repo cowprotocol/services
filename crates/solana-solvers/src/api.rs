@@ -123,6 +123,7 @@ mod tests {
             signer::{Signer as _, keypair::Keypair},
             transaction::VersionedTransaction,
         },
+        solana_testlib::signature_results,
         std::{num::NonZeroUsize, time::Duration},
     };
 
@@ -202,7 +203,13 @@ mod tests {
             vec![AccountMeta::new_readonly(authority.pubkey(), true)],
         );
         let message = VersionedMessage::V1(
-            v1::Message::try_compile(&taker.pubkey(), &[route], Hash::new_unique()).unwrap(),
+            v1::Message::try_compile_with_config(
+                &taker.pubkey(),
+                &[route],
+                Hash::new_unique(),
+                v1::TransactionConfig::default(),
+            )
+            .unwrap(),
         );
         let transaction = VersionedTransaction {
             signatures: vec![
@@ -226,7 +233,7 @@ mod tests {
             .unwrap();
         let cosigned: VersionedTransaction = wincode::deserialize(&bytes).unwrap();
         assert_eq!(cosigned.message, transaction.message);
-        assert_eq!(cosigned.verify_with_results(), [true, true]);
+        assert_eq!(signature_results(&cosigned), [true, true]);
     }
 
     /// Bitget refusing the transaction is final: `/cosign` answers 500, which

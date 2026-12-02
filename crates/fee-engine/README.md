@@ -57,8 +57,7 @@ fee:  surplus(50, 100)
 tried in file order, and `[partner-fees]` holds `max-volume-bps`, the basis
 points of the volume an order's partner fees may take together; it lands on
 the fee grid like a fee argument. Without the table the engine returns no
-partner fee, as the orderbook counts none without
-`order-quoting.max-partner-fee`.
+partner fee.
 Unknown top-level and rule keys are refused; any key under `[lists]` is a
 list name, so a list that no rule names loads without error. The file goes
 through `RuleSet::new` and `RuleSet::validate_on_sample_order`; any failure
@@ -68,7 +67,20 @@ names the line and column), `Rules` (a `CompileError`) or `SampleOrder` (every
 `SampleOrderError`). A file without rules loads: no order pays a protocol
 fee.
 
-`load_rules_toml(RulesToml { lists, rules, partner_fees })` loads the same
+A rule can have `specific-to`, a list of chain names, each as
+`chain::Chain::as_str` gives it: `mainnet`, `gnosis`, `sepolia`,
+`arbitrum-one`, `base`, `bnb`, `avalanche`, `optimism`, `polygon`, `linea`,
+`plasma`, `ink`, `robinhood` or `hardhat` (local tests). Gnosis Chain is
+`gnosis`, not `xdai`. Any other name, or an empty list, is refused:
+`load_rules_from_str` gives a `Toml` error, and `load_rules_toml` gives a
+`MalformedRule` error. A rule without `specific-to` applies on every chain.
+The host gives its `Chain` to `load_rules_toml`; `RulesToml::into_definition`
+passes it to `RuleSetDefinition::new`, which leaves out each rule for other
+chains. Such a rule is not compiled or checked. `load_rules_toml` gives these
+rules back to the host, which can log them. `load_rules_from_str` keeps every
+rule.
+
+`load_rules_toml(RulesToml { lists, rules, partner_fees }, chain)` loads the same
 tables as raw `toml::Value`s, e.g. from a section of a host config, so the
 host need not know their shape. `None` is an absent table, as in a file. It
 refuses them as `load_rules_from_str` does, but without a line or column: a
@@ -100,6 +112,12 @@ fee  = 'no_fee()'
 name = "Stablecoin swaps"
 when = 'order.sellToken in stablecoins && order.buyToken in stablecoins'
 fee  = 'volume(10)'
+
+[[rule]]
+name = "Mainnet and BNB"
+when = 'order.kind == "sell"'
+fee  = 'volume(2)'
+specific-to = ["mainnet", "bnb"]
 
 [[rule]]
 name = "Default"
@@ -238,6 +256,7 @@ lowercase. An order with every field set looks like this (hashes shortened):
     }
   },
   "fastPath": false,
+  "waitForCow": true,
   "inMarket": true,
   "ethflowData": {
     "userValidTo": 1793284991
@@ -247,6 +266,12 @@ lowercase. An order with every field set looks like this (hashes shortened):
 
 `inMarket` is `OrderView::in_market` as the host passes it. The engine does not
 check it: the host must pass false when the order has no quote.
+
+`fastPath` and `waitForCow` are the execution modes the order asks for with
+the `enableFastPath` and `enableWaitForCow` app-data flags; at most one is
+true. `waitForCow` is also false while the host runs no canonical batches
+(`OrderView::canonical_batches`): such an order then trades as a regular
+order, so it pays the fee of one.
 
 Execution state (`executed*`, `status`, `invalidated`, `availableBalance`,
 `gasCost`), settlement fields (`signature`, `interactions`,
@@ -270,6 +295,7 @@ of it.
 when: order.kind == "sell" && order.signingScheme == "eip1271" && order.sellAmount > 1e21
 when: timestamp(int(order.validTo)) - now > duration("1h")
 when: order.?ethflowData.hasValue()
+when: order.waitForCow
 fee:  order.inMarket ? price_improvement(50, 100) : surplus(50, 100)
 ```
 
@@ -293,8 +319,9 @@ order has no document or the protocol cannot parse it. `appData` and
 `appData.metadata` are always present; every field under them is optional,
 so reach it with `.?` or guard it with `has`.
 
-`metadata.enableFastPath` and `metadata.validFrom` are not here: read
-`order.fastPath` and `order.validFrom`, which hold the values in effect.
+`metadata.enableFastPath`, `metadata.enableWaitForCow` and
+`metadata.validFrom` are not here: read `order.fastPath`, `order.waitForCow`
+and `order.validFrom`, which hold the values in effect.
 
 `appCode` is free text in the case the wallet chose, and the same wallet
 does not always choose the same. Compare it through `lowerAscii()` against

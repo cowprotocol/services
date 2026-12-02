@@ -5,6 +5,10 @@ authors = ["Cow Protocol Developers <dev@cow.fi>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[features]
+default = []
+tokio-console = ["dep:console-subscriber"]
+
 [dependencies]
 async-nats = { workspace = true }
 async-trait = { workspace = true }
@@ -23,6 +27,7 @@ pin-project-lite = { workspace = true }
 prometheus = { workspace = true }
 prometheus-client = { workspace = true }
 prometheus-metric-storage = { workspace = true }
+reqwest = { workspace = true }
 scopeguard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,17 +38,13 @@ tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 tracing-serde = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "time"] }
-url = { workspace = true }
+url = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
-[target.'cfg(tokio_unstable)'.dependencies]
+[target."cfg(tokio_unstable)".dependencies]
 console-subscriber = { workspace = true, optional = true }
-
-[features]
-default = []
-tokio-console = ["dep:console-subscriber"]
 
 [lints]
 workspace = true

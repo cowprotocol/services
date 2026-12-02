@@ -41,6 +41,7 @@ impl Config {
 
 /// Signs with one key.
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant)]
 pub enum Signer {
     Keypair(Keypair),
     Kms(KmsSigner),
@@ -201,7 +202,13 @@ mod tests {
                 .unwrap(),
             ),
             VersionedMessage::V1(
-                v1::Message::try_compile(payer, &[instruction], Hash::new_unique()).unwrap(),
+                v1::Message::try_compile_with_config(
+                    payer,
+                    &[instruction],
+                    Hash::new_unique(),
+                    v1::TransactionConfig::empty(),
+                )
+                .unwrap(),
             ),
         ]
     }
@@ -284,7 +291,13 @@ mod tests {
             1,
         );
         let message = VersionedMessage::V1(
-            v1::Message::try_compile(&signer.pubkey(), &[instruction], Hash::new_unique()).unwrap(),
+            v1::Message::try_compile_with_config(
+                &signer.pubkey(),
+                &[instruction],
+                Hash::new_unique(),
+                v1::TransactionConfig::default(),
+            )
+            .unwrap(),
         );
         let cosignature = Signature::new_unique();
         let mut transaction = VersionedTransaction {

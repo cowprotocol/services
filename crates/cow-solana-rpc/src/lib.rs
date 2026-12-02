@@ -324,6 +324,7 @@ impl SolanaRPC {
                     ),
                     commitment: Some(CommitmentConfig::confirmed()),
                     max_supported_transaction_version: Some(MAX_SUPPORTED_TRANSACTION_VERSION),
+                    min_context_slot: None,
                 },
             )
             .await

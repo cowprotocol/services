@@ -121,7 +121,7 @@ pub fn tx(
                             buy_token_balance: trade.order().buy_token_balance,
                         },
                         executed_amount: match trade.order().side {
-                            order::Side::Sell => trade.executed().0 + trade.fee().0,
+                            order::Side::Sell => trade.executed().0 + trade.network_fee().0,
                             order::Side::Buy => trade.executed().into(),
                         },
                         signature: codec::signature(&trade.order().signature),

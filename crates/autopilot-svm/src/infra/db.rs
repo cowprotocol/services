@@ -26,6 +26,7 @@ const TABLES: &[&str] = &[
     "auctions",
     "dead_letter",
     "indexer_state",
+    "order_execution",
     "order_pda",
     "quotes",
     "reference_scores",
@@ -69,6 +70,7 @@ pub struct OrderRow {
     pub creation: Option<Vec<u8>>,
     pub quote_sell_amount: Option<BigDecimal>,
     pub quote_buy_amount: Option<BigDecimal>,
+    pub quote_execution_cost: Option<BigDecimal>,
     pub quote_solver: Option<ByteArray<32>>,
 }
 
@@ -97,11 +99,13 @@ SELECT o.uid, o.owner, o.receiver, o.sell_token, o.buy_token, o.sell_token_accou
        CASE WHEN p.order_uid IS NULL THEN o.presigned_transaction END AS creation,
        q.sell_amount AS quote_sell_amount,
        q.buy_amount AS quote_buy_amount,
+       q.execution_cost AS quote_execution_cost,
        q.solver AS quote_solver
 FROM solana.orders o
 LEFT JOIN solana.order_pda p ON p.order_uid = o.uid
 LEFT JOIN solana.order_quotes q ON q.order_uid = o.uid
 WHERE o.valid_to >= $1
+  AND NOT o.quote_pending
   AND NOT COALESCE(p.is_reorged, false)
   AND (o.valid_from IS NULL OR o.valid_from <= $1)
   AND (o.intent_signature IS NOT NULL
@@ -188,7 +192,7 @@ pub struct StoredCreation {
     pub owner: ByteArray<32>,
     /// The order account the creation opens.
     pub order_pda: ByteArray<32>,
-    /// The owner-signed creation transaction, bincode-encoded.
+    /// The owner-signed creation transaction in the wire format.
     pub transaction: Vec<u8>,
 }
 
@@ -231,6 +235,27 @@ WHERE uid = $1 AND last_valid_block_height IS NOT NULL
         .await
         .context("expire the solana.orders creation")?;
     Ok(())
+}
+
+/// Clears `quote_pending` on every order created at least `grace_period` ago,
+/// so the next cut takes it without a quote. Returns how many it cleared. A
+/// row locked by another transaction is skipped, since the orderbook may be
+/// linking its quote.
+pub async fn time_out_quote_holds(ex: impl PgExecutor<'_>, grace_period: Duration) -> Result<u64> {
+    let _timer = query_timer("time_out_quote_holds");
+    const QUERY: &str = r#"
+UPDATE solana.orders SET quote_pending = false
+WHERE uid IN (
+    SELECT uid FROM solana.orders
+    WHERE quote_pending AND creation_timestamp <= now() - make_interval(secs => $1)
+    FOR UPDATE SKIP LOCKED)
+    "#;
+    let result = sqlx::query(QUERY)
+        .bind(grace_period.as_secs_f64())
+        .execute(ex)
+        .await
+        .context("clear solana.orders.quote_pending after the grace period")?;
+    Ok(result.rows_affected())
 }
 
 /// Open a settlement-execution window for a dispatched settlement.
@@ -529,6 +554,8 @@ pub struct ProposedTrade {
     pub order_uid: ByteArray<32>,
     pub executed_sell: BigDecimal,
     pub executed_buy: BigDecimal,
+    /// What the driver took from the fill, in the order's surplus token.
+    pub fee: Option<BigDecimal>,
 }
 
 /// One proposed solution of a competition, with its executions.
@@ -617,14 +644,15 @@ pub async fn persist_competition(pool: &sqlx::PgPool, competition: &Competition)
     if !trades.is_empty() {
         let mut insert = QueryBuilder::<Postgres>::new(
             "INSERT INTO solana.proposed_trade_executions (auction_id, solution_uid, order_uid, \
-             executed_sell, executed_buy) ",
+             executed_sell, executed_buy, fee) ",
         );
         insert.push_values(trades, |mut row, (solution_uid, trade)| {
             row.push_bind(competition.auction_id)
                 .push_bind(solution_uid)
                 .push_bind(trade.order_uid)
                 .push_bind(&trade.executed_sell)
-                .push_bind(&trade.executed_buy);
+                .push_bind(&trade.executed_buy)
+                .push_bind(&trade.fee);
         });
         insert
             .build()
@@ -742,31 +770,50 @@ impl TryFrom<OrderRow> for Order {
             executed: to_amount(&row.executed).context("executed")?,
             creation: row.creation,
             sell_balance: None,
-            quote: match (
-                row.quote_sell_amount,
-                row.quote_buy_amount,
+            quote: linked_quote(
+                row.kind,
+                row.quote_sell_amount.as_ref(),
+                row.quote_buy_amount.as_ref(),
+                row.quote_execution_cost.as_ref(),
                 row.quote_solver,
-            ) {
-                // A quote amount past `u64` leaves the order unlinked, out of
-                // market as the orderbook classed it, instead of dropping it.
-                (Some(sell_amount), Some(buy_amount), Some(solver)) => to_amount(&sell_amount)
-                    .ok()
-                    .zip(to_amount(&buy_amount).ok())
-                    .map(|(sell_amount, buy_amount)| Quote {
-                        sell_amount,
-                        buy_amount,
-                        fee: 0,
-                        solver: Pubkey(solver.0),
-                    }),
-                _ => None,
-            },
+            ),
             protocol_fees: Vec::new(),
         })
     }
 }
 
+/// The quote `solana.order_quotes` links an order to, net of its execution
+/// cost, which comes out of the side the order does not fix: a sell order's
+/// quote buys less, a buy order's sells more. `None` for an unlinked order.
+/// A quote amount past `u64` or a cost the amount cannot absorb also leaves
+/// the order unlinked instead of dropping it, out of market as the orderbook
+/// classed it.
+pub(super) fn linked_quote(
+    kind: database::solana::OrderKind,
+    sell_amount: Option<&BigDecimal>,
+    buy_amount: Option<&BigDecimal>,
+    execution_cost: Option<&BigDecimal>,
+    solver: Option<ByteArray<32>>,
+) -> Option<Quote> {
+    let (sell_amount, buy_amount, execution_cost) = (
+        sell_amount?.to_u64()?,
+        buy_amount?.to_u64()?,
+        execution_cost?.to_u64()?,
+    );
+    let (sell_amount, buy_amount) = match kind {
+        database::solana::OrderKind::Sell => (sell_amount, buy_amount.checked_sub(execution_cost)?),
+        database::solana::OrderKind::Buy => (sell_amount.checked_add(execution_cost)?, buy_amount),
+    };
+    Some(Quote {
+        sell_amount,
+        buy_amount,
+        fee: 0,
+        solver: Pubkey(solver?.0),
+    })
+}
+
 /// Token amounts are `numeric(20,0)` in the database, u64 on chain.
-fn to_amount(value: &BigDecimal) -> Result<u64> {
+pub(super) fn to_amount(value: &BigDecimal) -> Result<u64> {
     value
         .to_u64()
         .with_context(|| format!("amount {value} does not fit u64"))
@@ -878,6 +925,7 @@ mod tests {
             remove_expired_quotes,
             revert_settlement_window,
             skip_settlement_window,
+            time_out_quote_holds,
             unrecorded_dead_creations,
         },
         bigdecimal::{BigDecimal, ToPrimitive},
@@ -885,6 +933,7 @@ mod tests {
         chrono::Utc,
         database::byte_array::ByteArray,
         sqlx::PgTransaction,
+        std::time::Duration,
     };
 
     fn conversion_row() -> super::OrderRow {
@@ -908,7 +957,28 @@ mod tests {
             creation: None,
             quote_sell_amount: None,
             quote_buy_amount: None,
+            quote_execution_cost: None,
             quote_solver: None,
+        }
+    }
+
+    fn linked_row(kind: database::solana::OrderKind, execution_cost: u64) -> super::OrderRow {
+        super::OrderRow {
+            kind,
+            quote_sell_amount: Some(BigDecimal::from(1_000u64)),
+            quote_buy_amount: Some(BigDecimal::from(2_000u64)),
+            quote_execution_cost: Some(BigDecimal::from(execution_cost)),
+            quote_solver: Some(ByteArray([9; 32])),
+            ..conversion_row()
+        }
+    }
+
+    fn quote(sell_amount: u64, buy_amount: u64) -> Quote {
+        Quote {
+            sell_amount,
+            buy_amount,
+            fee: 0,
+            solver: Pubkey([9; 32]),
         }
     }
 
@@ -918,30 +988,40 @@ mod tests {
             super::Order::try_from(conversion_row()).unwrap().quote,
             None
         );
-        let linked = super::OrderRow {
-            quote_sell_amount: Some(BigDecimal::from(1_000u64)),
-            quote_buy_amount: Some(BigDecimal::from(2_000u64)),
-            quote_solver: Some(ByteArray([9; 32])),
-            ..conversion_row()
-        };
+        let linked = linked_row(database::solana::OrderKind::Sell, 0);
         assert_eq!(
             super::Order::try_from(linked).unwrap().quote,
-            Some(Quote {
-                sell_amount: 1_000,
-                buy_amount: 2_000,
-                fee: 0,
-                solver: Pubkey([9; 32]),
-            })
+            Some(quote(1_000, 2_000))
         );
         // The orderbook stores the quote's unfixed side unchecked, so it can
         // exceed `u64`. The order then stays in the auction without a quote.
         let oversized = super::OrderRow {
-            quote_sell_amount: Some(BigDecimal::from(1_000u64)),
             quote_buy_amount: Some(BigDecimal::from(u64::MAX) + BigDecimal::from(1u64)),
-            quote_solver: Some(ByteArray([9; 32])),
-            ..conversion_row()
+            ..linked_row(database::solana::OrderKind::Sell, 0)
         };
         assert_eq!(super::Order::try_from(oversized).unwrap().quote, None);
+    }
+
+    /// The quote's execution cost comes out of the side the order does not
+    /// fix: a sell order's quote buys less, a buy order's sells more. A cost
+    /// the amount cannot absorb leaves the order without a quote.
+    #[test]
+    fn a_linked_quote_converts_net_of_its_execution_cost() {
+        let converted = |kind, execution_cost| {
+            super::Order::try_from(linked_row(kind, execution_cost))
+                .unwrap()
+                .quote
+        };
+        assert_eq!(
+            converted(database::solana::OrderKind::Sell, 100),
+            Some(quote(1_000, 1_900))
+        );
+        assert_eq!(
+            converted(database::solana::OrderKind::Buy, 100),
+            Some(quote(1_100, 2_000))
+        );
+        assert_eq!(converted(database::solana::OrderKind::Sell, 2_001), None);
+        assert_eq!(converted(database::solana::OrderKind::Buy, u64::MAX), None);
     }
 
     #[test]
@@ -1161,7 +1241,7 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
         insert_order(&mut tx, 1, 2_000, true, database::solana::OrderKind::Sell).await;
         sqlx::query(
             "INSERT INTO solana.order_quotes (order_uid, quote_id, sell_amount, buy_amount, \
-             solver) VALUES ($1, 7, 1000, 2100, $2)",
+             execution_cost, solver) VALUES ($1, 7, 1000, 2100, 150, $2)",
         )
         .bind(ByteArray([1u8; 32]))
         .bind(ByteArray([0xCC; 32]))
@@ -1251,6 +1331,10 @@ WHERE uid = $1
             orders[0].quote_sell_amount.as_ref().unwrap().to_u64(),
             Some(1_000)
         );
+        assert_eq!(
+            orders[0].quote_execution_cost.as_ref().unwrap().to_u64(),
+            Some(150)
+        );
         assert_eq!(orders[0].quote_solver, Some(ByteArray([0xCC; 32])));
         assert_eq!(uids(orders), vec![1, 5, 6, 10, 11]);
         let orders = open_orders(&mut *tx, 1_000, None).await.unwrap();
@@ -1260,6 +1344,80 @@ WHERE uid = $1
         assert_eq!(uids(orders), vec![1, 5, 6, 10, 11]);
         let orders = open_orders(&mut *tx, 1_000, Some(151)).await.unwrap();
         assert_eq!(uids(orders), vec![1, 5, 6, 11]);
+    }
+
+    /// An order waiting for its quote decision stays out of the cut until the
+    /// wait is timed out.
+    #[tokio::test]
+    #[ignore = "needs the solana.* schema applied to the local database"]
+    async fn solana_db_open_orders_skip_orders_awaiting_a_quote() {
+        let pool = crate::test_db::pool().await;
+        let mut tx = pool.begin().await.unwrap();
+
+        for table in ["trades", "order_pda", "order_quotes", "orders"] {
+            sqlx::query(&format!("DELETE FROM solana.{table}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        insert_order(&mut tx, 1, 2_000, true, database::solana::OrderKind::Sell).await;
+        insert_order(&mut tx, 2, 2_000, true, database::solana::OrderKind::Sell).await;
+        sqlx::query("UPDATE solana.orders SET quote_pending = true WHERE uid = $1")
+            .bind(ByteArray([2u8; 32]))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        let uids = |orders: Vec<super::OrderRow>| -> Vec<u8> {
+            orders.iter().map(|order| order.uid.0[0]).collect()
+        };
+        let orders = open_orders(&mut *tx, 1_000, None).await.unwrap();
+        assert_eq!(uids(orders), vec![1]);
+
+        // The order waited less than the grace period.
+        let timed_out = time_out_quote_holds(&mut *tx, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(timed_out, 0);
+        let orders = open_orders(&mut *tx, 1_000, None).await.unwrap();
+        assert_eq!(uids(orders), vec![1]);
+
+        // A zero grace period releases an order stamped in the same instant.
+        let timed_out = time_out_quote_holds(&mut *tx, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(timed_out, 1);
+        let orders = open_orders(&mut *tx, 1_000, None).await.unwrap();
+        assert_eq!(uids(orders), vec![1, 2]);
+    }
+
+    /// The timeout leaves a waiting order whose row another transaction
+    /// holds, the writer about to link its quote.
+    #[tokio::test]
+    #[ignore = "needs the solana.* schema applied to the local database"]
+    async fn solana_db_quote_hold_timeout_skips_a_locked_row() {
+        let pool = crate::test_db::pool().await;
+        crate::test_db::wipe(&pool).await;
+        let mut tx = pool.begin().await.unwrap();
+        insert_order(&mut tx, 1, 2_000, true, database::solana::OrderKind::Sell).await;
+        sqlx::query("UPDATE solana.orders SET quote_pending = true")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut linking = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM solana.orders WHERE uid = $1 FOR UPDATE")
+            .bind(ByteArray([1u8; 32]))
+            .execute(&mut *linking)
+            .await
+            .unwrap();
+        let timed_out = time_out_quote_holds(&pool, Duration::ZERO).await.unwrap();
+        assert_eq!(timed_out, 0);
+
+        linking.rollback().await.unwrap();
+        let timed_out = time_out_quote_holds(&pool, Duration::ZERO).await.unwrap();
+        assert_eq!(timed_out, 1);
     }
 
     /// A pending sponsored order counts once the chain passes its stored

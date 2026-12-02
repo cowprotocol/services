@@ -7,6 +7,9 @@ license = "GPL-3.0-or-later"
 description = "Solana orderbook API for CoW Protocol"
 repository = "https://github.com/cowprotocol/services"
 
+[features]
+default = []
+
 [lib]
 name = "solana_orderbook"
 path = "src/lib.rs"
@@ -21,6 +24,7 @@ anyhow = { workspace = true }
 app-data = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+banned-users = { workspace = true, features = ["solana"] }
 base64 = { workspace = true }
 bigdecimal = { workspace = true }
 bincode = { workspace = true }
@@ -35,6 +39,7 @@ cow-solana-rpc = { workspace = true }
 database = { workspace = true }
 futures = { workspace = true }
 humantime-serde = { workspace = true }
+leader-lock = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
 observe = { workspace = true }
 prometheus = { workspace = true }
@@ -62,14 +67,12 @@ tower = { workspace = true }
 tower-http = { workspace = true, features = ["cors", "decompression-br", "trace"] }
 tracing = { workspace = true }
 url = { workspace = true, features = ["serde"] }
+wincode = { workspace = true }
 
 [dev-dependencies]
 cow-settlement-interface = { workspace = true, features = ["test-fixtures"] }
 cow-solana-rpc = { workspace = true, features = ["test-util"] }
 solana-testlib = { workspace = true }
-
-[features]
-default = []
 
 [lints]
 workspace = true

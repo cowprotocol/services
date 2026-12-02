@@ -12,14 +12,17 @@
 //! placement looks the wallet up instead.
 
 use {
-    super::mint::{ensure_settleable, is_token_program, token_mints},
+    super::{
+        mint::{ensure_settleable, is_token_program, token_mints},
+        quote::{self, dto},
+    },
     crate::infra::{
         api::{Sponsoring, State, ValidationParameters, error},
         db,
     },
     app_data::{AppDataHash, OrderCreationAppData},
     axum::{Json, http::StatusCode},
-    bigdecimal::ToPrimitive,
+    bigdecimal::{BigDecimal, ToPrimitive},
     cow_settlement_interface::{
         SettlementError,
         data::intent::{
@@ -44,11 +47,18 @@ use {
         transaction::VersionedTransaction,
     },
     solana_system_interface::instruction::SystemInstruction,
-    solana_token::receivable_or_creatable,
+    solana_token::{payout_wallet, receivable_or_creatable},
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     spl_token_interface::instruction::TokenInstruction,
-    std::time::{Duration, Instant},
+    std::{
+        num::NonZero,
+        time::{Duration, Instant},
+    },
 };
+
+mod on_chain;
+
+pub use on_chain::quote_on_chain_orders;
 
 /// Request body: the user's partially signed creation transaction,
 /// base64-encoded on the wire. Signed by the owner, with the configured
@@ -160,6 +170,7 @@ impl From<PlacementError> for error::Reply {
 
 /// Why a placement failed: a refusal the client can act on, or an internal
 /// error with the step that failed.
+#[derive(Debug)]
 enum Failure {
     Refused(PlacementError),
     /// A refusal a check shared with quoting already shaped into its reply.
@@ -220,7 +231,7 @@ async fn place(
     let Some(sponsoring) = state.sponsoring() else {
         return Err(PlacementError::SponsoringDisabled.into());
     };
-    let transaction: VersionedTransaction = bincode::deserialize(&params.partially_signed_tx)
+    let transaction: VersionedTransaction = wincode::deserialize(&params.partially_signed_tx)
         .map_err(|_| {
             PlacementError::InvalidTransaction("the bytes do not decode to a transaction")
         })?;
@@ -231,6 +242,18 @@ async fn place(
         .receiver
         .filter(|receiver| receiver.to_bytes() != order.owner.0)
         .map(|receiver| ByteArray(receiver.to_bytes()));
+    let traders = [
+        Some(order.owner),
+        order.receiver,
+        Some(order.buy_token_account),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|account| Pubkey::new_from_array(account.0));
+    state
+        .refuse_banned_users(traders)
+        .await
+        .map_err(Failure::Replied)?;
     // The intent signed the hash, so whatever the request names must agree
     // with it, and the hash alone needs its document registered already.
     let intent = AppDataHash(order.app_data.0);
@@ -260,7 +283,13 @@ async fn place(
         state.app_data_size_limit(),
     )
     .map_err(|err| Failure::Replied(err.into()))?;
-    check_accounts(sponsoring, &order, &token_programs).await?;
+    let payout = check_accounts(sponsoring, &order, &token_programs).await?;
+    // An existing buy token account can belong to a wallet other than the
+    // owner and the receiver, and the autopilot drops the order then.
+    state
+        .refuse_banned_users([payout])
+        .await
+        .map_err(Failure::Replied)?;
 
     // The countersign re-checks freshness, so the stored expiry only has to
     // be an upper bound: the tip cannot have moved past the blockhash's own
@@ -289,13 +318,13 @@ async fn place(
         return Err(PlacementError::DuplicatedOrder.into());
     }
 
-    // The link is best-effort: a quote that is missing, expired, or not the
-    // one this order came from is dropped instead of rejecting an otherwise
-    // valid order.
-    let quote = match params.quote_id {
-        Some(id) => link_quote(state.pool(), id, &order).await,
-        None => None,
-    };
+    let quote = find_or_create_quote(
+        &state,
+        &(&order).into(),
+        params.quote_id,
+        chrono::Utc::now(),
+    )
+    .await?;
 
     let uid = const_hex::encode_prefixed(order.uid.0);
     if let Err(err) =
@@ -314,7 +343,12 @@ async fn place(
     let quote_solver = quote
         .as_ref()
         .map(|quote| Pubkey::new_from_array(quote.solver.0));
-    let position = MarketPosition::of(order.sell_amount, order.buy_amount, quote.as_ref());
+    let position = MarketPosition::of(
+        order.kind,
+        order.sell_amount,
+        order.buy_amount,
+        quote.as_ref(),
+    );
     metrics()
         .orders
         .with_label_values(&[position.as_str(), "created"])
@@ -390,6 +424,29 @@ fn validate(
     if keys.first() != Some(&sponsoring.funder) {
         return Err(PlacementError::WrongFeePayer);
     }
+    let signers = usize::from(message.header().num_required_signatures);
+    // The funder pays the base fee for every required signature, and the
+    // header is client-controlled.
+    if signers != 2 {
+        return Err(PlacementError::InvalidTransaction(
+            "a creation transaction must have exactly two required signers: the funder and the \
+             owner",
+        ));
+    }
+    if transaction.signatures.len() != signers {
+        return Err(PlacementError::InvalidTransaction(
+            "a creation transaction must have exactly one signature slot per required signer",
+        ));
+    }
+    transaction
+        .sanitize()
+        .map_err(|_| PlacementError::InvalidTransaction("the transaction is malformed"))?;
+    let unique_keys: std::collections::HashSet<_> = keys.iter().collect();
+    if unique_keys.len() != keys.len() {
+        return Err(PlacementError::InvalidTransaction(
+            "a creation transaction must not contain duplicate account keys",
+        ));
+    }
     // Wallets wrap the bundle in instructions of their own, before and after
     // ours, so those sit outside the template.
     let mut bundle = Vec::with_capacity(message.instructions().len());
@@ -440,16 +497,21 @@ fn validate(
     })?;
     let uid = hash_bytes(&input.intent_bytes);
     // The signature loop below skips the funder's slot, so a funder-owned
-    // intent would be authorized by the countersign alone. The owner must
-    // also sit among the required signers: the header is client-controlled,
-    // and an owner outside it would fail only at broadcast, after winning.
+    // intent would be authorized by the countersign alone.
     if intent.owner == sponsoring.funder {
         return Err(PlacementError::InvalidTransaction(
             "the funder cannot own a sponsored order",
         ));
     }
-    let signers = usize::from(message.header().num_required_signatures);
-    if !keys.iter().take(signers).any(|key| *key == intent.owner) {
+    // The program authenticates the instruction's owner account, so that
+    // account must match the intent and occupy a required-signer index.
+    if *input.owner != intent.owner {
+        return Err(PlacementError::InvalidTransaction(
+            "the instruction owner must match the order owner",
+        ));
+    }
+    let owner_index = usize::from(instruction.accounts[0]);
+    if owner_index >= signers {
         return Err(PlacementError::InvalidSignature);
     }
     // Buying native SOL counts as buying wSOL.
@@ -519,12 +581,12 @@ fn validate(
 /// account the settlement can neither pay out to nor create for the wallet
 /// it belongs to. Lamports paid to a program or a sysvar revert the
 /// settlement, and a program-owned account strands them. The payout creates
-/// a missing wallet.
+/// a missing wallet. Returns the wallet that gets the payout.
 async fn check_accounts(
     sponsoring: &Sponsoring,
     order: &db::SponsoredOrder,
     token_programs: &[(Pubkey, Pubkey)],
-) -> Result<(), Failure> {
+) -> Result<Pubkey, Failure> {
     let [sell, buy, buy_account, owner] = [
         order.sell_token,
         order.buy_token,
@@ -615,23 +677,173 @@ async fn check_accounts(
         )
         .into());
     }
-    Ok(())
+    // The autopilot checks the same wallet.
+    Ok(payout_wallet(
+        accounts.get(&buy_account),
+        &buy_account,
+        &buy,
+        &receiver.unwrap_or(owner),
+    ))
 }
 
-/// The quote copy to store under the order: filled when the stored quote
-/// matches the order (same pair and side, same fixed amount, unexpired),
-/// `None` otherwise. The unfixed side carries the user's slippage and stays
-/// unchecked, like the EVM `find_quote` match, so the linked quote's
-/// promised price is not a trustworthy value.
-/// TODO: once fee policies consume the link, a miss must re-quote and link
-/// the fresh quote instead of dropping the link, like the EVM orderbook's
-/// `find_quote` fallback, and the match must tighten (the unfixed side
-/// within the order's slippage) so the consumed price cannot be shopped in.
+/// The quote copy to store under the order, the EVM `get_or_create_quote`:
+/// the quote `quote_id` names when it matches the order and is unexpired,
+/// for an order naming none the best stored quote with its pair, side and
+/// fixed amount, else a fresh one from the quote competition, stored. Either
+/// way the copy carries the order's own execution cost. A named quote that
+/// fails is quoted afresh, not swapped for another stored one, and so is an
+/// order whose stored quote cannot be costed. `None` when the fresh quote
+/// has no route or no native price, or its costs swallow the order's amount:
+/// the EVM orderbook places such an order as out of market. Any other
+/// failure of the fresh quote rejects the order with the quote's reply.
+///
+/// A stored quote counts as unexpired when it was at `seen`, the moment the
+/// backend first saw the order. The fresh quote is computed at the current
+/// time.
+async fn find_or_create_quote(
+    state: &State,
+    order: &db::UnquotedOrder,
+    quote_id: Option<i64>,
+    seen: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<db::OrderQuote>, Failure> {
+    let pool = state.pool();
+    let order_uid = const_hex::encode_prefixed(order.uid.0);
+    let request = quote_request(order);
+    let found = match quote_id {
+        Some(id) => link_quote(pool, id, order, seen).await,
+        None => {
+            let search = db::QuoteSearch {
+                sell_token: order.sell_token,
+                buy_token: order.buy_token,
+                kind: order.kind,
+                amount: match order.kind {
+                    OrderKind::Sell => order.sell_amount,
+                    OrderKind::Buy => order.buy_amount,
+                },
+            };
+            match db::find_quote(pool, &search, seen).await {
+                Ok(quote) => quote,
+                // A fresh quote stands in, as on the EVM orderbook.
+                Err(err) => {
+                    tracing::warn!(%order_uid, ?err, "quote search failed, quoting afresh");
+                    None
+                }
+            }
+        }
+    };
+    if let Some(quote) = found {
+        let id = quote.id;
+        if let Some(quote) = order_quote(state, &request, quote).await? {
+            tracing::debug!(quote_id = id, %order_uid, "found quote for order creation");
+            return Ok(Some(quote));
+        }
+        tracing::debug!(quote_id = id, %order_uid, "quote link dropped, the quote cannot be costed");
+    }
+    let quoted = match quote::compute(state, &request, chrono::Utc::now()).await {
+        Ok(quoted) => quoted,
+        Err(err @ (quote::Error::NoLiquidity(_) | quote::Error::SellAmountDoesNotCoverFee)) => {
+            tracing::debug!(%order_uid, ?err, "placing order without quote");
+            return Ok(None);
+        }
+        Err(err) => return Err(Failure::Replied(err.into())),
+    };
+    let quote = quoted.row(&request);
+    let execution_cost = quoted.execution_cost();
+    let id = db::save_quote(pool, &quote)
+        .await
+        .map_err(|err| Failure::internal(err, "quote insert"))?;
+    quoted.log(Some(id));
+    tracing::debug!(
+        original_quote_id = ?quote_id,
+        quote_id = id,
+        %order_uid,
+        "computed fresh quote for order creation"
+    );
+    Ok(Some(db::OrderQuote {
+        quote_id: id,
+        sell_amount: BigDecimal::from(quote.sell_amount),
+        buy_amount: BigDecimal::from(quote.buy_amount),
+        execution_cost,
+        solver: quote.solver,
+        verified: quote.verified,
+    }))
+}
+
+/// The copy of the stored `quote` for the order `request` describes: the
+/// route with the cost that order pays on it, its own buy token account's
+/// rent on top of the quote's network fee, like the additional cost the EVM
+/// `find_quote` adds. The cost converts at the quote's native price of the
+/// token the order does not fix. `None` when the quote was stored without
+/// that price or the cost does not fit.
+async fn order_quote(
+    state: &State,
+    request: &dto::Request,
+    quote: db::StoredQuote,
+) -> Result<Option<db::OrderQuote>, Failure> {
+    let price = match quote.kind {
+        OrderKind::Sell => &quote.buy_token_price,
+        OrderKind::Buy => &quote.sell_token_price,
+    };
+    let (Some(price), Some(network_fee)) = (
+        price.to_u64().and_then(NonZero::new),
+        quote.network_fee.to_u64(),
+    ) else {
+        return Ok(None);
+    };
+    let execution_cost = quote::order_cost(state.sponsoring(), request, network_fee, price)
+        .await
+        .map_err(Failure::Replied)?;
+    Ok(execution_cost.map(|execution_cost| db::OrderQuote {
+        quote_id: quote.id,
+        sell_amount: quote.sell_amount,
+        buy_amount: quote.buy_amount,
+        execution_cost,
+        solver: quote.solver,
+        verified: quote.verified,
+    }))
+}
+
+/// The request for a fresh quote of `order`: what its owner is quoted now for
+/// the amount the order fixes, by every driver, verified like the EVM
+/// orderbook's. A sell order sells its amount whole, so that is a
+/// `sellAmountBeforeFee`. The buy token account stands as the receiver, so a
+/// missing one is priced as created at settlement.
+fn quote_request(order: &db::UnquotedOrder) -> dto::Request {
+    let key = |bytes: ByteArray<32>| Pubkey::new_from_array(bytes.0);
+    dto::Request {
+        from: key(order.owner),
+        sell_token: key(order.sell_token),
+        buy_token: key(order.buy_token),
+        receiver: Some(key(order.buy_token_account)),
+        side: match order.kind {
+            OrderKind::Sell => dto::Side::Sell {
+                sell_amount: dto::SellAmount::BeforeFee {
+                    value: order.sell_amount,
+                },
+            },
+            OrderKind::Buy => dto::Side::Buy {
+                buy_amount_after_fee: order.buy_amount,
+            },
+        },
+        validity: None,
+        app_data: OrderCreationAppData::Hash {
+            hash: AppDataHash(order.app_data.0),
+        },
+        price_quality: dto::PriceQuality::Verified,
+    }
+}
+
+/// The stored quote `id` names when it matches the order (same pair and
+/// side, same fixed amount, unexpired at `seen`), `None` otherwise. The
+/// unfixed side carries the user's slippage and stays unchecked, like the
+/// EVM `find_quote` match, so the linked quote's promised price is not a
+/// trustworthy value.
 async fn link_quote(
     pool: &sqlx::PgPool,
     id: i64,
-    order: &db::SponsoredOrder,
-) -> Option<db::OrderQuote> {
+    order: &db::UnquotedOrder,
+    seen: chrono::DateTime<chrono::Utc>,
+) -> Option<db::StoredQuote> {
     let order_uid = const_hex::encode_prefixed(order.uid.0);
     let quote = match db::read_quote(pool, id).await {
         Ok(Some(quote)) => quote,
@@ -653,7 +865,7 @@ async fn link_quote(
     let sell_token_matches = quote.sell_token == order.sell_token;
     let buy_token_matches = quote.buy_token == order.buy_token;
     let kind_matches = quote.kind == order.kind;
-    let unexpired = quote.expiration > chrono::Utc::now();
+    let unexpired = quote.expiration > seen;
     let matches = sell_token_matches
         && buy_token_matches
         && kind_matches
@@ -672,19 +884,15 @@ async fn link_quote(
         );
         return None;
     }
-    Some(db::OrderQuote {
-        quote_id: id,
-        sell_amount: quote.sell_amount,
-        buy_amount: quote.buy_amount,
-        solver: quote.solver,
-    })
+    Some(quote)
 }
 
 /// Whether an order's limit sat within its quote when it was placed, the EVM
-/// `is_order_outside_market_price` check. The quote's execution cost is
-/// already netted into its amounts, so the comparison is the plain cross
-/// product. An order without a quote, or with a quote amount past `u64`, is
-/// out of market.
+/// `is_order_outside_market_price` check. The quote's execution cost comes
+/// out of the side the order does not fix: a sell order is compared with the
+/// route's buy amount less the cost, a buy order with its sell amount plus
+/// the cost. An order without a quote, with a quote amount past `u64`, or
+/// with a cost the amount cannot absorb is out of market.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarketPosition {
     InMarket,
@@ -692,16 +900,25 @@ enum MarketPosition {
 }
 
 impl MarketPosition {
-    fn of(sell_amount: u64, buy_amount: u64, quote: Option<&db::OrderQuote>) -> Self {
-        let in_market = quote.is_some_and(|quote| {
-            let (Some(quote_sell), Some(quote_buy)) =
-                (quote.sell_amount.to_u64(), quote.buy_amount.to_u64())
-            else {
-                return false;
-            };
-            u128::from(sell_amount) * u128::from(quote_buy)
-                >= u128::from(quote_sell) * u128::from(buy_amount)
-        });
+    fn of(
+        kind: OrderKind,
+        sell_amount: u64,
+        buy_amount: u64,
+        quote: Option<&db::OrderQuote>,
+    ) -> Self {
+        let in_market = quote
+            .and_then(|quote| {
+                db::net_quote(
+                    kind,
+                    &quote.sell_amount,
+                    &quote.buy_amount,
+                    quote.execution_cost,
+                )
+            })
+            .is_some_and(|(quote_sell, quote_buy)| {
+                u128::from(sell_amount) * u128::from(quote_buy)
+                    >= u128::from(quote_sell) * u128::from(buy_amount)
+            });
         if in_market {
             Self::InMarket
         } else {
@@ -723,6 +940,10 @@ struct Metrics {
     /// Placed orders by market position, `market` or `limit`, and operation.
     #[metric(name = "orderbook_orders", labels("kind", "operation"))]
     orders: prometheus::IntCounterVec,
+    /// Quote decisions for orders created on chain, by outcome: `linked`,
+    /// `no_quote`, `failed`, `write_failed` or `too_late`.
+    #[metric(name = "orderbook_on_chain_order_quotes", labels("outcome"))]
+    on_chain_order_quotes: prometheus::IntCounterVec,
 }
 
 fn metrics() -> &'static Metrics {
@@ -737,6 +958,12 @@ pub fn initialize_metrics() {
         metrics
             .orders
             .with_label_values(&[position.as_str(), "created"])
+            .reset();
+    }
+    for outcome in on_chain::Outcome::ALL {
+        metrics
+            .on_chain_order_quotes
+            .with_label_values(&[outcome.as_str()])
             .reset();
     }
 }
@@ -1109,6 +1336,38 @@ mod tests {
         assert!(!valid.unwrap());
     }
 
+    #[test]
+    fn a_header_without_exactly_two_required_signers_is_rejected() {
+        let funder = Pubkey::new_unique();
+        let sponsoring = Sponsoring {
+            funder,
+            settlement_program: Pubkey::new_unique(),
+            rpc: validity_answers([]),
+            max_priority_fee_lamports: 0,
+            mints: Default::default(),
+            blockhash_catch_up: Duration::ZERO,
+        };
+        for signers in [1, 3] {
+            let mut message = solana_sdk::message::Message::new_with_blockhash(
+                &[],
+                Some(&funder),
+                &Hash::new_unique(),
+            );
+            message.header.num_required_signatures = signers;
+            let transaction = VersionedTransaction {
+                signatures: Vec::new(),
+                message: VersionedMessage::Legacy(message),
+            };
+            std::assert_matches!(
+                validate(&sponsoring, &transaction, ValidationParameters::default()),
+                Err(PlacementError::InvalidTransaction(
+                    "a creation transaction must have exactly two required signers: the funder \
+                     and the owner"
+                ))
+            );
+        }
+    }
+
     fn set_limit(units: u32) -> Vec<u8> {
         std::iter::once(2u8)
             .chain(units.to_le_bytes())
@@ -1170,13 +1429,59 @@ mod tests {
         assert!(budget.read(&[1, 0, 0, 4, 0]).is_ok());
     }
 
-    fn quote(sell_amount: u64, buy_amount: u64) -> db::OrderQuote {
+    fn quote(sell_amount: u64, buy_amount: u64, execution_cost: u64) -> db::OrderQuote {
         db::OrderQuote {
             quote_id: 1,
             sell_amount: sell_amount.into(),
             buy_amount: buy_amount.into(),
+            execution_cost,
             solver: ByteArray([0; 32]),
+            verified: false,
         }
+    }
+
+    /// A sell order is quoted for the amount it sells whole, a buy order for
+    /// the amount it buys, both paid into the order's buy token account.
+    #[test]
+    fn a_fresh_quote_asks_for_the_orders_fixed_amount() {
+        let order = db::SponsoredOrder {
+            uid: ByteArray([1; 32]),
+            owner: ByteArray([2; 32]),
+            receiver: None,
+            sell_token: ByteArray([3; 32]),
+            buy_token: ByteArray([4; 32]),
+            sell_token_account: ByteArray([5; 32]),
+            buy_token_account: ByteArray([6; 32]),
+            sell_amount: 1_000,
+            buy_amount: 2_000,
+            valid_to: 100,
+            kind: OrderKind::Sell,
+            partially_fillable: false,
+            app_data: ByteArray([7; 32]),
+            order_pda: ByteArray([8; 32]),
+            presigned_transaction: vec![],
+            last_valid_block_height: 0,
+        };
+        let request = quote_request(&(&order).into());
+        assert_eq!(request.from, Pubkey::new_from_array([2; 32]));
+        assert_eq!(request.receiver, Some(Pubkey::new_from_array([6; 32])));
+        assert!(matches!(
+            request.side,
+            dto::Side::Sell {
+                sell_amount: dto::SellAmount::BeforeFee { value: 1_000 }
+            }
+        ));
+        assert_eq!(request.price_quality, dto::PriceQuality::Verified);
+        let buy = quote_request(&db::UnquotedOrder {
+            kind: OrderKind::Buy,
+            ..(&order).into()
+        });
+        assert!(matches!(
+            buy.side,
+            dto::Side::Buy {
+                buy_amount_after_fee: 2_000
+            }
+        ));
     }
 
     /// At the quote, or asking less buy for the sell (slippage), the order
@@ -1184,23 +1489,50 @@ mod tests {
     /// quote, or a quote amount past `u64`, is never in market.
     #[test]
     fn an_order_is_in_market_when_it_asks_no_better_than_its_quote() {
-        let quote_1000_for_2000 = quote(1_000, 2_000);
-        let position = |sell, buy| MarketPosition::of(sell, buy, Some(&quote_1000_for_2000));
+        let quote_1000_for_2000 = quote(1_000, 2_000, 0);
+        let position =
+            |sell, buy| MarketPosition::of(OrderKind::Sell, sell, buy, Some(&quote_1000_for_2000));
         assert_eq!(position(1_000, 2_000), MarketPosition::InMarket);
         assert_eq!(position(1_000, 1_900), MarketPosition::InMarket);
         assert_eq!(position(1_100, 2_000), MarketPosition::InMarket);
         assert_eq!(position(1_000, 2_001), MarketPosition::OutOfMarket);
         assert_eq!(position(999, 2_000), MarketPosition::OutOfMarket);
         assert_eq!(
-            MarketPosition::of(1_000, 2_000, None),
+            MarketPosition::of(OrderKind::Sell, 1_000, 2_000, None),
             MarketPosition::OutOfMarket
         );
         let past_u64 = db::OrderQuote {
             sell_amount: "18446744073709551616".parse().unwrap(),
-            ..quote(1_000, 2_000)
+            ..quote(1_000, 2_000, 0)
         };
         assert_eq!(
-            MarketPosition::of(1_000, 2_000, Some(&past_u64)),
+            MarketPosition::of(OrderKind::Sell, 1_000, 2_000, Some(&past_u64)),
+            MarketPosition::OutOfMarket
+        );
+    }
+
+    /// The quote's cost comes out of the side the order does not fix: a sell
+    /// order is promised the route's buy amount less the cost, a buy order
+    /// pays the route's sell amount plus the cost. A cost the amount cannot
+    /// absorb leaves the order out of market.
+    #[test]
+    fn the_quotes_cost_comes_out_of_the_side_the_order_does_not_fix() {
+        let costing_100 = quote(1_000, 2_000, 100);
+        let sell = |sell, buy| MarketPosition::of(OrderKind::Sell, sell, buy, Some(&costing_100));
+        assert_eq!(sell(1_000, 1_900), MarketPosition::InMarket);
+        assert_eq!(sell(1_000, 1_901), MarketPosition::OutOfMarket);
+        let buy = |sell, buy| MarketPosition::of(OrderKind::Buy, sell, buy, Some(&costing_100));
+        assert_eq!(buy(1_100, 2_000), MarketPosition::InMarket);
+        assert_eq!(buy(1_099, 2_000), MarketPosition::OutOfMarket);
+
+        let swallowed = quote(1_000, 2_000, 2_001);
+        assert_eq!(
+            MarketPosition::of(OrderKind::Sell, 1_000, 1, Some(&swallowed)),
+            MarketPosition::OutOfMarket
+        );
+        let overflowing = quote(1_000, 2_000, u64::MAX);
+        assert_eq!(
+            MarketPosition::of(OrderKind::Buy, u64::MAX, 1, Some(&overflowing)),
             MarketPosition::OutOfMarket
         );
     }

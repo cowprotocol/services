@@ -3,6 +3,7 @@
 
 use {
     super::quoter::{Kind, Order, Quote},
+    base64::{Engine, prelude::BASE64_STANDARD},
     configs::price_estimation::QuoteVerificationMode,
     cow_settlement_client::instruction::CreateOrder,
     cow_settlement_interface::{
@@ -20,6 +21,7 @@ use {
     cow_solana_rpc::SolanaRPC,
     futures::future::join_all,
     moka::sync::Cache,
+    observe::tracing::lazy::Lazy,
     solana_sdk::{
         account::Account,
         instruction::Instruction,
@@ -357,6 +359,14 @@ impl Verifier {
                 return Verdict::Unverified;
             }
         };
+        // Every simulated bundle is logged so any verdict can be replayed,
+        // including a failed leg whose logs `simulateBundle` drops.
+        tracing::debug!(
+            driver,
+            slot = response.context.slot,
+            bundle = ?Lazy(|| bundle.iter().map(encoded).collect::<Vec<_>>()),
+            "quote bundle simulated"
+        );
         let results = response.value;
         if let Some(err) = results.first().and_then(|result| result.err.as_ref()) {
             tracing::debug!(
@@ -380,7 +390,7 @@ impl Verifier {
             tracing::debug!(
                 driver,
                 ?err,
-                logs = ?settled.logs,
+                slot = response.context.slot,
                 "quote unverified, its settlement fails in simulation"
             );
             return Verdict::Unverified;
@@ -569,6 +579,11 @@ impl Verifier {
             })
             .collect())
     }
+}
+
+/// `transaction` in wire format, base64.
+fn encoded(transaction: &VersionedTransaction) -> String {
+    BASE64_STANDARD.encode(wincode::serialize(transaction).unwrap_or_default())
 }
 
 /// The accounts a transaction requires signatures from.

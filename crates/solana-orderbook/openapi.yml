@@ -6,6 +6,8 @@ info:
     Solana settlement program.
   version: 0.0.1
 servers:
+  - description: Solana (Prod)
+    url: "https://api.cow.fi/solana"
   - description: Solana (Staging)
     url: "https://barn.api.cow.fi/solana"
 paths:
@@ -327,8 +329,17 @@ paths:
                 quoteId:
                   description: |
                     The id the quote endpoint answered for this order. Stored
-                    with the order when the quote matches it, dropped
-                    otherwise.
+                    with the order when the quote matches it and is unexpired,
+                    otherwise the order is quoted afresh. A quote matches the
+                    order whose fixed amount it was requested for, so an order
+                    placed on a `sellAmountAfterFee` quote, which sells the
+                    fee on top, is quoted afresh. An order naming no
+                    quote stores the best stored quote with its pair, side and
+                    fixed amount, or is quoted afresh too. An order no driver
+                    has a route for, on a token without a native price, or
+                    whose amount the execution cost swallows is placed
+                    without a quote. Any other failure of the fresh quote
+                    rejects the order with the quote's error.
                   type: integer
                   format: int64
                   nullable: true
@@ -387,6 +398,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: |
+            The order owner, the `receiver`, the buy token account, or the
+            wallet that gets the payout is deny-listed (`Forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: |
+            A driver or the native price lookup failed while quoting the
+            order (`NoLiquidity`). A retry may succeed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/quote:
     post:
       operationId: postQuote
@@ -428,6 +455,14 @@ paths:
             frozen, another mint's, or refusing plain credits
             (`InvalidBuyTokenAccount`), or no quoted amount covers the
             execution cost (`SellAmountDoesNotCoverFee`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: |
+            The `from` account, the `receiver`, or the wallet that owns the
+            `receiver` token account is deny-listed (`Forbidden`).
           content:
             application/json:
               schema:
@@ -655,7 +690,10 @@ components:
         - orderPda
         - creationDate
         - executedSellAmount
+        - executedSellAmountBeforeFees
         - executedBuyAmount
+        - executedFee
+        - executedFeeToken
         - status
       properties:
         uid:
@@ -715,14 +753,47 @@ components:
         creationDate:
           type: string
           format: date-time
+        creationTxSignature:
+          description: |
+            The transaction that created the order's account. Absent while a
+            sponsored creation is pending.
+          allOf:
+            - $ref: "#/components/schemas/Signature"
+        cancellationDate:
+          description: |
+            When the indexer recorded the cancellation. Only cancelled orders
+            carry it.
+          type: string
+          format: date-time
+        cancellationTxSignature:
+          description: |
+            The transaction that cancelled the order. Only cancelled orders
+            carry it: cancelling a fully filled order only recovers its
+            account's rent, and the order stays `fulfilled`.
+          allOf:
+            - $ref: "#/components/schemas/Signature"
         executedSellAmount:
           description: Sell tokens pulled from the order so far.
+          allOf:
+            - $ref: "#/components/schemas/TokenAmount"
+        executedSellAmountBeforeFees:
+          description: Equal to `executedSellAmount`, Solana orders sign no fee.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
         executedBuyAmount:
           description: Buy tokens paid to the order so far.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
+        executedFee:
+          description: |
+            Total fee charged for the order's execution so far, execution
+            costs, solver fees and protocol fees, in `executedFeeToken`.
+          allOf:
+            - $ref: "#/components/schemas/TokenAmount"
+        executedFeeToken:
+          description: The token `executedFee` is in, the sell token.
+          allOf:
+            - $ref: "#/components/schemas/Pubkey"
         status:
           $ref: "#/components/schemas/OrderStatus"
         lastValidBlockHeight:
@@ -833,6 +904,112 @@ components:
           type: integer
           format: int64
           nullable: true
+        executedProtocolFees:
+          description: |
+            Executed protocol fees for this trade, together with the fee
+            policies used. Listed in the order they got applied.
+          type: array
+          items:
+            $ref: "#/components/schemas/ExecutedProtocolFee"
+    ExecutedProtocolFee:
+      type: object
+      properties:
+        policy:
+          $ref: "#/components/schemas/FeePolicy"
+        amount:
+          allOf:
+            - description: Fee amount taken.
+            - $ref: "#/components/schemas/TokenAmount"
+        token:
+          allOf:
+            - description: The mint the fee is taken in.
+            - $ref: "#/components/schemas/Pubkey"
+    FeePolicy:
+      description: Defines the ways to calculate the protocol fee.
+      oneOf:
+        - type: object
+          properties:
+            surplus:
+              $ref: "#/components/schemas/Surplus"
+          required:
+            - surplus
+        - type: object
+          properties:
+            volume:
+              $ref: "#/components/schemas/Volume"
+          required:
+            - volume
+        - type: object
+          properties:
+            priceImprovement:
+              $ref: "#/components/schemas/PriceImprovement"
+          required:
+            - priceImprovement
+    Surplus:
+      description: The protocol fee is taken as a percent of the surplus.
+      type: object
+      properties:
+        factor:
+          type: number
+          minimum: 0
+          maximum: 1
+          exclusiveMaximum: true
+        maxVolumeFactor:
+          type: number
+          minimum: 0
+          maximum: 1
+          exclusiveMaximum: true
+      required:
+        - factor
+        - maxVolumeFactor
+    Volume:
+      description: The protocol fee is taken as a percent of the order volume.
+      type: object
+      properties:
+        factor:
+          type: number
+          minimum: 0
+          maximum: 1
+          exclusiveMaximum: true
+      required:
+        - factor
+    PriceImprovement:
+      description: >-
+        The protocol fee is taken as a percent of the order price improvement
+        which is a difference between the executed price and the quote.
+      type: object
+      properties:
+        factor:
+          type: number
+          minimum: 0
+          maximum: 1
+          exclusiveMaximum: true
+        maxVolumeFactor:
+          type: number
+          minimum: 0
+          maximum: 1
+          exclusiveMaximum: true
+        quote:
+          $ref: "#/components/schemas/PriceImprovementQuote"
+      required:
+        - factor
+        - maxVolumeFactor
+        - quote
+    PriceImprovementQuote:
+      description: |
+        The quote the price improvement is measured against: the order's
+        quote net of its execution cost, or for an order placed without a
+        quote a buy amount of zero.
+      type: object
+      properties:
+        sellAmount:
+          $ref: "#/components/schemas/TokenAmount"
+        buyAmount:
+          $ref: "#/components/schemas/TokenAmount"
+        fee:
+          description: Always zero, the amounts are net of the cost.
+          allOf:
+            - $ref: "#/components/schemas/TokenAmount"
     SolverCompetitionResponse:
       description: |
         The solutions every solver proposed for one auction. The `auctionId`

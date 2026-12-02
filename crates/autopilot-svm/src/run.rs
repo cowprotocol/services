@@ -14,6 +14,7 @@ use {
             listen::ListenSession,
             observation::SettlementWindows,
             observer::CompetitionObserver,
+            order_execution,
             prices::NativePrices,
             provider::DbAuctionProvider,
             sponsor::Sponsor,
@@ -99,6 +100,7 @@ async fn run(config: Config) {
         .expect("database connection");
     db::spawn_table_rows_metric(pool.clone());
     cleanup::spawn(pool.clone(), config.db_cleanup);
+    order_execution::spawn(pool.clone());
 
     let rpc = SolanaRPC::new_with_timeout_and_commitment(
         &config.rpc.endpoint,
@@ -188,9 +190,11 @@ async fn run(config: Config) {
                 "auction_provider",
             ),
             config.max_indexer_lag_slots,
+            config.quote_link_grace_period,
             prices,
             config.contracts.state_pda(),
             ProtocolFees::new(config.fee_policies.clone()),
+            Arc::new(banned_users::Users::new(config.banned_users.clone())),
         )),
         Box::new(DriverCompetition::new(
             drivers.clone(),

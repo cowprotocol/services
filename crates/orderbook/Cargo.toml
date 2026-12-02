@@ -5,6 +5,11 @@ authors = ["Gnosis Developers <developers@gnosis.io>", "Cow Protocol Developers 
 edition = "2024"
 license = "GPL-3.0-or-later"
 
+[features]
+e2e = []
+test-util = ["dep:tempfile", "shared/test-util"]
+tokio-console = ["observe/tokio-console"]
+
 [lib]
 doctest = false
 name = "orderbook"
@@ -36,7 +41,6 @@ database = { workspace = true }
 eth-domain-types = { workspace = true }
 ethrpc = { workspace = true }
 event-bus-dto = { workspace = true }
-fee-engine = { workspace = true }
 futures = { workspace = true }
 gas-price-estimation = { workspace = true }
 hex-literal = { workspace = true }
@@ -80,11 +84,6 @@ mockall = { workspace = true }
 shared = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-
-[features]
-e2e = []
-test-util = ["dep:tempfile", "shared/test-util"]
-tokio-console = ["observe/tokio-console"]
 
 [lints]
 workspace = true

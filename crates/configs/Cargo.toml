@@ -3,14 +3,21 @@ name = "configs"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+s3 = ["dep:s3"]
+test-util = ["dep:tempfile", "banned-users/test-util", "rate-limit/test-util"]
+
 [dependencies]
 alloy-primitives = { workspace = true, features = ["map", "serde"] }
 anyhow = { workspace = true }
+banned-users = { workspace = true }
 bigdecimal = { workspace = true, features = ["serde"] }
 chrono = { workspace = true, features = ["serde"] }
 humantime-serde = { workspace = true }
+observe = { workspace = true }
 s3 = { workspace = true, optional = true }
 serde = { workspace = true }
+serde-ext = { workspace = true }
 tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["fs"] }
 toml = { workspace = true }
@@ -18,14 +25,11 @@ tracing = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+banned-users = { workspace = true, features = ["test-util"] }
 configs = { path = ".", features = ["s3"] }
 rate-limit = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-
-[features]
-s3 = ["dep:s3"]
-test-util = ["dep:tempfile", "rate-limit/test-util"]
 
 [lints]
 workspace = true

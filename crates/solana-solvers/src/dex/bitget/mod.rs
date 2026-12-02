@@ -145,6 +145,7 @@ mod tests {
             message::{VersionedMessage, v1},
             signature::Signature,
         },
+        solana_testlib::signature_results,
         std::{str::FromStr, time::Duration},
     };
 
@@ -251,7 +252,7 @@ mod tests {
 
         assert_eq!(cosigned.message, transaction.message);
         // The taker's slot stays empty, Bitget's is signed.
-        assert_eq!(cosigned.verify_with_results(), [false, true]);
+        assert_eq!(signature_results(&cosigned), [false, true]);
     }
 
     /// Live Bitget API. Needs `BITGET_API_KEY` and `BITGET_API_SECRET`.
