@@ -551,38 +551,27 @@ fee = "[surplus(50, 98), volume(2)]"
     }
 
     #[test]
-    fn quotes_pass_their_positive_native_prices() {
-        let mut quote = quote();
-        quote.data.fee_parameters.sell_token_price = 2.;
-        assert_eq!(
-            quote_native_prices(&quote),
-            NativePrices {
-                sell_token: Some(2.),
-                buy_token: None,
-            }
-        );
-        quote.data.fee_parameters.sell_token_price = 0.;
-        quote.data.buy_token_price = Some(3.);
-        assert_eq!(
-            quote_native_prices(&quote),
-            NativePrices {
-                sell_token: None,
-                buy_token: Some(3.),
-            }
-        );
-    }
-
-    #[test]
     fn quote_native_prices_are_rounded_as_the_autopilot_stores_them() {
         let mut quote = quote();
         // 1033.4 native atoms per 1e18 token atoms: the autopilot stores 1033.
         quote.data.fee_parameters.sell_token_price = 1033.4e-18;
-        // Less than 1 native atom per 1e18 token atoms: the autopilot has none.
-        quote.data.buy_token_price = Some(0.4e-18);
+        quote.data.buy_token_price = Some(3.);
         assert_eq!(
             quote_native_prices(&quote),
             NativePrices {
                 sell_token: Some(1033e-18),
+                buy_token: Some(3.),
+            }
+        );
+
+        // Less than 1 native atom per 1e18 token atoms: the autopilot has none.
+        quote.data.fee_parameters.sell_token_price = 0.4e-18;
+        // A quote stored before the database kept the buy token price.
+        quote.data.buy_token_price = None;
+        assert_eq!(
+            quote_native_prices(&quote),
+            NativePrices {
+                sell_token: None,
                 buy_token: None,
             }
         );
