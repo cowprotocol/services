@@ -15,7 +15,7 @@ use {
     anyhow::Context,
     dashmap::DashMap,
     eth_domain_types as eth,
-    serde_ext::PartiallyRedactedUrl,
+    observe::redact::PartiallyRedactedUrl,
     std::sync::Arc,
 };
 

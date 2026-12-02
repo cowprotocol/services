@@ -144,7 +144,7 @@ impl Solver {
             .body(body);
 
         tracing::debug!(
-            host = solve_url.host_str().unwrap_or_default(),
+            origin = %solve_url.origin().ascii_serialization(),
             "sending solve request"
         );
 
@@ -164,7 +164,7 @@ impl Solver {
     }
 }
 
-/// Keeps only the host of the error's URL, because the solver endpoint can
+/// Keeps only the origin of the error's URL, because the solver endpoint can
 /// hold a token in its path.
 impl From<reqwest::Error> for Error {
     fn from(mut err: reqwest::Error) -> Self {

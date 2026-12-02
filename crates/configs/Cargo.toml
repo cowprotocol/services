@@ -13,6 +13,7 @@ anyhow = { workspace = true }
 bigdecimal = { workspace = true, features = ["serde"] }
 chrono = { workspace = true, features = ["serde"] }
 humantime-serde = { workspace = true }
+observe = { workspace = true }
 s3 = { workspace = true, optional = true }
 serde = { workspace = true }
 serde-ext = { workspace = true }

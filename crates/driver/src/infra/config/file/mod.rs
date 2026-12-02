@@ -175,7 +175,7 @@ impl SubmissionConfig {
             retry_interval: self.retry_interval,
             nonce_block_number: self.nonce_block_number.map(Into::into),
             name,
-            url: serde_ext::PartiallyRedactedUrl(url),
+            url: observe::redact::PartiallyRedactedUrl(url),
             revert_protection,
         };
         match &self.receiver {

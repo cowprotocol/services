@@ -1,4 +1,4 @@
-use {serde::Deserialize, serde_ext::PartiallyRedactedUrl, std::time::Duration};
+use {observe::redact::PartiallyRedactedUrl, serde::Deserialize, std::time::Duration};
 
 const fn default_eip1271_onchain_quote_validity() -> Duration {
     Duration::from_mins(10)

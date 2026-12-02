@@ -1,4 +1,4 @@
-//! Transport layer that keeps only the host of the node URL in transport
+//! Transport layer that keeps only the origin of the node URL in transport
 //! errors, because the URL can hold an API key.
 
 use {
@@ -57,11 +57,11 @@ mod tests {
     use {super::super::provider, alloy_provider::Provider};
 
     #[tokio::test]
-    async fn transport_errors_show_only_the_host() {
+    async fn transport_errors_show_only_the_origin() {
         let (provider, _) = provider("http://127.0.0.1:1/SECRET", Default::default(), None);
         let err = provider.get_block_number().await.unwrap_err();
         let printed = format!("{err} {err:?}");
-        assert!(printed.contains("127.0.0.1"), "{printed}");
+        assert!(printed.contains("http://127.0.0.1:1"), "{printed}");
         assert!(!printed.contains("SECRET"), "{printed}");
     }
 }

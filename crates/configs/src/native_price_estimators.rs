@@ -1,9 +1,4 @@
-use {
-    serde::Deserialize,
-    serde_ext::PartiallyRedactedUrl,
-    std::fmt::{self, Display, Formatter},
-    url::Url,
-};
+use {observe::redact::PartiallyRedactedUrl, serde::Deserialize, url::Url};
 
 /// Ordered stages of native-price estimators. Each stage is tried in order;
 /// within a stage estimators run concurrently.
@@ -58,23 +53,6 @@ impl NativePriceEstimators {
     }
 }
 
-impl Display for NativePriceEstimators {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        for (i, stage) in self.as_slice().iter().enumerate() {
-            if i > 0 {
-                write!(f, ";")?;
-            }
-            for (j, estimator) in stage.iter().enumerate() {
-                if j > 0 {
-                    write!(f, ",")?;
-                }
-                write!(f, "{estimator}")?;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Reference to an external solver by name and URL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[cfg_attr(any(test, feature = "test-util"), derive(serde::Serialize))]
@@ -109,19 +87,5 @@ impl NativePriceEstimator {
 
     pub const fn forwarder(url: Url) -> Self {
         Self::Forwarder { url }
-    }
-}
-
-impl Display for NativePriceEstimator {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        match self {
-            NativePriceEstimator::Driver(s) => {
-                let host = s.url.host_str().unwrap_or_default();
-                write!(f, "Driver|{}|{host}", s.name)
-            }
-            NativePriceEstimator::Forwarder { url } => write!(f, "Forwarder|{}", url),
-            NativePriceEstimator::OneInchSpotPriceApi => write!(f, "OneInchSpotPriceApi"),
-            NativePriceEstimator::CoinGecko => write!(f, "CoinGecko"),
-        }
     }
 }

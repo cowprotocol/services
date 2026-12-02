@@ -8,9 +8,9 @@ use {
         trade_verifier::TradeVerifying,
     },
     ethrpc::block_stream::CurrentBlockWatcher,
+    observe::redact::PartiallyRedactedUrl,
     rate_limit::RateLimiter,
     reqwest::Client,
-    serde_ext::PartiallyRedactedUrl,
     std::sync::Arc,
 };
 

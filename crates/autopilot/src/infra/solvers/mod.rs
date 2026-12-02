@@ -6,9 +6,11 @@ use {
     configs::autopilot::solver::{Account, Solver},
     eth_domain_types as eth,
     itertools::Itertools,
-    observe::tracing::{distributed::headers::tracing_headers, lazy::Lazy},
+    observe::{
+        redact::PartiallyRedactedUrl,
+        tracing::{distributed::headers::tracing_headers, lazy::Lazy},
+    },
     reqwest::{Client, RequestBuilder, StatusCode},
-    serde_ext::PartiallyRedactedUrl,
     std::{borrow::Cow, collections::HashSet, time::Duration},
     thiserror::Error,
     tracing::instrument,

@@ -1,9 +1,7 @@
 use {
     alloy_primitives::Address,
-    core::fmt,
+    observe::redact::PartiallyRedactedUrl,
     serde::{Deserialize, Deserializer, Serialize},
-    serde_ext::PartiallyRedactedUrl,
-    std::fmt::{Display, Formatter},
     url::Url,
 };
 
@@ -40,13 +38,6 @@ impl Solver {
             supports_auction_deltas: false,
             supports_compression: false,
         }
-    }
-}
-
-impl Display for Solver {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let host = self.url.host_str().unwrap_or_default();
-        write!(f, "{}({host})", self.name)
     }
 }
 
