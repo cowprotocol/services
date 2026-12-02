@@ -1357,6 +1357,7 @@ mod test {
         let onchain_order_parser = OnchainOrderParser {
             db: Postgres {
                 pool: PgPool::connect_lazy("postgresql://").unwrap(),
+                auction_upload_pool: PgPool::connect_lazy("postgresql://").unwrap(),
                 config: Default::default(),
             },
             trampoline: HooksTrampoline::Instance::deployed(&web3.provider)

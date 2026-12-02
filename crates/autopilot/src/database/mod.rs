@@ -37,6 +37,12 @@ impl Default for Config {
 #[derive(Debug, Clone)]
 pub struct Postgres {
     pub pool: PgPool,
+    /// Dedicated single-connection pool used only by the auction upload
+    /// task. The serialized auction is several MB and sqlx never shrinks a
+    /// connection's write buffer, so uploads must not share the main pool:
+    /// every pooled connection that carried an upload would otherwise retain
+    /// an auction-sized buffer until it is closed.
+    auction_upload_pool: PgPool,
     pub config: Config,
 }
 
@@ -47,9 +53,15 @@ impl Postgres {
             .connect(url)
             .await?;
 
+        let auction_upload_pool = PgPoolOptions::new().max_connections(1).connect(url).await?;
+
         Self::start_db_metrics_job(pool.clone());
 
-        Ok(Self { pool, config })
+        Ok(Self {
+            pool,
+            auction_upload_pool,
+            config,
+        })
     }
 
     fn start_db_metrics_job(pool: PgPool) {

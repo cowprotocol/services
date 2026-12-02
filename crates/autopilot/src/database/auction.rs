@@ -19,7 +19,6 @@ use {
         order_quoting::{QuoteCompetition, QuoteData, QuoteSearchParameters, QuoteStoring},
         quote_storage::{find_quote, get_quote, save_quote},
     },
-    sqlx::Connection,
     std::{collections::HashMap, ops::DerefMut, sync::Arc},
 };
 
@@ -133,12 +132,12 @@ impl Postgres {
 
         let data = std::str::from_utf8(&json).context("serialized auction is not valid UTF-8")?;
 
-        let mut ex = self.pool.acquire().await?;
-        let result = database::auction::insert_auction_with_id(&mut ex, new_auction_id, data).await;
-        // sqlx does not shrink the write buffer, so each pooled connection
-        // would keep a buffer of the size of the auction.
-        ex.shrink_buffers();
-        Ok(result?)
+        // The upload task is the only user of this pool and processes uploads
+        // sequentially, so a single connection preserves write ordering while
+        // keeping at most one auction-sized write buffer alive.
+        let mut ex = self.auction_upload_pool.acquire().await?;
+        database::auction::insert_auction_with_id(&mut ex, new_auction_id, data).await?;
+        Ok(())
     }
 
     pub async fn fetch_latest_prices(&self) -> Result<HashMap<Address, BigDecimal>> {
@@ -169,5 +168,49 @@ impl QuoteIdGenerating for Postgres {
                 .context("failed to allocate quote ids")
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::database::Config,
+        std::{num::NonZeroU32, time::Duration},
+    };
+
+    /// The auction upload must not compete with the run loop for main pool
+    /// connections: with the only main pool connection held, the upload still
+    /// completes on its dedicated connection.
+    #[tokio::test]
+    #[ignore]
+    async fn replace_current_auction_uses_dedicated_pool() {
+        let db = Postgres::new(
+            "postgresql://",
+            Config {
+                max_pool_size: NonZeroU32::new(1).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        database::clear_DANGER(&db.pool).await.unwrap();
+
+        // Hold the only main pool connection; the upload must not wait for it.
+        let _held = db.pool.acquire().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            db.replace_current_auction(1, Bytes::from_static(b"{}")),
+        )
+        .await
+        .expect("auction upload waited for a main pool connection")
+        .unwrap();
+
+        let mut ex = db.auction_upload_pool.acquire().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM auctions")
+            .fetch_one(&mut *ex)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }
