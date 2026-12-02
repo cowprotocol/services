@@ -374,7 +374,7 @@ async fn blockhash_valid(
 
 /// What the preparation steps of a creation bundle commit to, for the caller
 /// to check against the chain.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Preparations {
     /// The `(mint, token program)` pairs the steps name.
     token_programs: Vec<(Pubkey, Pubkey)>,
