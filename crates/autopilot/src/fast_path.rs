@@ -221,7 +221,7 @@ impl FastPathHandler {
         let (fee_policies, skipped) =
             self.protocol_fees
                 .auction_fees(&pending.model_order, None, Utc::now());
-        warn_skipped_rules([(pending.model_order.metadata.uid, skipped)]);
+        warn_skipped_rules(skipped);
         let volume_fee_policies: Vec<_> = fee_policies
             .into_iter()
             .filter(|fee| matches!(fee.policy, domain::fee::Policy::Volume { .. }))

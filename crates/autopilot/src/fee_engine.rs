@@ -13,7 +13,6 @@ use {
     chrono::{DateTime, Utc},
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
     fee_engine::{Evaluation, Fee, Match, RuleSet, Skipped},
-    model::order::OrderUid,
     shared::fee_engine::load_host_rules,
     std::collections::BTreeMap,
 };
@@ -109,28 +108,18 @@ impl FeeEngineFees {
     }
 }
 
-/// Logs one warning for each rule and error, with the orders that had the
-/// skip. `skipped` holds the skips of each order.
-pub fn warn_skipped_rules<'r>(skipped: impl IntoIterator<Item = (OrderUid, Vec<Skipped<'r>>)>) {
-    for (skipped, orders) in group_skipped(skipped) {
-        tracing::warn!(
-            count = orders.len(),
-            ?orders,
-            skipped,
-            "fee engine skipped a rule"
-        );
+/// Logs one warning for each rule and error, with the number of skips.
+pub fn warn_skipped_rules<'r>(skipped: impl IntoIterator<Item = Skipped<'r>>) {
+    for (skipped, count) in group_skipped(skipped) {
+        tracing::warn!(count, skipped, "fee engine skipped a rule");
     }
 }
 
-/// The orders that had a skip, for each rule and error.
-fn group_skipped<'r>(
-    skipped: impl IntoIterator<Item = (OrderUid, Vec<Skipped<'r>>)>,
-) -> BTreeMap<String, Vec<OrderUid>> {
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for (uid, skipped) in skipped {
-        for skipped in skipped {
-            groups.entry(skipped.to_string()).or_default().push(uid);
-        }
+/// The number of skips for each rule and error.
+fn group_skipped<'r>(skipped: impl IntoIterator<Item = Skipped<'r>>) -> BTreeMap<String, u64> {
+    let mut groups = BTreeMap::new();
+    for skipped in skipped {
+        *groups.entry(skipped.to_string()).or_default() += 1;
     }
     groups
 }
@@ -402,21 +391,14 @@ fee = "volume(2)"
         .unwrap();
         let engine = FeeEngineFees::new(&config, Chain::Mainnet, WETH, &[], false).unwrap();
         let mut skipped = Vec::new();
-        for uid in [OrderUid([1; 56]), OrderUid([2; 56])] {
-            let mut order = order(USDC, WETH, None);
-            order.metadata.uid = uid;
-            let (fees, skips) = engine.auction_fees(&order, None, Utc::now());
+        for _ in 0..2 {
+            let (fees, skips) = engine.auction_fees(&order(USDC, WETH, None), None, Utc::now());
             assert_eq!(fees, [volume(0.0002, Origin::Protocol)]);
-            skipped.push((uid, skips));
+            skipped.extend(skips);
         }
-        // The two skips of the same rule and error are one group, with the
-        // two orders.
+        // The two skips of the same rule and error are one group.
         let groups: Vec<_> = group_skipped(skipped).into_iter().collect();
-        assert!(matches!(
-            &groups[..],
-            [(rule, orders)] if rule.starts_with("rule `x`")
-                && orders[..] == [OrderUid([1; 56]), OrderUid([2; 56])]
-        ));
+        assert!(matches!(&groups[..], [(rule, 2)] if rule.starts_with("rule `x`")));
     }
 
     #[test]

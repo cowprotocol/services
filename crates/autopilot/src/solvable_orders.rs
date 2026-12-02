@@ -328,7 +328,6 @@ impl SolvableOrdersCache {
                             .map(|calculator| calculator.calculate(order, &prices));
                         let (protocol_fees, skipped) =
                             self.protocol_fees.auction_fees(order, quote.as_ref(), now);
-                        let skipped = (order.metadata.uid, skipped);
                         let order = boundary::order::to_domain(
                             order,
                             protocol_fees,
@@ -339,7 +338,7 @@ impl SolvableOrdersCache {
                     })
                     .unzip()
             });
-        warn_skipped_rules(skipped);
+        warn_skipped_rules(skipped.into_iter().flatten());
         let auction = domain::RawAuctionData {
             block,
             orders,
