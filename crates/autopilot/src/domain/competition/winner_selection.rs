@@ -1324,7 +1324,7 @@ mod tests {
         let solution = Solution::new(solution_id, solver_address, trade_order_map);
 
         let driver = Driver::try_new(
-            url::Url::parse("http://localhost").unwrap(),
+            "http://localhost".parse().unwrap(),
             solver_address.to_string(),
             Account::Address(solver_address),
             SupportedExtensions {

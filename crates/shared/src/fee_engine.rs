@@ -9,6 +9,7 @@ use {
     alloy::primitives::Address,
     anyhow::Context,
     app_data::{FeePolicy, ProtocolAppData, ValidatedAppData},
+    chain::Chain,
     chrono::Utc,
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
     fee_engine::{Evaluation, Fee, PartnerFee, RuleSet, RulesToml},
@@ -18,10 +19,12 @@ use {
 /// The list every host sets to the chain's wrapped native token.
 pub const WRAPPED_NATIVE: &str = "wrapped_native";
 
-/// Loads the rules of `[fee-engine]`, with the list `wrapped_native` and the
-/// `host_lists` added, which the section may not set.
+/// Loads the rules of `[fee-engine]` for `chain`, with the list
+/// `wrapped_native` and the `host_lists` added, which the section may not set.
+/// It drops each rule whose `specific-to` does not name `chain`.
 pub fn load_host_rules(
     config: &FeeEngineConfig,
+    chain: Chain,
     native_token: Address,
     host_lists: &[(&str, &[Address])],
 ) -> anyhow::Result<RuleSet> {
@@ -34,7 +37,16 @@ pub fn load_host_rules(
     for (name, values) in host_lists {
         tables.add_host_list(name, *values)?;
     }
-    let rules = fee_engine::load_rules_toml(tables).context("loading the fee engine rules")?;
+    let (rules, dropped) =
+        fee_engine::load_rules_toml(tables, chain).context("loading the fee engine rules")?;
+    for rule in dropped {
+        tracing::info!(
+            rule = %rule.name,
+            chain = chain.as_str(),
+            specific_to = ?rule.specific_to,
+            "fee engine dropped a rule for other chains"
+        );
+    }
     rules.reset_skipped_rule_counters();
     let names: Vec<_> = rules.rules().iter().map(|rule| rule.name()).collect();
     tracing::info!(rules = ?names, "fee engine rules loaded");
@@ -92,15 +104,16 @@ pub struct FeeEngineVolumeFees {
 }
 
 impl FeeEngineVolumeFees {
-    /// Loads the rules of `[fee-engine]`, with the chain's wrapped native
-    /// token added as the list `wrapped_native`, which the section may not set.
-    /// `canonical_batches` tells whether the orderbook runs canonical batches.
+    /// Loads the rules of `[fee-engine]` for `chain`, with the list
+    /// `wrapped_native` added. `canonical_batches` tells whether the orderbook
+    /// runs canonical batches.
     pub fn new(
         config: &FeeEngineConfig,
+        chain: Chain,
         native_token: Address,
         canonical_batches: bool,
     ) -> anyhow::Result<Self> {
-        let rules = load_host_rules(config, native_token, &[])?;
+        let rules = load_host_rules(config, chain, native_token, &[])?;
         Ok(Self {
             rules,
             canonical_batches,
@@ -245,7 +258,7 @@ fee = "volume(2)"
             .map(|bps| format!("[partner-fees]\nmax-volume-bps = {bps}\n"))
             .unwrap_or_default();
         let config = toml::from_str(&format!("{cap}{rules}")).unwrap();
-        FeeEngineVolumeFees::new(&config, WETH, false).unwrap()
+        FeeEngineVolumeFees::new(&config, Chain::Mainnet, WETH, false).unwrap()
     }
 
     fn engine(max_partner_fee_bps: Option<u32>) -> FeeEngineVolumeFees {
@@ -353,7 +366,9 @@ fee = "volume(2)"
 
     #[test]
     fn no_rules_charge_no_volume_fee() {
-        let engine = FeeEngineVolumeFees::new(&FeeEngineConfig::default(), WETH, false).unwrap();
+        let engine =
+            FeeEngineVolumeFees::new(&FeeEngineConfig::default(), Chain::Mainnet, WETH, false)
+                .unwrap();
         let (order, app_data) = (order(USDC, WETH), validated(VOLUME_PARTNER_FEES));
         assert_eq!(engine.quote_volume_fee(&order, &app_data, None), None);
         assert_eq!(
@@ -366,9 +381,9 @@ fee = "volume(2)"
     fn rules_must_load() {
         let broken =
             toml::from_str("[[rule]]\nname = 'x'\nwhen = 'true'\nfee = 'volume('\n").unwrap();
-        assert!(FeeEngineVolumeFees::new(&broken, WETH, false).is_err());
+        assert!(FeeEngineVolumeFees::new(&broken, Chain::Mainnet, WETH, false).is_err());
         let missing_fee = toml::from_str("[[rule]]\nname = 'x'\nwhen = 'true'\n").unwrap();
-        let error = FeeEngineVolumeFees::new(&missing_fee, WETH, false)
+        let error = FeeEngineVolumeFees::new(&missing_fee, Chain::Mainnet, WETH, false)
             .err()
             .unwrap();
         assert!(
@@ -384,9 +399,24 @@ fee = "volume(2)"
             "[[rule]]\nname = 'x'\nwhen = 'order.sellToken in wrapped_native'\nfee = 'volume(1)'\n",
         )
         .unwrap();
-        assert!(FeeEngineVolumeFees::new(&config, WETH, false).is_ok());
+        assert!(FeeEngineVolumeFees::new(&config, Chain::Mainnet, WETH, false).is_ok());
         config.lists = Some(toml::from_str("wrapped_native = []").unwrap());
-        assert!(FeeEngineVolumeFees::new(&config, WETH, false).is_err());
+        assert!(FeeEngineVolumeFees::new(&config, Chain::Mainnet, WETH, false).is_err());
+    }
+
+    #[test]
+    fn drops_the_rules_specific_to_other_chains() {
+        let config = toml::from_str(
+            "[[rule]]\nname = 'x'\nwhen = 'true'\nfee = 'volume(1)'\nspecific-to = ['gnosis']\n",
+        )
+        .unwrap();
+        let fee = |chain| {
+            FeeEngineVolumeFees::new(&config, chain, WETH, false)
+                .unwrap()
+                .quote_volume_fee(&order(USDC, WETH), &validated("{}"), None)
+        };
+        assert_eq!(fee(Chain::Gnosis), Some(factor(0.0001)));
+        assert_eq!(fee(Chain::Mainnet), None);
     }
 
     #[test]
@@ -408,7 +438,7 @@ fee = "[surplus(50, 98), volume(2)]"
         let fee = |wait_for_cow, canonical_batches| {
             let mut order = order(USDC, WETH);
             order.metadata.wait_for_cow = wait_for_cow;
-            FeeEngineVolumeFees::new(&config, WETH, canonical_batches)
+            FeeEngineVolumeFees::new(&config, Chain::Mainnet, WETH, canonical_batches)
                 .unwrap()
                 .quote_volume_fee(&order, &validated("{}"), None)
         };

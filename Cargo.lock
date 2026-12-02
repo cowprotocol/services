@@ -2735,6 +2735,7 @@ dependencies = [
  "alloy-primitives",
  "serde",
  "serde_json",
+ "strum",
 ]
 
 [[package]]
@@ -2946,6 +2947,7 @@ dependencies = [
  "chrono",
  "configs",
  "humantime-serde",
+ "observe",
  "rate-limit",
  "s3",
  "serde",
@@ -4985,6 +4987,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "cel",
+ "chain",
  "chrono",
  "const-hex",
  "model",
@@ -6892,6 +6895,7 @@ dependencies = [
  "prometheus",
  "prometheus-client",
  "prometheus-metric-storage",
+ "reqwest 0.13.4",
  "scopeguard",
  "serde",
  "serde_json",
@@ -10317,6 +10321,7 @@ dependencies = [
  "database",
  "futures",
  "humantime-serde",
+ "leader-lock",
  "moka",
  "observe",
  "prometheus",

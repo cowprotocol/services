@@ -70,6 +70,9 @@ pub struct Api {
     pub app_data_size_limit: usize,
     /// The accounts refused a quote and a sponsored placement.
     pub banned_users: Arc<BannedUsers>,
+    /// How often the orderbook looks for orders created on chain that wait
+    /// for their quote decision. Absent, it decides none.
+    pub on_chain_quote_interval: Option<Duration>,
 }
 
 /// Bounds on an order's `validTo`, for quotes and sponsored placement
@@ -133,6 +136,13 @@ impl Api {
             self.app_data_size_limit,
             self.banned_users,
         );
+        if let Some(poll_interval) = self.on_chain_quote_interval {
+            tokio::spawn(routes::quote_on_chain_orders(
+                state.clone(),
+                poll_interval,
+                shutdown.clone(),
+            ));
+        }
 
         // Browsers call this API directly, so it answers cross-origin
         // requests like the EVM orderbook does.
