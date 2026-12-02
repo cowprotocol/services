@@ -57,10 +57,18 @@ pub enum SyncTarget {
 impl MaintenanceSync {
     #[instrument(skip_all)]
     pub async fn wait_until_block_processed(&self, target: SyncTarget) {
+        self.wait_until_block_processed_within(target, self.timeout)
+            .await
+    }
+
+    /// Like [`Self::wait_until_block_processed`], but gives up after `timeout`
+    /// instead of the configured one.
+    #[instrument(skip_all)]
+    pub async fn wait_until_block_processed_within(&self, target: SyncTarget, timeout: Duration) {
         let _timer = observe::metrics::metrics()
             .on_auction_overhead_start("autopilot", "wait_for_maintenance");
 
-        if let Err(_timeout) = tokio::time::timeout(self.timeout, self.wait_inner(target)).await {
+        if let Err(_timeout) = tokio::time::timeout(timeout, self.wait_inner(target)).await {
             tracing::debug!("timed out waiting for maintenance");
         }
     }
@@ -293,4 +301,35 @@ struct Metrics {
 
 fn metrics() -> &'static Metrics {
     Metrics::instance(observe::metrics::get_storage_registry()).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_timeout_outlasts_configured_one() {
+        let (_partially_processed, partially_processed_block) = watch::channel(0);
+        let (fully_processed, fully_processed_block) = watch::channel(0);
+        let sync = MaintenanceSync {
+            timeout: Duration::from_millis(250),
+            partially_processed_block,
+            fully_processed_block,
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            fully_processed.send(1).unwrap();
+        });
+
+        sync.wait_until_block_processed(SyncTarget::FullyProcessed(1))
+            .await;
+        assert_eq!(*sync.fully_processed_block.borrow(), 0);
+
+        sync.wait_until_block_processed_within(
+            SyncTarget::FullyProcessed(1),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(*sync.fully_processed_block.borrow(), 1);
+    }
 }
