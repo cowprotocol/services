@@ -512,13 +512,13 @@ async fn orders_of_unbanned_users(
     banned_users: &BannedUsers,
     accounts: &HashMap<Pubkey, Account>,
 ) -> (Vec<Order>, Vec<IntentHash>) {
-    let order_addresses = |order: &Order| -> Vec<Pubkey> {
-        [Some(order.owner), order.receiver]
-            .into_iter()
-            .flatten()
-            .map(|address| Pubkey::new_from_array(address.0))
-            .chain(std::iter::once(payout_wallet(order, accounts)))
-            .collect()
+    // Without a receiver the owner is there twice, which does no harm.
+    let order_addresses = |order: &Order| {
+        [
+            Pubkey::new_from_array(order.owner.0),
+            Pubkey::new_from_array(order.buy_account_owner().0),
+            payout_wallet(order, accounts),
+        ]
     };
     let banned_addresses = banned_users
         .banned(orders.iter().flat_map(order_addresses))
