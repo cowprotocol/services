@@ -79,8 +79,8 @@ async fn solve(
     Json(json!({ "solutions": solutions }))
 }
 
-/// Add the signatures the swap's other signers owe on the driver-signed
-/// transaction.
+/// Add the signatures the swap's other signers owe on the transaction. Its
+/// payer slot is empty: the driver signs after.
 async fn cosign(
     State(solver): State<Arc<Solver<Dex>>>,
     Json(request): Json<cosign::Transaction>,
@@ -189,14 +189,13 @@ mod tests {
         addr
     }
 
-    /// `/cosign` hands the driver-signed transaction to Bitget and returns it
-    /// with Bitget's signature added and nothing else changed.
+    /// `/cosign` hands the transaction, its payer slot empty, to Bitget and
+    /// returns it with Bitget's signature added and nothing else changed.
     #[tokio::test]
     async fn cosigns_through_bitget() {
         let authority = Arc::new(Keypair::new());
         let addr = spawn_api_over(spawn_bitget(Arc::clone(&authority)).await).await;
 
-        let taker = Keypair::new();
         let route = Instruction::new_with_bytes(
             Pubkey::new_unique(),
             &[],
@@ -204,7 +203,7 @@ mod tests {
         );
         let message = VersionedMessage::V1(
             v1::Message::try_compile_with_config(
-                &taker.pubkey(),
+                &Pubkey::new_unique(),
                 &[route],
                 Hash::new_unique(),
                 v1::TransactionConfig::default(),
@@ -212,10 +211,7 @@ mod tests {
             .unwrap(),
         );
         let transaction = VersionedTransaction {
-            signatures: vec![
-                taker.sign_message(&message.serialize()),
-                Signature::default(),
-            ],
+            signatures: vec![Signature::default(); 2],
             message,
         };
 
@@ -233,7 +229,7 @@ mod tests {
             .unwrap();
         let cosigned: VersionedTransaction = wincode::deserialize(&bytes).unwrap();
         assert_eq!(cosigned.message, transaction.message);
-        assert_eq!(signature_results(&cosigned), [true, true]);
+        assert_eq!(signature_results(&cosigned), [false, true]);
     }
 
     /// Bitget refusing the transaction is final: `/cosign` answers 500, which

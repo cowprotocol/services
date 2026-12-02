@@ -905,7 +905,7 @@ impl Competition {
 
     /// Co-sign `transaction` through the engine, retrying while it answers
     /// 429 or 502: its upstream rate limited it or failed. The caller bounds
-    /// the retries by the deadline.
+    /// the retries by the deadline, which fails the co-sign.
     async fn cosign(
         &self,
         transaction: &VersionedTransaction,

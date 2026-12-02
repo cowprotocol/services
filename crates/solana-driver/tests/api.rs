@@ -260,6 +260,7 @@ async fn solver_with(
 }
 
 /// What the stand-in engine answers a `/cosign` request with.
+#[derive(Clone)]
 enum Cosign {
     Answer(VersionedTransaction),
     Fail(StatusCode),
@@ -904,40 +905,43 @@ async fn settle_keeps_the_solution_when_cosigning_fails() {
     assert_eq!(signature_results(&posted), [false, false]);
 }
 
-/// A co-sign still pending when the node reaches the deadline slot fails the
-/// settle as `CosignFailed`, since nothing was sent.
+/// A co-sign still pending when the node reaches the deadline slot, hung or
+/// still retrying a 502, fails the settle as `CosignFailed`, since nothing
+/// was sent.
 #[tokio::test]
 async fn settle_gives_up_on_a_cosign_outliving_the_deadline() {
-    let response = engine_response_needing_a_cosigner(&Pubkey::new_unique());
-    // The node reaches the deadline slot once the co-sign is pending.
-    let slot = Arc::new(AtomicU64::new(999));
-    let reached = Arc::clone(&slot);
-    let (engine, posted) = spawn_cosigning_engine(response, move |_| {
-        reached.store(1000, Ordering::SeqCst);
-        Cosign::Hang
-    })
-    .await;
-    let blockchain = blockchain_with_rpc(Mocks::new(), |mocks| {
-        SolanaRPC::new_mock_with_slot(mocks, slot)
-    })
-    .await;
-    let addr = spawn_api(Api {
-        addr: "0.0.0.0:0".parse().unwrap(),
-        blockchain,
-        solvers: vec![cosigning_solver(engine).await],
-        priority_fee: priority_fee(),
-    })
-    .await;
-    let solution_id = call_solve(addr).await["solutions"][0]["solutionId"]
-        .as_u64()
-        .unwrap();
+    for answer in [Cosign::Hang, Cosign::Fail(StatusCode::BAD_GATEWAY)] {
+        let response = engine_response_needing_a_cosigner(&Pubkey::new_unique());
+        // The node reaches the deadline slot once the co-sign is pending.
+        let slot = Arc::new(AtomicU64::new(999));
+        let reached = Arc::clone(&slot);
+        let (engine, posted) = spawn_cosigning_engine(response, move |_| {
+            reached.store(1000, Ordering::SeqCst);
+            answer.clone()
+        })
+        .await;
+        let blockchain = blockchain_with_rpc(Mocks::new(), |mocks| {
+            SolanaRPC::new_mock_with_slot(mocks, slot)
+        })
+        .await;
+        let addr = spawn_api(Api {
+            addr: "0.0.0.0:0".parse().unwrap(),
+            blockchain,
+            solvers: vec![cosigning_solver(engine).await],
+            priority_fee: priority_fee(),
+        })
+        .await;
+        let solution_id = call_solve(addr).await["solutions"][0]["solutionId"]
+            .as_u64()
+            .unwrap();
 
-    assert_eq!(
-        settle_error_kind(addr, solution_id, 1000).await,
-        "CosignFailed"
-    );
-    // The deadline passed during the co-sign, not before it.
-    assert!(posted.lock().unwrap().is_some());
+        assert_eq!(
+            settle_error_kind(addr, solution_id, 1000).await,
+            "CosignFailed"
+        );
+        // The deadline passed during the co-sign, not before it.
+        assert!(posted.lock().unwrap().is_some());
+    }
 }
 
 /// A co-sign the engine fails transiently is retried before the deadline: a
