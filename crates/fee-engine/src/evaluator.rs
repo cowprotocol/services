@@ -350,6 +350,36 @@ mod tests {
     }
 
     #[test]
+    fn fees_depend_on_the_creation_date() {
+        // `creationDate` is the API's RFC 3339 string, milliseconds included;
+        // `timestamp()` parses it.
+        let rules = rule_set(vec![rule(
+            "Default",
+            "true",
+            "surplus(50, timestamp(order.creationDate) < timestamp('2026-11-26T15:00:00Z') ? 98 : \
+             9900)",
+        )]);
+        let evaluator = rules.evaluator(after_launch());
+        let fees = |creation_date: &str| {
+            let mut order = order(WETH, USDT);
+            order.metadata.creation_date = creation_date.parse().unwrap();
+            let evaluation = evaluate(&evaluator, &order, false);
+            assert!(evaluation.skipped.is_empty());
+            matched(&evaluation).1
+        };
+        let surplus = |max_volume_bps: f64| {
+            vec![Fee::Surplus {
+                factor: FeeFactor::try_from(0.5).unwrap(),
+                max_volume_factor: FeeFactor::try_from(max_volume_bps / 10_000.).unwrap(),
+            }]
+        };
+
+        assert_eq!(fees("2026-11-26T14:59:59.999Z"), surplus(98.));
+        assert_eq!(fees("2026-11-26T15:00:00Z"), surplus(9900.));
+        assert_eq!(fees("2026-11-27T09:00:00Z"), surplus(9900.));
+    }
+
+    #[test]
     fn list_members_match_regardless_of_case() {
         let lists = BTreeMap::from([(
             "stablecoins".to_owned(),

@@ -41,9 +41,13 @@ pub struct RulesToml {
 }
 
 impl RulesToml {
-    /// Checks the shape of the tables and keeps the rules for `chain`. A
-    /// malformed rule is named by its number.
-    pub fn into_definition(self, chain: Chain) -> Result<RuleSetDefinition, LoadError> {
+    /// Checks the shape of the tables and keeps the rules for `chain`. It also
+    /// gives the rules for other chains. A malformed rule is named by its
+    /// number.
+    pub fn into_definition(
+        self,
+        chain: Chain,
+    ) -> Result<(RuleSetDefinition, Vec<RuleDefinition>), LoadError> {
         Ok(RuleSetDefinition::new(
             self.lists
                 .map(toml::Value::try_into)
@@ -86,8 +90,13 @@ pub fn load_rules_from_str(source: &str) -> Result<RuleSet, LoadError> {
 }
 
 /// Loads the tables as [`RulesToml::into_definition`] and [`load_rule_set`] do.
-pub fn load_rules_toml(tables: RulesToml, chain: Chain) -> Result<RuleSet, LoadError> {
-    load_rule_set(tables.into_definition(chain)?)
+/// It also gives the rules for other chains, which it does not compile.
+pub fn load_rules_toml(
+    tables: RulesToml,
+    chain: Chain,
+) -> Result<(RuleSet, Vec<RuleDefinition>), LoadError> {
+    let (definition, dropped) = tables.into_definition(chain)?;
+    Ok((load_rule_set(definition)?, dropped))
 }
 
 /// Compiles the rules and validates them on a sample order. Any failure

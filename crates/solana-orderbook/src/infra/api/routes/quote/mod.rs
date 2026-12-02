@@ -25,14 +25,14 @@ use {
     serde::Serialize,
     serde_with::{DisplayFromStr, serde_as},
     solana_sdk::{
-        account::{Account, from_account},
+        account::Account,
         pubkey::Pubkey,
         rent::Rent,
         signature::Keypair,
         signer::Signer,
         sysvar,
     },
-    solana_token::{ata_rent, max_ata_rent, receivable_token_account},
+    solana_token::{ata_rent, max_ata_rent, payout_wallet, receivable_token_account},
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     spl_token_interface::native_mint,
     std::{cmp::Reverse, collections::HashMap, num::NonZero, time::Duration},
@@ -107,6 +107,14 @@ pub async fn quote(
         None => now_secs.saturating_add(DEFAULT_VALIDITY.as_secs() as u32),
     };
     validate(&request, valid_to, now_secs, &state.validation())?;
+    let payout = receiver_payout_wallet(state.sponsoring(), &request).await;
+    state
+        .refuse_banned_users(
+            std::iter::once(request.from)
+                .chain(request.receiver)
+                .chain(payout),
+        )
+        .await?;
     let stored = match &request.app_data {
         OrderCreationAppData::Hash { hash } => super::app_data::find(state.pool(), *hash)
             .await
@@ -899,7 +907,7 @@ fn recipient_receives(
 fn read_ata_rent(accounts: &HashMap<Pubkey, Account>, mint: &Pubkey) -> u64 {
     let rent = accounts
         .get(&sysvar::rent::ID)
-        .and_then(from_account::<Rent, _>)
+        .and_then(|account| account.deserialize_data::<Rent>().ok())
         .unwrap_or_default();
     accounts
         .get(mint)
@@ -982,6 +990,31 @@ async fn check_native_payout(
     ))
 }
 
+/// The wallet that owns `receiver` when that is a token account. `None` for
+/// a native SOL buy, which pays `receiver` itself, without a `receiver`,
+/// without sponsoring, or when the read fails. Placement checks it again.
+async fn receiver_payout_wallet(
+    sponsoring: Option<&Sponsoring>,
+    request: &dto::Request,
+) -> Option<Pubkey> {
+    let (sponsoring, receiver) = (sponsoring?, request.receiver?);
+    if request.buy_token == ENCODED_NATIVE_SOL_TRANSFER {
+        return None;
+    }
+    match sponsoring.rpc.multiple_accounts([receiver]).await {
+        Ok(accounts) => Some(payout_wallet(
+            accounts.get(&receiver),
+            &receiver,
+            &request.buy_token,
+            &receiver,
+        )),
+        Err(err) => {
+            tracing::warn!(?err, "receiver lookup failed, checking only its address");
+            None
+        }
+    }
+}
+
 /// The checks an order must pass before it is worth quoting.
 fn validate(
     request: &dto::Request,
@@ -1033,7 +1066,7 @@ mod tests {
         super::*,
         chain_types::solana::{IntentHash, Pubkey as ChainPubkey},
         cow_solana_rpc::{Mocks, RpcRequest, SolanaRPC},
-        solana_sdk::{account::create_account_for_test, program_pack::Pack},
+        solana_sdk::program_pack::Pack,
         solana_testlib::{
             account_json,
             classic_mint,
@@ -1047,6 +1080,11 @@ mod tests {
     /// The mainnet rent since SIMD-0437, under the SDK's default.
     fn mainnet_rent() -> Rent {
         Rent::with_lamports_per_byte(5080)
+    }
+
+    /// The Rent sysvar account holding [`mainnet_rent`].
+    fn rent_account() -> Account {
+        Account::new_data(1, &mainnet_rent(), &sysvar::ID).unwrap()
     }
 
     fn request(from: Pubkey, buy_token: Pubkey, receiver: Option<Pubkey>) -> dto::Request {
@@ -1741,7 +1779,7 @@ mod tests {
     #[test]
     fn the_read_prices_the_account_by_its_mint_at_the_rent_sysvar() {
         let mint = Pubkey::new_unique();
-        let rent = create_account_for_test(&mainnet_rent());
+        let rent = rent_account();
         let read =
             |entries: Vec<(Pubkey, Account)>| read_ata_rent(&entries.into_iter().collect(), &mint);
         assert_eq!(
@@ -1818,7 +1856,7 @@ mod tests {
         let token_account = token_account_json(&mint, &owner);
         let classic = account_json(&classic_mint(6));
         let token_2022 = account_json(&token_2022_mint(&[], |_| {}));
-        let rent = account_json(&create_account_for_test(&mainnet_rent()));
+        let rent = account_json(&rent_account());
         let null = serde_json::Value::Null;
         for (receiver, accounts, program, cost) in [
             (
@@ -2003,7 +2041,7 @@ mod tests {
         let request = request(Pubkey::default(), Pubkey::new_unique(), None);
         let sponsoring = sponsoring(multiple_accounts_json([
             account_json(&classic_mint(6)),
-            account_json(&create_account_for_test(&mainnet_rent())),
+            account_json(&rent_account()),
         ]));
         assert_eq!(
             buy_account_rent(
@@ -2038,6 +2076,39 @@ mod tests {
         }
     }
 
+    /// A receiver that is a token account pays the wallet that owns it. Any
+    /// other receiver is the wallet. Nothing is read for a native SOL buy,
+    /// without a receiver or without sponsoring, and a failed read tells no
+    /// wallet.
+    #[tokio::test]
+    async fn a_receiver_token_account_pays_out_to_its_wallet() {
+        let (from, mint, receiver, wallet) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let token_account =
+            sponsoring(multiple_accounts_json([token_account_json(&mint, &wallet)]));
+        let missing = sponsoring(multiple_accounts_json([serde_json::Value::Null]));
+        let failing = sponsoring(serde_json::json!("not an account list"));
+        let native = ENCODED_NATIVE_SOL_TRANSFER;
+        for (sponsoring, buy_token, named, expected) in [
+            (Some(&token_account), mint, Some(receiver), Some(wallet)),
+            (Some(&missing), mint, Some(receiver), Some(receiver)),
+            (Some(&token_account), native, Some(receiver), None),
+            (Some(&token_account), mint, None, None),
+            (None, mint, Some(receiver), None),
+            (Some(&failing), mint, Some(receiver), None),
+        ] {
+            assert_eq!(
+                receiver_payout_wallet(sponsoring, &request(from, buy_token, named)).await,
+                expected,
+                "{buy_token} {named:?}"
+            );
+        }
+    }
+
     /// Even an SPL Token mint is priced at the Token-2022 ceiling unread,
     /// with or without a recipient.
     #[tokio::test]
@@ -2055,7 +2126,7 @@ mod tests {
             serde_json::Value::Null,
             token_account_json(&request.buy_token, &request.from),
             account_json(&classic_mint(6)),
-            account_json(&create_account_for_test(&mainnet_rent())),
+            account_json(&rent_account()),
         ]));
         let failing = sponsoring(serde_json::json!("not an account list"));
         for (sponsoring, program) in [

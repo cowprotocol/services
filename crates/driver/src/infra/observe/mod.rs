@@ -90,6 +90,16 @@ pub fn solutions(
     }
 }
 
+/// Observe that a solution was discarded because it could not be converted
+/// from the solver's response. `id` is the id the solver gave it.
+pub fn invalid_solution(solver: &solver::Name, id: u64, err: &solver::dto::Error) {
+    tracing::warn!(id, ?err, "discarded solution: invalid");
+    metrics::get()
+        .dropped_solutions
+        .with_label_values(&[solver.as_str(), "InvalidSolution"])
+        .inc();
+}
+
 /// Observe that a solution was discarded because it is empty.
 pub fn empty_solution(solver: &solver::Name, id: &solution::Id) {
     tracing::debug!(?id, "discarded solution: empty");
@@ -297,7 +307,6 @@ pub fn quoted(solver: &solver::Name, order: &quote::Order, result: &Result<Quote
                         quote::Error::Solver(solver::Error::Deserialize(_)) => {
                             "SolverDeserializeError"
                         }
-                        quote::Error::Solver(solver::Error::Dto(_)) => "SolverDtoError",
                         quote::Error::Solver(solver::Error::CustomError(_)) => "SolverCustomError",
                         quote::Error::Boundary(_) => "Unknown",
                         quote::Error::Encoding(_) => "Encoding",
@@ -471,7 +480,6 @@ fn competition_error(err: &competition::Error) -> &'static str {
         competition::Error::DeadlineExceeded(_) => "DeadlineExceeded",
         competition::Error::Solver(solver::Error::Http(_)) => "SolverHttpError",
         competition::Error::Solver(solver::Error::Deserialize(_)) => "SolverDeserializeError",
-        competition::Error::Solver(solver::Error::Dto(_)) => "SolverDtoError",
         competition::Error::Solver(solver::Error::CustomError(_)) => "SolverCustomError",
         competition::Error::SubmissionError => "SubmissionError",
         competition::Error::TooManyPendingSettlements => "TooManyPendingSettlements",
