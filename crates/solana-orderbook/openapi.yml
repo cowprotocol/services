@@ -398,6 +398,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: |
+            The order owner, the `receiver`, the buy token account, or the
+            wallet that gets the payout is deny-listed (`Forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           description: |
             A driver or the native price lookup failed while quoting the
@@ -447,6 +455,14 @@ paths:
             frozen, another mint's, or refusing plain credits
             (`InvalidBuyTokenAccount`), or no quoted amount covers the
             execution cost (`SellAmountDoesNotCoverFee`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: |
+            The `from` account, the `receiver`, or the wallet that owns the
+            `receiver` token account is deny-listed (`Forbidden`).
           content:
             application/json:
               schema:

@@ -9,7 +9,7 @@ use {
         solana::{OrderEventLabel, OrderKind},
     },
     solana_orderbook::infra::{
-        api::Api,
+        api::{Api, BannedUsers},
         db,
         prices::NativePrices,
         quoter::Quoter,
@@ -22,7 +22,7 @@ use {
         transfer_fee::TransferFeeConfig,
     },
     sqlx::PgPool,
-    std::{net::SocketAddr, num::NonZero, time::Duration},
+    std::{net::SocketAddr, num::NonZero, sync::Arc, time::Duration},
     tokio_util::sync::CancellationToken,
 };
 
@@ -41,6 +41,7 @@ async fn mock_api() -> Api {
         sponsoring: None,
         verifier: None,
         app_data_size_limit: 8192,
+        banned_users: Arc::new(BannedUsers::none()),
         on_chain_quote_interval: None,
     }
 }
@@ -2328,6 +2329,196 @@ async fn post_order_body(
         status,
         json["errorType"].as_str().unwrap_or_default().to_owned(),
     )
+}
+
+/// A banned account gets no quote and no sponsored placement, as the owner
+/// and as the receiver. The check runs before any database access.
+#[tokio::test]
+async fn banned_accounts_are_refused() {
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let banned = solana_sdk::signer::keypair::Keypair::new();
+    let api = Api {
+        sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
+            funder,
+            settlement_program: program_id(),
+            rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(true, classic_mints())),
+            max_priority_fee_lamports: 100_000,
+            mints: Default::default(),
+            blockhash_catch_up: Duration::ZERO,
+        }),
+        banned_users: Arc::new(BannedUsers::from_set([banned.pubkey()].into())),
+        ..mock_api().await
+    };
+    let (listener, addr) = api.bind().await.unwrap();
+    let shutdown = CancellationToken::new();
+    tokio::spawn(async move { api.serve(listener, shutdown).await.unwrap() });
+    let forbidden = (reqwest::StatusCode::FORBIDDEN, "Forbidden".to_owned());
+
+    let mut banned_from = quote_body(serde_json::json!({"validFor": 1800}));
+    banned_from["from"] = serde_json::json!(banned.pubkey().to_string());
+    assert_eq!(post_quote(addr, banned_from).await, forbidden);
+    let mut banned_receiver = quote_body(serde_json::json!({"validFor": 1800}));
+    banned_receiver["receiver"] = serde_json::json!(banned.pubkey().to_string());
+    assert_eq!(post_quote(addr, banned_receiver).await, forbidden);
+
+    let banned_owner = sponsored_creation_tx(funder, &banned, true);
+    assert_eq!(post_order(addr, banned_owner).await, forbidden);
+    let banned_receiver = serde_json::json!({
+        "partiallySignedTx": sponsored_creation_tx(funder, &owner, true),
+        "receiver": banned.pubkey().to_string(),
+    });
+    assert_eq!(post_order_body(addr, banned_receiver).await, forbidden);
+}
+
+/// A quote is refused when its `receiver` is a token account of a banned
+/// wallet. The token account of a wallet that is not banned passes the check.
+#[tokio::test]
+async fn quotes_into_token_accounts_of_banned_wallets_are_refused() {
+    let banned = solana_sdk::pubkey::Pubkey::new_unique();
+    let allowed = solana_sdk::pubkey::Pubkey::new_unique();
+    let mint = solana_sdk::pubkey::Pubkey::new_unique();
+    for (wallet, refused) in [(banned, true), (allowed, false)] {
+        let accounts =
+            solana_testlib::multiple_accounts_json([solana_testlib::token_account_json(
+                &mint, &wallet,
+            )]);
+        let api = Api {
+            sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
+                funder: solana_sdk::pubkey::Pubkey::new_unique(),
+                settlement_program: program_id(),
+                rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(true, accounts)),
+                max_priority_fee_lamports: 100_000,
+                mints: Default::default(),
+                blockhash_catch_up: Duration::ZERO,
+            }),
+            banned_users: Arc::new(BannedUsers::from_set([banned].into())),
+            ..mock_api().await
+        };
+        let (listener, addr) = api.bind().await.unwrap();
+        let shutdown = CancellationToken::new();
+        tokio::spawn(async move { api.serve(listener, shutdown).await.unwrap() });
+        let mut body = quote_body(serde_json::json!({"validFor": 1800}));
+        body["receiver"] = serde_json::json!(solana_sdk::pubkey::Pubkey::new_unique().to_string());
+        let (status, _) = post_quote(addr, body).await;
+        assert_eq!(
+            status == reqwest::StatusCode::FORBIDDEN,
+            refused,
+            "{wallet}"
+        );
+    }
+}
+
+/// A placement is refused when a banned wallet gets the payout, also when
+/// the owner and the receiver are not banned: a banned wallet owns the
+/// existing buy token account, the buy token account itself is banned, or a
+/// native SOL buy pays a banned wallet. The same accounts of a wallet that is
+/// not banned pass the account checks.
+#[tokio::test]
+async fn banned_payout_wallets_are_refused() {
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let banned = solana_sdk::pubkey::Pubkey::new_unique();
+    let allowed = solana_sdk::pubkey::Pubkey::new_unique();
+    let forbidden = (reqwest::StatusCode::FORBIDDEN, "Forbidden".to_owned());
+    let passed = (
+        reqwest::StatusCode::BAD_REQUEST,
+        PASSED_ACCOUNT_CHECKS.to_owned(),
+    );
+
+    let token_buy = sponsored_intent(owner.pubkey(), false);
+    let mint = buy_mint(&token_buy);
+    let mut foreign_account = token_buy.clone();
+    foreign_account.buy = cow_settlement_interface::data::intent::Asset::TokenProgram(
+        cow_settlement_interface::data::intent::TokenAsset {
+            mint,
+            token_account: solana_sdk::pubkey::Pubkey::new_unique(),
+        },
+    );
+    let mut banned_account = foreign_account.clone();
+    banned_account.buy = cow_settlement_interface::data::intent::Asset::TokenProgram(
+        cow_settlement_interface::data::intent::TokenAsset {
+            mint,
+            token_account: banned,
+        },
+    );
+    // The lookup reads the sell mint, the buy mint, the Clock sysvar, then
+    // the buy token account.
+    let token_lookup = |wallet| {
+        let mint = solana_testlib::account_json(&mint_account(spl_token_interface::ID));
+        solana_testlib::multiple_accounts_json([
+            mint.clone(),
+            mint,
+            serde_json::Value::Null,
+            solana_testlib::token_account_json(&buy_mint(&token_buy), &wallet),
+        ])
+    };
+    let native_buy = |wallet| {
+        let mut intent = native_buy_intent(owner.pubkey(), 1_000_000_000);
+        intent.buy = cow_settlement_interface::data::intent::Asset::Native(wallet);
+        intent
+    };
+    // The lookup reads the sell mint, the Clock sysvar, then the wallet.
+    let native_lookup = accounts_response(&[
+        Some(mint_account(spl_token_interface::ID)),
+        None,
+        Some(solana_sdk::account::Account {
+            lamports: 2_039_280,
+            owner: solana_system_interface::program::ID,
+            ..Default::default()
+        }),
+    ]);
+
+    for (name, intent, accounts, expected) in [
+        (
+            "token account of a banned wallet",
+            foreign_account.clone(),
+            token_lookup(banned),
+            &forbidden,
+        ),
+        (
+            "banned token account of a wallet that is not banned",
+            banned_account,
+            token_lookup(allowed),
+            &forbidden,
+        ),
+        (
+            "token account of a wallet that is not banned",
+            foreign_account,
+            token_lookup(allowed),
+            &passed,
+        ),
+        (
+            "native SOL buy into a banned wallet",
+            native_buy(banned),
+            native_lookup.clone(),
+            &forbidden,
+        ),
+        (
+            "native SOL buy into a wallet that is not banned",
+            native_buy(allowed),
+            native_lookup.clone(),
+            &passed,
+        ),
+    ] {
+        let api = Api {
+            sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
+                funder,
+                settlement_program: program_id(),
+                rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(false, accounts)),
+                max_priority_fee_lamports: 100_000,
+                mints: Default::default(),
+                blockhash_catch_up: Duration::ZERO,
+            }),
+            banned_users: Arc::new(BannedUsers::from_set([banned].into())),
+            ..mock_api().await
+        };
+        let (listener, addr) = api.bind().await.unwrap();
+        let shutdown = CancellationToken::new();
+        tokio::spawn(async move { api.serve(listener, shutdown).await.unwrap() });
+        let transaction = creation_tx(funder, &owner, &intent, vec![], true);
+        assert_eq!(&post_order(addr, transaction).await, expected, "{name}");
+    }
 }
 
 /// Placement validation runs before any database access: every rejection
