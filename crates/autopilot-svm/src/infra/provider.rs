@@ -440,7 +440,8 @@ fn auction_snapshot(tip: u64, auction: &crate::domain::auction::Auction) -> serd
 #[derive(Default)]
 struct CheckedOrders {
     orders: Vec<Order>,
-    /// The owner, the receiver, or the wallet that gets the payout is banned.
+    /// The owner, the receiver, the buy token account, or the wallet that
+    /// gets the payout is banned.
     banned: Vec<IntentHash>,
     /// The settlement program cannot move the sell or buy mint.
     unsettleable: Vec<IntentHash>,
@@ -455,7 +456,8 @@ struct CheckedOrders {
 enum OrderFilterReason {
     /// A settlement from an earlier auction can still land.
     InFlight,
-    /// The owner, the receiver, or the wallet that gets the payout is banned.
+    /// The owner, the receiver, the buy token account, or the wallet that
+    /// gets the payout is banned.
     BannedUser,
     /// A prior fill scaled a remaining leg down to zero.
     ZeroRemainingLeg,
@@ -505,18 +507,19 @@ fn metrics() -> &'static Metrics {
     Metrics::instance(observe::metrics::get_storage_registry()).unwrap()
 }
 
-/// Drop orders whose owner, receiver or payout wallet is banned. Returns the
-/// kept orders and the uids of the dropped ones.
+/// Drop orders whose owner, receiver, buy token account or payout wallet is
+/// banned. Returns the kept orders and the uids of the dropped ones.
 async fn orders_of_unbanned_users(
     orders: Vec<Order>,
     banned_users: &BannedUsers,
     accounts: &HashMap<Pubkey, Account>,
 ) -> (Vec<Order>, Vec<IntentHash>) {
-    // Without a receiver the owner is there twice, which does no harm.
+    // An address can be there twice, which does no harm.
     let order_addresses = |order: &Order| {
         [
             Pubkey::new_from_array(order.owner.0),
             Pubkey::new_from_array(order.buy_account_owner().0),
+            Pubkey::new_from_array(order.buy_token_account.0),
             payout_wallet(order, accounts),
         ]
     };
@@ -1007,8 +1010,8 @@ mod tests {
         }
     }
 
-    /// An order stays out when its owner, its receiver or the wallet that owns
-    /// its buy token account is banned.
+    /// An order stays out when its owner, its receiver, its buy token account
+    /// or the wallet that owns that account is banned.
     #[tokio::test]
     async fn drops_orders_of_banned_users() {
         let banned = ChainPubkey([0x99; 32]);
@@ -1021,6 +1024,10 @@ mod tests {
         let banned_receiver = Order {
             receiver: Some(banned),
             ..order([0x03; 32], true)
+        };
+        let banned_account = Order {
+            buy_token_account: banned,
+            ..order([0x05; 32], true)
         };
         let banned_payout = order([0x04; 32], true);
         let mut data = vec![0; TokenAccount::LEN];
@@ -1045,6 +1052,7 @@ mod tests {
                 kept.clone(),
                 banned_owner.clone(),
                 banned_receiver.clone(),
+                banned_account.clone(),
                 banned_payout.clone(),
             ],
             &banned_users,
@@ -1055,7 +1063,12 @@ mod tests {
         assert_eq!(orders, vec![kept]);
         assert_eq!(
             dropped,
-            vec![banned_owner.uid, banned_receiver.uid, banned_payout.uid]
+            vec![
+                banned_owner.uid,
+                banned_receiver.uid,
+                banned_account.uid,
+                banned_payout.uid
+            ]
         );
     }
 

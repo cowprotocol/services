@@ -237,9 +237,14 @@ async fn place(
         .receiver
         .filter(|receiver| receiver.to_bytes() != order.owner.0)
         .map(|receiver| ByteArray(receiver.to_bytes()));
-    let traders = std::iter::once(order.owner)
-        .chain(order.receiver)
-        .map(|account| Pubkey::new_from_array(account.0));
+    let traders = [
+        Some(order.owner),
+        order.receiver,
+        Some(order.buy_token_account),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|account| Pubkey::new_from_array(account.0));
     state
         .refuse_banned_users(traders)
         .await

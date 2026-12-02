@@ -102,8 +102,8 @@ filter = "info,autopilot_svm=debug"
 # max-displaced-creations = 10
 
 # Banned users. An order stays out of every auction when its owner, its
-# receiver, or the wallet that gets the payout is banned. Omit the section to
-# ban no account.
+# receiver, its buy token account, or the wallet that gets the payout is
+# banned. Omit the section to ban no account.
 # [banned-users]
 # Accounts that are always banned.
 # addresses = ["9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"]

@@ -2417,8 +2417,9 @@ async fn quotes_into_token_accounts_of_banned_wallets_are_refused() {
 
 /// A placement is refused when a banned wallet gets the payout, also when
 /// the owner and the receiver are not banned: a banned wallet owns the
-/// existing buy token account, or a native SOL buy pays a banned wallet. The
-/// same accounts of a wallet that is not banned pass the account checks.
+/// existing buy token account, the buy token account itself is banned, or a
+/// native SOL buy pays a banned wallet. The same accounts of a wallet that is
+/// not banned pass the account checks.
 #[tokio::test]
 async fn banned_payout_wallets_are_refused() {
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
@@ -2438,6 +2439,13 @@ async fn banned_payout_wallets_are_refused() {
         cow_settlement_interface::data::intent::TokenAsset {
             mint,
             token_account: solana_sdk::pubkey::Pubkey::new_unique(),
+        },
+    );
+    let mut banned_account = foreign_account.clone();
+    banned_account.buy = cow_settlement_interface::data::intent::Asset::TokenProgram(
+        cow_settlement_interface::data::intent::TokenAsset {
+            mint,
+            token_account: banned,
         },
     );
     // The lookup reads the sell mint, the buy mint, the Clock sysvar, then
@@ -2472,6 +2480,12 @@ async fn banned_payout_wallets_are_refused() {
             "token account of a banned wallet",
             foreign_account.clone(),
             token_lookup(banned),
+            &forbidden,
+        ),
+        (
+            "banned token account of a wallet that is not banned",
+            banned_account,
+            token_lookup(allowed),
             &forbidden,
         ),
         (
