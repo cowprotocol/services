@@ -32,7 +32,7 @@ use {
         signer::Signer,
         sysvar,
     },
-    solana_token::{ata_rent, max_ata_rent, receivable_token_account},
+    solana_token::{ata_rent, max_ata_rent, payout_wallet, receivable_token_account},
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     spl_token_interface::native_mint,
     std::{cmp::Reverse, collections::HashMap, num::NonZero, time::Duration},
@@ -107,8 +107,13 @@ pub async fn quote(
         None => now_secs.saturating_add(DEFAULT_VALIDITY.as_secs() as u32),
     };
     validate(&request, valid_to, now_secs, &state.validation())?;
+    let payout = receiver_payout_wallet(state.sponsoring(), &request).await;
     state
-        .refuse_banned_users(std::iter::once(request.from).chain(request.receiver))
+        .refuse_banned_users(
+            std::iter::once(request.from)
+                .chain(request.receiver)
+                .chain(payout),
+        )
         .await?;
     let stored = match &request.app_data {
         OrderCreationAppData::Hash { hash } => super::app_data::find(state.pool(), *hash)
@@ -983,6 +988,31 @@ async fn check_native_payout(
         "InvalidNativeBuy",
         "a native SOL buy must leave its wallet rent-exempt",
     ))
+}
+
+/// The wallet that owns `receiver` when that is a token account. `None` for
+/// a native SOL buy, which pays `receiver` itself, without a `receiver`,
+/// without sponsoring, or when the read fails. Placement checks it again.
+async fn receiver_payout_wallet(
+    sponsoring: Option<&Sponsoring>,
+    request: &dto::Request,
+) -> Option<Pubkey> {
+    let (sponsoring, receiver) = (sponsoring?, request.receiver?);
+    if request.buy_token == ENCODED_NATIVE_SOL_TRANSFER {
+        return None;
+    }
+    match sponsoring.rpc.multiple_accounts([receiver]).await {
+        Ok(accounts) => Some(payout_wallet(
+            accounts.get(&receiver),
+            &receiver,
+            &request.buy_token,
+            &receiver,
+        )),
+        Err(err) => {
+            tracing::warn!(?err, "receiver lookup failed, checking only its address");
+            None
+        }
+    }
 }
 
 /// The checks an order must pass before it is worth quoting.
@@ -2042,6 +2072,39 @@ mod tests {
                     .unwrap(),
                 0,
                 "{request:?}"
+            );
+        }
+    }
+
+    /// A receiver that is a token account pays the wallet that owns it. Any
+    /// other receiver is the wallet. Nothing is read for a native SOL buy,
+    /// without a receiver or without sponsoring, and a failed read tells no
+    /// wallet.
+    #[tokio::test]
+    async fn a_receiver_token_account_pays_out_to_its_wallet() {
+        let (from, mint, receiver, wallet) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let token_account =
+            sponsoring(multiple_accounts_json([token_account_json(&mint, &wallet)]));
+        let missing = sponsoring(multiple_accounts_json([serde_json::Value::Null]));
+        let failing = sponsoring(serde_json::json!("not an account list"));
+        let native = ENCODED_NATIVE_SOL_TRANSFER;
+        for (sponsoring, buy_token, named, expected) in [
+            (Some(&token_account), mint, Some(receiver), Some(wallet)),
+            (Some(&missing), mint, Some(receiver), Some(receiver)),
+            (Some(&token_account), native, Some(receiver), None),
+            (Some(&token_account), mint, None, None),
+            (None, mint, Some(receiver), None),
+            (Some(&failing), mint, Some(receiver), None),
+        ] {
+            assert_eq!(
+                receiver_payout_wallet(sponsoring, &request(from, buy_token, named)).await,
+                expected,
+                "{buy_token} {named:?}"
             );
         }
     }

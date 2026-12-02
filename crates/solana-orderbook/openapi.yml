@@ -461,7 +461,8 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           description: |
-            The `from` account or the `receiver` is deny-listed (`Forbidden`).
+            The `from` account, the `receiver`, or the wallet that owns the
+            `receiver` token account is deny-listed (`Forbidden`).
           content:
             application/json:
               schema:

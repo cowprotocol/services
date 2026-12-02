@@ -2377,6 +2377,44 @@ async fn banned_accounts_are_refused() {
     assert_eq!(post_order_body(addr, banned_receiver).await, forbidden);
 }
 
+/// A quote is refused when its `receiver` is a token account of a banned
+/// wallet. The token account of a wallet that is not banned passes the check.
+#[tokio::test]
+async fn quotes_into_token_accounts_of_banned_wallets_are_refused() {
+    let banned = solana_sdk::pubkey::Pubkey::new_unique();
+    let allowed = solana_sdk::pubkey::Pubkey::new_unique();
+    let mint = solana_sdk::pubkey::Pubkey::new_unique();
+    for (wallet, refused) in [(banned, true), (allowed, false)] {
+        let accounts =
+            solana_testlib::multiple_accounts_json([solana_testlib::token_account_json(
+                &mint, &wallet,
+            )]);
+        let api = Api {
+            sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
+                funder: solana_sdk::pubkey::Pubkey::new_unique(),
+                settlement_program: program_id(),
+                rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(true, accounts)),
+                max_priority_fee_lamports: 100_000,
+                mints: Default::default(),
+                blockhash_catch_up: Duration::ZERO,
+            }),
+            banned_users: Arc::new(BannedUsers::from_set([banned].into())),
+            ..mock_api().await
+        };
+        let (listener, addr) = api.bind().await.unwrap();
+        let shutdown = CancellationToken::new();
+        tokio::spawn(async move { api.serve(listener, shutdown).await.unwrap() });
+        let mut body = quote_body(serde_json::json!({"validFor": 1800}));
+        body["receiver"] = serde_json::json!(solana_sdk::pubkey::Pubkey::new_unique().to_string());
+        let (status, _) = post_quote(addr, body).await;
+        assert_eq!(
+            status == reqwest::StatusCode::FORBIDDEN,
+            refused,
+            "{wallet}"
+        );
+    }
+}
+
 /// A placement is refused when a banned wallet gets the payout, also when
 /// the owner and the receiver are not banned: a banned wallet owns the
 /// existing buy token account, or a native SOL buy pays a banned wallet. The
