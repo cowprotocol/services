@@ -1,7 +1,16 @@
 use {
     crate::tests::{
-        setup,
-        setup::{ab_order, ab_pool, ab_solution, ad_order, ad_pool, ad_solution, test_solver},
+        cases::EtherExt,
+        setup::{
+            self,
+            ab_order,
+            ab_pool,
+            ab_solution,
+            ad_order,
+            ad_pool,
+            ad_solution,
+            test_solver,
+        },
     },
     alloy::{primitives::b256, signers::local::PrivateKeySigner},
     eth_domain_types as eth,
@@ -140,5 +149,30 @@ async fn invalid() {
         .await;
 
     let id = test.solve().await.ok().orders(&[order]).id();
+    test.reveal(id).await.ok().calldata();
+}
+
+/// Test that a solution the driver cannot convert from the solver's response
+/// is discarded on its own and the solver's other solutions are kept.
+#[tokio::test]
+#[ignore]
+async fn unconvertible_solution_is_discarded_alone() {
+    let test = setup()
+        .solvers(vec![
+            test_solver()
+                .max_solutions_to_propose(5)
+                .submission_account(submission_account()),
+        ])
+        .pool(ab_pool())
+        .pool(ad_pool())
+        // Half of a fill-or-kill order, which fails to convert.
+        .order(ad_order().executed(Some(24.ether().into_wei())))
+        .order(ab_order())
+        .solution(ab_solution())
+        .solution(ad_solution())
+        .done()
+        .await;
+
+    let id = test.solve().await.ok().orders(&[ab_order()]).id();
     test.reveal(id).await.ok().calldata();
 }
