@@ -189,11 +189,12 @@ impl RunLoop {
             .drivers
             .iter()
             .any(|driver| driver.extensions.compression);
-        let requests = solve::EncodedRequests::new(request, compress).await;
+        let requests = &solve::EncodedRequests::new(request, compress);
 
-        futures::future::join_all(self.drivers.iter().map(|driver| {
-            let request = requests.for_driver(driver.extensions.compression);
+        futures::future::join_all(self.drivers.iter().map(|driver| async move {
+            let request = requests.for_driver(driver.extensions.compression).await;
             self.participate(Arc::clone(driver), request, auction.id)
+                .await
         }))
         .await
         .into_iter()

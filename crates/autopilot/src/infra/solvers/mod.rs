@@ -334,7 +334,7 @@ mod tests {
             surplus_capturing_jit_order_owners: vec![],
         };
         let plain = solve::Request::new(&auction, &HashSet::new(), chrono::Utc::now()).await;
-        solve::EncodedRequests::new(plain, true).await
+        solve::EncodedRequests::new(plain, true)
     }
 
     /// Sends a `/solve` request to a driver that does or doesn't accept
@@ -356,7 +356,8 @@ mod tests {
 
         let request = solve_requests()
             .await
-            .for_driver(driver.extensions.compression);
+            .for_driver(driver.extensions.compression)
+            .await;
         driver.solve(request).await.unwrap();
         received.lock().unwrap().take().unwrap()
     }
