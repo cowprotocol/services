@@ -911,6 +911,16 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ExecutedProtocolFee"
+        penaltyCapNative:
+          description: |
+            Cap on the penalty the winning solver could incur for not
+            executing the order in the auction this trade settled,
+            denominated in lamports. Absent when the auction computed no
+            penalty caps. Zero for an auction that ran before the caps were
+            stored, although no cap was computed for it.
+          allOf:
+            - $ref: "#/components/schemas/TokenAmount"
+          nullable: true
     ExecutedProtocolFee:
       type: object
       properties:

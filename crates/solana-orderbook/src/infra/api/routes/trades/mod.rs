@@ -94,14 +94,16 @@ pub async fn trades(
                 .or_default()
                 .push(dto::ExecutedProtocolFee::try_from(fee)?);
         }
+        let caps = db::penalty_caps(state.pool(), &executions).await?;
         anyhow::Ok(
             rows.into_iter()
                 .map(|row| {
-                    let fees = row
-                        .auction_id
-                        .and_then(|auction_id| fees.get(&(auction_id, row.order_uid)).cloned())
+                    let execution = row.auction_id.map(|auction_id| (auction_id, row.order_uid));
+                    let fees = execution
+                        .and_then(|execution| fees.get(&execution).cloned())
                         .unwrap_or_default();
-                    dto::Trade::new(row, fees)
+                    let cap = execution.and_then(|execution| caps.get(&execution).cloned());
+                    dto::Trade::new(row, fees, cap)
                 })
                 .collect::<Vec<_>>(),
         )
