@@ -92,6 +92,10 @@ pub struct Auction {
     /// The protocol fee policies of each order, see [`super::protocol_fee`].
     /// Empty for a quote.
     pub fee_policies: FeePolicies,
+    /// The most the solver can be penalized for winning each order but
+    /// failing to execute it (CIP-87), in lamports. An order the autopilot
+    /// sent without a cap is absent.
+    pub penalty_caps: HashMap<OrderUid, u64>,
 }
 
 impl Auction {
@@ -461,6 +465,7 @@ mod tests {
             creations: HashMap::new(),
             native_prices: HashMap::new(),
             fee_policies: HashMap::new(),
+            penalty_caps: HashMap::new(),
         }
     }
 

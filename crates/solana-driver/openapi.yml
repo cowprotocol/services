@@ -292,6 +292,13 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/FeePolicy"
+        penaltyCapNative:
+          description: |-
+            The most the solver can be penalized for winning the order but
+            failing to execute it (CIP-87), in lamports. The driver forwards
+            it to the engine. Absent when the autopilot computes no caps.
+          allOf:
+            - $ref: "#/components/schemas/TokenAmount"
       required:
         - uid
         - owner
