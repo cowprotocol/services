@@ -101,6 +101,8 @@ struct Verdicts<A: Address> {
     /// Short lived: the refresh task checks these addresses again.
     not_banned: Cache<A, ()>,
     /// Long lived: these addresses are not checked again until they expire.
+    /// A ban expires after `ban_ttl` (24 h by default). Thus an unban needs
+    /// no explicit update: the next request after expiry asks Hermod again.
     banned: Cache<A, ()>,
 }
 
@@ -155,9 +157,10 @@ impl<A: Address> Verdicts<A> {
         }
     }
 
-    /// Stores the statuses of a refresh. Only a ban changes a cached verdict:
-    /// an `insert` of the same verdict would count as a request and keep the
-    /// address cached.
+    /// Stores the statuses of a refresh. The refresh only checks addresses
+    /// that are cached as not banned, so only a ban changes a verdict. Do not
+    /// insert them again: an `insert` counts as a request and keeps them
+    /// cached.
     fn store_refreshed(&self, statuses: impl IntoIterator<Item = (A, Status)>) {
         for (address, status) in statuses {
             if status == Status::Banned {
