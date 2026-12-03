@@ -445,7 +445,7 @@ fee = "volume(2)"
             r#"
 [[rule]]
 name = "Large: 1 bps"
-when = "order.?volume.orValue(0.0) >= 100000.0"
+when = "order.?volume.hasValue() && order.volume >= 100000.0"
 fee = "volume(1)"
 "#,
         )

@@ -761,7 +761,7 @@ mod tests {
             ),
             rule(
                 "Size",
-                "order.?volume.orValue(0.0) >= 100000.0",
+                "order.?volume.hasValue() && order.volume >= 100000.0",
                 "volume(1)",
             ),
         ])

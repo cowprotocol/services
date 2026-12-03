@@ -1438,8 +1438,10 @@ async fn volume_fee_dropped_on_same_token(web3: Web3) {
 /// small one 1%, on the quote and on the settled trade. The USD reference
 /// token trades at 2000 per WETH and the bought token at 100 per WETH, so a
 /// service that reads the price of another token computes another volume.
-/// The orders are 2,000 USD and 20,000 USD. The threshold of 10,000 USD is far
-/// from both, so the price estimates do not change the result.
+/// The orders are 200 USD and 2,000 USD. The threshold of 1,000 USD is far
+/// from both, so the price estimates do not change the result. The orders are
+/// small against the pool of 1000 WETH, so the fee of each order is within
+/// the tolerance of `assert_volume_fee`, whichever order settles first.
 async fn volume_fee_by_order_volume(web3: Web3) {
     let (onchain, solver, trader) = deploy_with_solver_and_trader(web3).await;
     let tokens_per_weth = U256::from(100);
@@ -1457,7 +1459,7 @@ usd-reference-token = "{:?}"
 
 [[rule]]
 name = "Large"
-when = "order.?volume.orValue(0.0) >= 10000.0"
+when = "order.?volume.hasValue() && order.volume >= 1000.0"
 fee = "volume(10)"
 
 [[rule]]
@@ -1470,7 +1472,7 @@ fee = "volume(100)"
     let services = start_protocol_with_rules(&onchain, solver, &trader, &rules).await;
 
     let valid_to = model::time::now_in_epoch_seconds() + 300;
-    let (small, large) = (1u64.eth(), 10u64.eth());
+    let (small, large) = (0.1.eth(), 1u64.eth());
 
     let mut uids = Vec::new();
     for (sell_amount, expected_bps) in [(small, "100"), (large, "10")] {

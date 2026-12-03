@@ -616,7 +616,7 @@ fee = "[surplus(50, 98), volume(2)]"
         let rules = r#"
 [[rule]]
 name = "Large: 1 bps"
-when = "order.?volume.orValue(0.0) >= 100000.0"
+when = "order.?volume.hasValue() && order.volume >= 100000.0"
 fee = "volume(1)"
 "#;
         let engine = engine_with(rules, None).with_usd_reference_token(Some(USDC_REFERENCE));
