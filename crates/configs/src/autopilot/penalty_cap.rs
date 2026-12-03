@@ -60,6 +60,14 @@ impl PenaltyFactor {
             .map(|amount| amount / U256::from(Self::HIGH_PRECISION_SCALE))
     }
 
+    /// [`Self::apply_to`] for chains whose amounts fit `u64`. Neither step
+    /// can overflow: the product fits `U256` and the factor is below one.
+    pub fn apply_to_u64(&self, amount: u64) -> u64 {
+        self.apply_to(U256::from(amount))
+            .expect("a u64 times the scale fits U256")
+            .to()
+    }
+
     /// Get the inner value
     pub fn get(&self) -> f64 {
         self.0

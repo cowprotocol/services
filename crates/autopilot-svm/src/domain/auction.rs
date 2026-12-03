@@ -60,6 +60,10 @@ pub struct Order {
     /// The protocol fee policies the driver applies to the order's fills, in
     /// order.
     pub protocol_fees: Vec<FeePolicy>,
+    /// The most a solver can be penalized for winning the order but failing
+    /// to execute it (CIP-87), in lamports. `None` when penalty caps are not
+    /// configured.
+    pub penalty_cap: Option<u64>,
 }
 
 impl Order {
@@ -213,6 +217,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
+            penalty_cap: None,
         }
     }
 

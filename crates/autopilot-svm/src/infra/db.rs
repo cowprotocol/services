@@ -778,6 +778,7 @@ impl TryFrom<OrderRow> for Order {
                 row.quote_solver,
             ),
             protocol_fees: Vec::new(),
+            penalty_cap: None,
         })
     }
 }
