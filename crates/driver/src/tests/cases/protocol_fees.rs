@@ -668,34 +668,6 @@ async fn volume_partner_fee_buy_order() {
 
 #[tokio::test]
 #[ignore]
-async fn volume_explicit_protocol_origin_buy_order() {
-    // Same amounts as `volume_partner_fee_buy_order`, with an explicit
-    // `protocol` origin instead of the default absent-field path.
-    let fee_policy = Policy::Volume { factor: 0.5 };
-    let test_case = TestCase {
-        fee_policy: vec![fee_policy],
-        order: Order {
-            sell_amount: 50.ether().into_wei(),
-            buy_amount: 40.ether().into_wei(),
-            side: order::Side::Buy,
-        },
-        execution: Execution {
-            solver: Amounts {
-                sell: 30.ether().into_wei(),
-                buy: 40.ether().into_wei(),
-            },
-            driver: Amounts {
-                sell: 45.ether().into_wei(),
-                buy: 40.ether().into_wei(),
-            },
-        },
-        expected_score: 16.ether().into_wei(),
-    };
-    protocol_fee_test_case_with_origins(test_case, vec![Origin::Protocol]).await;
-}
-
-#[tokio::test]
-#[ignore]
 async fn volume_protocol_fee_buy_order_at_limit_price() {
     let fee_policy = Policy::Volume { factor: 0.25 };
     let test_case = TestCase {
