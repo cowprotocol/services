@@ -32,6 +32,7 @@ pub struct Config {
     pub max_hops: usize,
     pub max_partial_attempts: usize,
     pub solution_gas_offset: eth::SignedGas,
+    pub flashloan_gas_cost: eth::Gas,
     pub native_token_price_estimation_amount: eth::U256,
     pub uni_v3_node_url: Option<Url>,
 }
@@ -61,6 +62,11 @@ struct Inner {
     /// Units of gas that get added to the gas estimate for executing a
     /// computed trade route to arrive at a gas estimate for a whole settlement.
     solution_gas_offset: eth::SignedGas,
+
+    /// Units of gas that get added to the gas estimate of orders with a
+    /// flashloan hint. The trade route alone does not account for taking out
+    /// and repaying the flashloan.
+    flashloan_gas_cost: eth::Gas,
 
     /// The amount of the native token to use to estimate native price of a
     /// token
@@ -93,6 +99,7 @@ impl Solver {
             max_hops: config.max_hops,
             max_partial_attempts: config.max_partial_attempts,
             solution_gas_offset: config.solution_gas_offset,
+            flashloan_gas_cost: config.flashloan_gas_cost,
             native_token_price_estimation_amount: config.native_token_price_estimation_amount,
             uni_v3_quoter_v2,
         }))
@@ -184,6 +191,11 @@ impl Inner {
                 }
             };
 
+            let flashloan_gas = match order.flashloan_hint {
+                Some(_) => self.flashloan_gas_cost,
+                None => eth::Gas::default(),
+            };
+
             let compute_solution = async |request: Request| -> Option<Solution> {
                 let wrappers = request.wrappers.clone();
                 let solution = if order.sell.token == order.buy.token {
@@ -200,7 +212,7 @@ impl Inner {
                         input,
                         output,
                         interactions: Vec::default(),
-                        gas: eth::Gas(U256::ZERO) + self.solution_gas_offset,
+                        gas: flashloan_gas + self.solution_gas_offset,
                         wrappers,
                     }
                 } else {
@@ -221,7 +233,7 @@ impl Inner {
                             ))
                         })
                         .collect();
-                    let gas = route.gas() + self.solution_gas_offset;
+                    let gas = route.gas() + flashloan_gas + self.solution_gas_offset;
                     let mut output = route.output();
 
                     // The baseline solver generates a path with swapping
