@@ -478,6 +478,7 @@ impl Solver {
                     }
                     if config.fast_path {
                         expected["fastPath"] = true.into();
+                        expected["quoteExpiresAt"] = super::QUOTE_EXPIRES_AT.into();
                     }
                     check_solve_request(req, expected);
                     let mut state = state.0.lock().unwrap();

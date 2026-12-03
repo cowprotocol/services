@@ -1,5 +1,5 @@
 use {
-    super::{Partial, QUOTE_PRICE_QUALITY, Solver, Test, blockchain::Blockchain},
+    super::{Partial, QUOTE_EXPIRES_AT, QUOTE_PRICE_QUALITY, Solver, Test, blockchain::Blockchain},
     crate::{
         domain::competition::order,
         infra::config::file::OrderPriorityStrategy,
@@ -226,6 +226,7 @@ pub fn quote_req(test: &Test) -> serde_json::Value {
     req["priceQuality"] = json!(QUOTE_PRICE_QUALITY);
     if test.quote_fast_path {
         req["enableFastPath"] = json!(true);
+        req["quoteExpiresAt"] = json!(QUOTE_EXPIRES_AT);
     }
     req
 }

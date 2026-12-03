@@ -127,6 +127,9 @@ pub struct Order {
     pub side: order::Side,
     pub deadline: chrono::DateTime<chrono::Utc>,
     pub enable_fast_path: bool,
+    /// When the orderbook stops accepting orders with this quote for the fast
+    /// path. Set for fast-path quotes.
+    pub quote_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub price_quality: PriceQuality,
     pub quote_id: Id,
 }
@@ -244,6 +247,7 @@ impl Order {
             auction::Kind::Quote {
                 id: self.quote_id,
                 fast_path: self.enable_fast_path,
+                expires_at: self.quote_expires_at,
                 price_quality: self.price_quality,
             },
             vec![competition::Order {

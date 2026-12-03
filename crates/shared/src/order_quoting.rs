@@ -64,6 +64,7 @@ impl QuoteParameters {
         &self,
         default_quote_timeout: std::time::Duration,
         max_quote_timeout: std::time::Duration,
+        expiration: DateTime<Utc>,
     ) -> price_estimation::Query {
         let (kind, in_amount) = self.side.kind_and_amount();
 
@@ -80,6 +81,7 @@ impl QuoteParameters {
             kind,
             block_dependent: true,
             fast_path: self.fast_path,
+            quote_expires_at: self.fast_path.then_some(expiration),
             price_quality: self.price_quality,
             timeout,
         }
@@ -685,8 +687,11 @@ impl OrderQuoter {
     ) -> Result<QuoteCompetition, CalculateQuoteError> {
         let expiration = self.quote_expiration(parameters);
 
-        let trade_query =
-            Arc::new(parameters.to_price_query(self.default_quote_timeout, self.max_quote_timeout));
+        let trade_query = Arc::new(parameters.to_price_query(
+            self.default_quote_timeout,
+            self.max_quote_timeout,
+            expiration,
+        ));
         let (effective_gas_price, trade_estimates, sell_token_price, buy_token_price) = futures::try_join!(
             self.gas_estimator
                 .effective_gas_price()
@@ -822,8 +827,12 @@ impl StreamingQuoting for OrderQuoter {
             CalculateQuoteError::Other(anyhow::anyhow!("streaming estimator not configured"))
         })?;
 
-        let trade_query =
-            Arc::new(parameters.to_price_query(self.default_quote_timeout, self.max_quote_timeout));
+        let expiration = self.quote_expiration(&parameters);
+        let trade_query = Arc::new(parameters.to_price_query(
+            self.default_quote_timeout,
+            self.max_quote_timeout,
+            expiration,
+        ));
 
         let (effective_gas_price, sell_token_price, buy_token_price) = futures::try_join!(
             self.gas_estimator
@@ -843,8 +852,6 @@ impl StreamingQuoting for OrderQuoter {
                 .estimate_native_price(parameters.buy_token, trade_query.timeout)
                 .map_err(|err| CalculateQuoteError::from((EstimatorKind::NativeBuy, err))),
         )?;
-
-        let expiration = self.quote_expiration(&parameters);
 
         let storage = self.storage.clone();
 
@@ -1205,6 +1212,7 @@ mod tests {
                     kind: OrderKind::Sell,
                     block_dependent: true,
                     fast_path: false,
+                    quote_expires_at: None,
                     price_quality: PriceQuality::Verified,
                     timeout: HEALTHY_PRICE_ESTIMATION_TIME,
                 }
@@ -1368,6 +1376,7 @@ mod tests {
                     kind: OrderKind::Sell,
                     block_dependent: true,
                     fast_path: false,
+                    quote_expires_at: None,
                     price_quality: PriceQuality::Verified,
                     timeout: HEALTHY_PRICE_ESTIMATION_TIME,
                 }
@@ -1526,6 +1535,7 @@ mod tests {
                     kind: OrderKind::Buy,
                     block_dependent: true,
                     fast_path: false,
+                    quote_expires_at: None,
                     price_quality: PriceQuality::Verified,
                     timeout: HEALTHY_PRICE_ESTIMATION_TIME,
                 }

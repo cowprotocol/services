@@ -30,11 +30,13 @@ pub struct Auction {
 pub enum Id {
     /// A competition auction.
     Auction(i64),
-    /// A quote. `fast_path` marks a fast-path quote; `price_quality` is the
-    /// quality the orderbook was asked for.
+    /// A quote. `fast_path` marks a fast-path quote and `expires_at` is when
+    /// the orderbook stops accepting orders with it for the fast path;
+    /// `price_quality` is the quality the orderbook was asked for.
     Quote {
         id: i64,
         fast_path: bool,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
         price_quality: PriceQuality,
     },
 }
@@ -75,6 +77,8 @@ struct RawAuction {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fast_path: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    quote_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     price_quality: Option<PriceQuality>,
     tokens: HashMap<Address, Token>,
     orders: Vec<Order>,
@@ -93,6 +97,9 @@ impl TryFrom<RawAuction> for Auction {
             (Some(_), Some(_)) => return Err("`id` and `quoteId` are mutually exclusive"),
             (None, None) => return Err("either `id` or `quoteId` must be set"),
             (Some(_), None) if raw.fast_path => return Err("`fastPath` is only valid for quotes"),
+            (Some(_), None) if raw.quote_expires_at.is_some() => {
+                return Err("`quoteExpiresAt` is only valid for quotes");
+            }
             (Some(_), None) if raw.price_quality.is_some() => {
                 return Err("`priceQuality` is only valid for quotes");
             }
@@ -100,6 +107,7 @@ impl TryFrom<RawAuction> for Auction {
             (None, Some(id)) => Id::Quote {
                 id,
                 fast_path: raw.fast_path,
+                expires_at: raw.quote_expires_at,
                 price_quality: raw
                     .price_quality
                     .ok_or("`priceQuality` must be set for quotes")?,
@@ -119,18 +127,20 @@ impl TryFrom<RawAuction> for Auction {
 
 impl From<Auction> for RawAuction {
     fn from(auction: Auction) -> Self {
-        let (id, quote_id, fast_path, price_quality) = match auction.id {
-            Id::Auction(id) => (Some(id), None, false, None),
+        let (id, quote_id, fast_path, quote_expires_at, price_quality) = match auction.id {
+            Id::Auction(id) => (Some(id), None, false, None, None),
             Id::Quote {
                 id,
                 fast_path,
+                expires_at,
                 price_quality,
-            } => (None, Some(id), fast_path, Some(price_quality)),
+            } => (None, Some(id), fast_path, expires_at, Some(price_quality)),
         };
         RawAuction {
             id,
             quote_id,
             fast_path,
+            quote_expires_at,
             price_quality,
             tokens: auction.tokens,
             orders: auction.orders,
@@ -440,32 +450,44 @@ mod tests {
 
     // `id` is always present (`null` for quotes, which external solvers rely on
     // to tell a quote from an auction); `quoteId` and `priceQuality` appear for
-    // every quote, `fastPath` only for fast-path quotes. Pins the wire shape
-    // and the round-trip so the typed enum can never silently change either.
+    // every quote, `fastPath` and `quoteExpiresAt` only for fast-path quotes.
+    // Pins the wire shape and the round-trip so the typed enum can never
+    // silently change either.
     #[test]
     fn wire_format_and_roundtrip() {
-        for (id, id_json, quote_id, fast_path, price_quality) in [
-            (Id::Auction(1), serde_json::json!("1"), None, false, None),
+        for (id, id_json, quote_id, fast_path, quote_expires_at, price_quality) in [
+            (
+                Id::Auction(1),
+                serde_json::json!("1"),
+                None,
+                false,
+                None,
+                None,
+            ),
             (
                 Id::Quote {
                     id: 2,
                     fast_path: false,
+                    expires_at: None,
                     price_quality: PriceQuality::Verified,
                 },
                 serde_json::Value::Null,
                 Some("2"),
                 false,
+                None,
                 Some("verified"),
             ),
             (
                 Id::Quote {
                     id: 3,
                     fast_path: true,
+                    expires_at: chrono::DateTime::from_timestamp(1_700_000_000, 0),
                     price_quality: PriceQuality::Optimal,
                 },
                 serde_json::Value::Null,
                 Some("3"),
                 true,
+                Some("2023-11-14T22:13:20Z"),
                 Some("optimal"),
             ),
         ] {
@@ -478,6 +500,10 @@ mod tests {
             assert_eq!(
                 v.get("fastPath"),
                 fast_path.then_some(serde_json::json!(true)).as_ref()
+            );
+            assert_eq!(
+                v.get("quoteExpiresAt"),
+                quote_expires_at.map(|t| serde_json::json!(t)).as_ref()
             );
             assert_eq!(
                 v.get("priceQuality"),
@@ -496,6 +522,7 @@ mod tests {
             r#""id":"1","priceQuality":"verified""#, // auction with price quality
             r#""quoteId":"2""#,                      // quote without price quality
             "",                                      // neither id nor quoteId
+            r#""id":"1","quoteExpiresAt":"2023-11-14T22:13:20Z""#, // auction with quote expiry
         ] {
             let json = format!("{{{head}{}{rest}}}", if head.is_empty() { "" } else { "," });
             assert!(serde_json::from_str::<Auction>(&json).is_err(), "{json}");

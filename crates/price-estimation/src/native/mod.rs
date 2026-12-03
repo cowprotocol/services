@@ -96,6 +96,7 @@ impl NativePriceEstimator {
             verification: Default::default(),
             block_dependent: false,
             fast_path: false,
+            quote_expires_at: None,
             price_quality: PriceQuality::Fast,
             timeout,
         }

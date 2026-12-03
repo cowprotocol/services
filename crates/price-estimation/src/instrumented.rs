@@ -153,6 +153,7 @@ mod tests {
             kind: OrderKind::Sell,
             block_dependent: false,
             fast_path: false,
+            quote_expires_at: None,
             price_quality: model::quote::PriceQuality::Verified,
             timeout: HEALTHY_PRICE_ESTIMATION_TIME,
         });
