@@ -14,9 +14,9 @@ mod evaluator;
 mod fee;
 mod fee_factor;
 mod loader;
+mod metrics;
 mod order_view;
 mod partner_fee;
-mod report;
 mod rules;
 
 pub use {
@@ -26,7 +26,6 @@ pub use {
     loader::{LoadError, RulesToml, load_rules_from_str, load_rules_toml},
     order_view::{AppData, NativePrices, OrderView},
     partner_fee::PartnerFee,
-    report::time_evaluation,
     rules::{
         CompileError,
         Field,

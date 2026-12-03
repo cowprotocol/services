@@ -3,6 +3,7 @@
 use {
     crate::{
         fee::{self, Fee, FeeError},
+        metrics,
         order_view::{self, OrderView},
         partner_fee,
         rules::{Field, Rule, RuleSet},
@@ -83,24 +84,26 @@ impl<'r> Evaluator<'r> {
     /// Runs every rule against `order`. A rule that fails to evaluate is
     /// skipped and reported; it never blocks the others.
     pub fn evaluate(&self, order: OrderView) -> Evaluation<'r> {
-        let context = self.scope(order);
-        let mut evaluation = Evaluation {
-            matched: Vec::new(),
-            skipped: Vec::new(),
-            partner_fees: self
-                .rules
-                .max_partner_fee()
-                .map(|cap| partner_fee::partner_fees(order.partner_fees, cap))
-                .unwrap_or_default(),
-        };
-        for rule in self.rules.rules() {
-            match Self::evaluate_rule(rule, &context) {
-                Ok(Some(fees)) => evaluation.matched.push(Match { rule, fees }),
-                Ok(None) => {}
-                Err((field, error)) => evaluation.skipped.push(Skipped { rule, field, error }),
+        metrics::time_evaluation(|| {
+            let context = self.scope(order);
+            let mut evaluation = Evaluation {
+                matched: Vec::new(),
+                skipped: Vec::new(),
+                partner_fees: self
+                    .rules
+                    .max_partner_fee()
+                    .map(|cap| partner_fee::partner_fees(order.partner_fees, cap))
+                    .unwrap_or_default(),
+            };
+            for rule in self.rules.rules() {
+                match Self::evaluate_rule(rule, &context) {
+                    Ok(Some(fees)) => evaluation.matched.push(Match { rule, fees }),
+                    Ok(None) => {}
+                    Err((field, error)) => evaluation.skipped.push(Skipped { rule, field, error }),
+                }
             }
-        }
-        evaluation
+            evaluation
+        })
     }
 
     /// Runs both expressions of every rule against `order`, whatever `when`

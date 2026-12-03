@@ -162,7 +162,12 @@ impl FeeEngineVolumeFees {
                 canonical_batches: self.canonical_batches,
                 native_prices,
             });
-        evaluation.warn_skipped();
+        evaluation.count_skipped();
+        // Each quote comes here, so a warning can flood the logs. The
+        // `skipped_rules` metric is the signal for alerts.
+        for skipped in &evaluation.skipped {
+            tracing::debug!(%skipped, "fee engine skipped a rule");
+        }
         evaluation
     }
 
