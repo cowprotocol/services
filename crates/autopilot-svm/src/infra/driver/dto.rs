@@ -144,8 +144,8 @@ pub struct Quote {
 
 impl From<&fee::FeePolicy> for FeePolicy {
     fn from(policy: &fee::FeePolicy) -> Self {
-        // Solana orders carry no partner fee (see `max-partner-fee` in config.rs),
-        // so every fee is protocol.
+        // Solana orders carry no partner fee (see `max-partner-fee` in
+        // config.rs), so every fee is protocol.
         let origin = Origin::Protocol;
         match *policy {
             fee::FeePolicy::Surplus {

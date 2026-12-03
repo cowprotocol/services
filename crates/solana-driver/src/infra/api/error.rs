@@ -22,7 +22,6 @@ pub(crate) enum Kind {
     SettlementReverted,
     InvalidCreation,
     InvalidFeePolicy,
-    PartnerFeeUnsupported,
     FailedToCreate,
     QuoteSameTokens,
     QuotingFailed,
@@ -58,7 +57,6 @@ impl From<Kind> for (axum::http::StatusCode, axum::Json<Error>) {
             Kind::SettlementReverted => "The settlement transaction failed on chain",
             Kind::InvalidCreation => "A creation transaction does not decode",
             Kind::InvalidFeePolicy => "A fee policy factor is outside [0, 1)",
-            Kind::PartnerFeeUnsupported => "Partner fees are not supported on Solana",
             Kind::FailedToCreate => "Failed to submit an order creation transaction",
             Kind::QuoteSameTokens => "Invalid quote with same buy and sell tokens",
             Kind::QuotingFailed => "No valid quote found",
@@ -143,7 +141,6 @@ impl From<AuctionError> for (axum::http::StatusCode, axum::Json<Error>) {
             AuctionError::InvalidAuctionId => Kind::InvalidAuctionId,
             AuctionError::InvalidCreation => Kind::InvalidCreation,
             AuctionError::InvalidFeePolicy => Kind::InvalidFeePolicy,
-            AuctionError::PartnerFeeUnsupported => Kind::PartnerFeeUnsupported,
         }
         .into()
     }

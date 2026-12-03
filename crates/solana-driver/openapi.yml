@@ -309,8 +309,7 @@ components:
     FeeOrigin:
       description: >
         Who a protocol fee benefits. Missing means `protocol`. The solver's own
-        fee is not part of the API. Partner fees are not supported on Solana
-        yet and fail the request.
+        fee is not part of the API. Both origins take the same fee math.
       type: string
       enum:
         - protocol
@@ -381,6 +380,8 @@ components:
                 order, the sell amount of a buy order.
               type: number
               example: 0.001
+            origin:
+              $ref: "#/components/schemas/FeeOrigin"
           required:
             - factor
       required:

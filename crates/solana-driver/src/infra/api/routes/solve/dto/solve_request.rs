@@ -174,21 +174,10 @@ pub struct Quote {
 }
 
 impl FeePolicy {
-    fn origin(&self) -> Origin {
-        match self {
-            Self::Surplus { origin, .. }
-            | Self::PriceImprovement { origin, .. }
-            | Self::Volume { origin, .. } => *origin,
-        }
-    }
-
     /// The domain policy, refused when a factor lies outside `[0, 1)`: a
-    /// fee at or past the whole fill, or a negative one, is no fee. Partner
-    /// fees are refused because the domain only models protocol fees.
+    /// fee at or past the whole fill, or a negative one, is no fee. The
+    /// origin is dropped: protocol and partner fees take the same math.
     fn into_domain(self) -> Result<protocol_fee::FeePolicy, Error> {
-        if self.origin() == Origin::Partner {
-            return Err(Error::PartnerFeeUnsupported);
-        }
         let factor = |factor: f64| {
             (0.0..1.0)
                 .contains(&factor)
@@ -258,8 +247,6 @@ pub enum Error {
     InvalidCreation,
     #[error("a fee policy factor is outside [0, 1)")]
     InvalidFeePolicy,
-    #[error("partner fees are not supported on Solana")]
-    PartnerFeeUnsupported,
 }
 
 impl From<domain::auction::InvalidAuctionId> for Error {
@@ -398,6 +385,7 @@ mod tests {
         let request = request_with_policies(serde_json::json!([
             {"volume": {"factor": 0.001}},
             {"volume": {"factor": 0.002, "origin": "protocol"}},
+            {"volume": {"factor": 0.003, "origin": "partner"}},
         ]));
         let auction = request.into_domain().unwrap();
         assert_eq!(
@@ -405,19 +393,9 @@ mod tests {
             vec![
                 protocol_fee::FeePolicy::Volume { factor: 0.001 },
                 protocol_fee::FeePolicy::Volume { factor: 0.002 },
+                protocol_fee::FeePolicy::Volume { factor: 0.003 },
             ]
         );
-    }
-
-    #[test]
-    fn partner_fees_are_rejected() {
-        let request = request_with_policies(serde_json::json!([
-            {"volume": {"factor": 0.001, "origin": "partner"}},
-        ]));
-        assert!(matches!(
-            request.into_domain(),
-            Err(Error::PartnerFeeUnsupported)
-        ));
     }
 
     #[test]
