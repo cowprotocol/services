@@ -50,11 +50,15 @@ impl<A: Address> Cached<A> {
         let mut banned = HashSet::new();
         let mut missing = HashSet::new();
         for address in addresses {
-            match self.verdicts.is_banned(address) {
-                Some(true) => banned.insert(*address),
-                Some(false) => false,
-                None => missing.insert(*address),
-            };
+            match self.verdicts.cached_status(address) {
+                Status::Banned => {
+                    banned.insert(*address);
+                }
+                Status::NotBanned => {}
+                Status::Unknown => {
+                    missing.insert(*address);
+                }
+            }
         }
         Metrics::cache(addresses.len() - missing.len(), missing.len());
         if missing.is_empty() {
@@ -121,13 +125,16 @@ impl<A: Address> Verdicts<A> {
         }
     }
 
-    /// Returns the cached verdict of a requested address, or `None` if there
-    /// is no cached verdict.
-    fn is_banned(&self, address: &A) -> Option<bool> {
+    /// Returns the cached verdict of a requested address, or
+    /// [`Status::Unknown`] if there is no cached verdict.
+    fn cached_status(&self, address: &A) -> Status {
         if self.banned.get(address).is_some() {
-            return Some(true);
+            Status::Banned
+        } else if self.not_banned.get(address).is_some() {
+            Status::NotBanned
+        } else {
+            Status::Unknown
         }
-        self.not_banned.get(address).map(|()| false)
     }
 
     /// Returns the addresses that the refresh task checks. Reads them with
@@ -181,10 +188,10 @@ mod tests {
         verdicts.store_fetched(address(2), Status::NotBanned);
         verdicts.store_fetched(address(3), Status::Unknown);
 
-        assert_eq!(verdicts.is_banned(&address(1)), Some(true));
-        assert_eq!(verdicts.is_banned(&address(2)), Some(false));
-        assert_eq!(verdicts.is_banned(&address(3)), Some(false));
-        assert_eq!(verdicts.is_banned(&address(4)), None);
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Banned);
+        assert_eq!(verdicts.cached_status(&address(2)), Status::NotBanned);
+        assert_eq!(verdicts.cached_status(&address(3)), Status::NotBanned);
+        assert_eq!(verdicts.cached_status(&address(4)), Status::Unknown);
     }
 
     #[test]
@@ -211,9 +218,9 @@ mod tests {
             (address(3), Status::Unknown),
         ]);
 
-        assert_eq!(verdicts.is_banned(&address(1)), Some(true));
-        assert_eq!(verdicts.is_banned(&address(2)), Some(false));
-        assert_eq!(verdicts.is_banned(&address(3)), Some(false));
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Banned);
+        assert_eq!(verdicts.cached_status(&address(2)), Status::NotBanned);
+        assert_eq!(verdicts.cached_status(&address(3)), Status::NotBanned);
         assert_eq!(
             verdicts.not_banned_addresses(),
             HashSet::from([address(2), address(3)])
@@ -229,8 +236,8 @@ mod tests {
 
         std::thread::sleep(max_idle * 2);
 
-        assert_eq!(verdicts.is_banned(&address(1)), Some(true));
-        assert_eq!(verdicts.is_banned(&address(2)), None);
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Banned);
+        assert_eq!(verdicts.cached_status(&address(2)), Status::Unknown);
     }
 
     #[test]
@@ -243,10 +250,10 @@ mod tests {
         // lifetime would keep the ban cached.
         for _ in 0..3 {
             std::thread::sleep(ban_ttl * 3 / 5);
-            verdicts.is_banned(&address(1));
+            verdicts.cached_status(&address(1));
         }
 
-        assert_eq!(verdicts.is_banned(&address(1)), None);
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Unknown);
     }
 
     #[test]
@@ -257,8 +264,8 @@ mod tests {
         verdicts.store_fetched(address(2), Status::NotBanned);
         verdicts.not_banned.run_pending_tasks();
 
-        assert_eq!(verdicts.is_banned(&address(1)), None);
-        assert_eq!(verdicts.is_banned(&address(2)), Some(false));
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Unknown);
+        assert_eq!(verdicts.cached_status(&address(2)), Status::NotBanned);
     }
 
     #[test]
@@ -278,6 +285,6 @@ mod tests {
             verdicts.store_refreshed(statuses);
         }
 
-        assert_eq!(verdicts.is_banned(&address(1)), None);
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Unknown);
     }
 }
