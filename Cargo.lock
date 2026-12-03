@@ -1584,6 +1584,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "banned-users",
  "bigdecimal",
  "chain-types",
  "chrono",
@@ -2734,6 +2735,7 @@ dependencies = [
  "alloy-primitives",
  "serde",
  "serde_json",
+ "strum",
 ]
 
 [[package]]
@@ -2945,6 +2947,7 @@ dependencies = [
  "chrono",
  "configs",
  "humantime-serde",
+ "observe",
  "rate-limit",
  "s3",
  "serde",
@@ -4984,6 +4987,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "cel",
+ "chain",
  "chrono",
  "const-hex",
  "model",
@@ -4995,7 +4999,6 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "toml",
- "tracing",
 ]
 
 [[package]]
@@ -6891,6 +6894,7 @@ dependencies = [
  "prometheus",
  "prometheus-client",
  "prometheus-metric-storage",
+ "reqwest 0.13.4",
  "scopeguard",
  "serde",
  "serde_json",
@@ -10301,6 +10305,7 @@ dependencies = [
  "app-data",
  "async-trait",
  "axum",
+ "banned-users",
  "base64 0.22.1",
  "bigdecimal",
  "bincode",
@@ -10315,6 +10320,7 @@ dependencies = [
  "database",
  "futures",
  "humantime-serde",
+ "leader-lock",
  "moka",
  "observe",
  "prometheus",

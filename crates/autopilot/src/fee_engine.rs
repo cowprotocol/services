@@ -9,10 +9,12 @@ use {
         },
     },
     alloy::primitives::Address,
+    chain::Chain,
     chrono::{DateTime, Utc},
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
-    fee_engine::{Evaluation, Fee, RuleSet},
+    fee_engine::{Evaluation, Fee, Match, RuleSet, Skipped},
     shared::fee_engine::load_host_rules,
+    std::collections::BTreeMap,
 };
 
 /// The list the autopilot sets to the configured surplus capturing JIT order
@@ -28,17 +30,19 @@ pub struct FeeEngineFees {
 }
 
 impl FeeEngineFees {
-    /// Loads the rules of `[fee-engine]`, with the lists `wrapped_native` and
-    /// `jit_owners` added, which the section may not set.
+    /// Loads the rules of `[fee-engine]` for `chain`, with the lists
+    /// `wrapped_native` and `jit_owners` added, which the section may not set.
     /// `canonical_batches` tells whether the autopilot runs canonical batches.
     pub fn new(
         config: &FeeEngineConfig,
+        chain: Chain,
         native_token: Address,
         surplus_capturing_jit_order_owners: &[Address],
         canonical_batches: bool,
     ) -> anyhow::Result<Self> {
         let rules = load_host_rules(
             config,
+            chain,
             native_token,
             &[(JIT_OWNERS, surplus_capturing_jit_order_owners)],
         )?;
@@ -77,34 +81,57 @@ impl FeeEngineFees {
             in_market,
             canonical_batches: self.canonical_batches,
         });
-        evaluation.warn_skipped();
+        evaluation.count_skipped();
         evaluation
     }
 
-    /// The fee policies of an order in an auction, protocol then partner.
+    /// The fee policies of an order in an auction, protocol then partner, and
+    /// the rules that the evaluation skipped.
     pub fn auction_fees(
         &self,
         order: &boundary::Order,
         quote: Option<&domain::Quote>,
         now: DateTime<Utc>,
-    ) -> Vec<PolicyWithOrigin> {
-        fee_engine::time_evaluation(|| {
-            let quote = reference_quote(order, quote);
-            let in_market = !boundary::is_order_outside_market_price(
-                &order.into(),
-                &(&quote).into(),
-                order.data.kind,
-            );
-            policies(&self.evaluate(order, in_market, now), &quote)
-        })
+    ) -> (Vec<PolicyWithOrigin>, Vec<Skipped<'_>>) {
+        let quote = reference_quote(order, quote);
+        let in_market = !boundary::is_order_outside_market_price(
+            &order.into(),
+            &(&quote).into(),
+            order.data.kind,
+        );
+        let Evaluation {
+            matched,
+            skipped,
+            partner_fees,
+        } = self.evaluate(order, in_market, now);
+        (policies(&matched, &partner_fees, &quote), skipped)
     }
+}
+
+/// Logs one warning for each rule and error, with the number of skips.
+pub fn warn_skipped_rules<'r>(skipped: impl IntoIterator<Item = Skipped<'r>>) {
+    for (skipped, count) in group_skipped(skipped) {
+        tracing::warn!(count, skipped, "fee engine skipped a rule");
+    }
+}
+
+/// The number of skips for each rule and error.
+fn group_skipped<'r>(skipped: impl IntoIterator<Item = Skipped<'r>>) -> BTreeMap<String, u64> {
+    let mut groups = BTreeMap::new();
+    for skipped in skipped {
+        *groups.entry(skipped.to_string()).or_default() += 1;
+    }
+    groups
 }
 
 /// The fees of the first rule that matched, the one the engine charges, then
 /// the partner fees. `quote` is the reference of price improvement fees.
-fn policies(evaluation: &Evaluation, quote: &domain::Quote) -> Vec<PolicyWithOrigin> {
-    let protocol = evaluation
-        .matched
+fn policies(
+    matched: &[Match],
+    partner_fees: &[Fee],
+    quote: &domain::Quote,
+) -> Vec<PolicyWithOrigin> {
+    let protocol = matched
         .first()
         .map(|matched| matched.fees.as_slice())
         .unwrap_or_default();
@@ -117,7 +144,7 @@ fn policies(evaluation: &Evaluation, quote: &domain::Quote) -> Vec<PolicyWithOri
             .collect::<Vec<_>>()
     };
     let mut policies = with_origin(protocol, Origin::Protocol);
-    policies.extend(with_origin(&evaluation.partner_fees, Origin::Partner));
+    policies.extend(with_origin(partner_fees, Origin::Partner));
     policies
 }
 
@@ -204,7 +231,14 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
     }
 
     fn engine() -> FeeEngineFees {
-        FeeEngineFees::new(&toml::from_str(RULES).unwrap(), WETH, &[JIT_OWNER], false).unwrap()
+        FeeEngineFees::new(
+            &toml::from_str(RULES).unwrap(),
+            Chain::Mainnet,
+            WETH,
+            &[JIT_OWNER],
+            false,
+        )
+        .unwrap()
     }
 
     /// Sells 1000 `sell_token` for 900 `buy_token` or more.
@@ -274,7 +308,7 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
     fn the_quote_decides_between_price_improvement_and_surplus() {
         let engine = engine();
         let order = order(USDC, WETH, None);
-        let fees = |quote: Option<&domain::Quote>| engine.auction_fees(&order, quote, Utc::now());
+        let fees = |quote: Option<&domain::Quote>| engine.auction_fees(&order, quote, Utc::now()).0;
         // The order is inside the market price of the first quote only.
         let (inside, outside) = (quote(2000), quote(500));
         assert_eq!(
@@ -291,7 +325,11 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
     #[test]
     fn the_first_rule_that_matches_decides_the_volume_fee() {
         let engine = engine();
-        let fees = |sell, buy| engine.auction_fees(&order(sell, buy, None), None, Utc::now());
+        let fees = |sell, buy| {
+            engine
+                .auction_fees(&order(sell, buy, None), None, Utc::now())
+                .0
+        };
         let bucket = [surplus(), volume(0.00003, Origin::Protocol)];
         assert_eq!(fees(USDC, USDT), bucket);
         assert_eq!(fees(WETH, STETH), bucket);
@@ -309,7 +347,7 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
         let order = order(USDC, WETH, Some(VOLUME_PARTNER_FEES));
         let quote = quote(2000);
         assert_eq!(
-            engine().auction_fees(&order, Some(&quote), Utc::now()),
+            engine().auction_fees(&order, Some(&quote), Utc::now()).0,
             [
                 price_improvement(&quote),
                 volume(0.0002, Origin::Protocol),
@@ -325,7 +363,9 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
         let engine = engine();
         for document in [None, Some("{}"), Some("not a document")] {
             assert_eq!(
-                engine.auction_fees(&order(USDC, WETH, document), None, Utc::now()),
+                engine
+                    .auction_fees(&order(USDC, WETH, document), None, Utc::now())
+                    .0,
                 [surplus(), volume(0.0002, Origin::Protocol)],
                 "{document:?}"
             );
@@ -349,25 +389,37 @@ fee = "volume(2)"
 "#,
         )
         .unwrap();
-        let engine = FeeEngineFees::new(&config, WETH, &[], false).unwrap();
-        assert_eq!(
-            engine.auction_fees(&order(USDC, WETH, None), None, Utc::now()),
-            [volume(0.0002, Origin::Protocol)]
-        );
+        let engine = FeeEngineFees::new(&config, Chain::Mainnet, WETH, &[], false).unwrap();
+        let mut skipped = Vec::new();
+        for _ in 0..2 {
+            let (fees, skips) = engine.auction_fees(&order(USDC, WETH, None), None, Utc::now());
+            assert_eq!(fees, [volume(0.0002, Origin::Protocol)]);
+            skipped.extend(skips);
+        }
+        // The two skips of the same rule and error are one group.
+        let groups: Vec<_> = group_skipped(skipped).into_iter().collect();
+        assert!(matches!(&groups[..], [(rule, 2)] if rule.starts_with("rule `x`")));
     }
 
     #[test]
     fn no_rules_charge_no_fee() {
-        let engine = FeeEngineFees::new(&FeeEngineConfig::default(), WETH, &[], false).unwrap();
+        let engine = FeeEngineFees::new(
+            &FeeEngineConfig::default(),
+            Chain::Mainnet,
+            WETH,
+            &[],
+            false,
+        )
+        .unwrap();
         let order = order(USDC, WETH, Some(VOLUME_PARTNER_FEES));
-        assert_eq!(engine.auction_fees(&order, None, Utc::now()), []);
+        assert_eq!(engine.auction_fees(&order, None, Utc::now()).0, []);
     }
 
     #[test]
     fn rules_must_load() {
         let broken =
             toml::from_str("[[rule]]\nname = 'x'\nwhen = 'true'\nfee = 'volume('\n").unwrap();
-        assert!(FeeEngineFees::new(&broken, WETH, &[], false).is_err());
+        assert!(FeeEngineFees::new(&broken, Chain::Mainnet, WETH, &[], false).is_err());
     }
 
     #[test]
@@ -375,7 +427,7 @@ fee = "volume(2)"
         let mut order = order(USDC, WETH, Some(VOLUME_PARTNER_FEES));
         order.metadata.owner = JIT_OWNER;
         assert_eq!(
-            engine().auction_fees(&order, None, Utc::now()),
+            engine().auction_fees(&order, None, Utc::now()).0,
             [
                 volume(0.04, Origin::Partner),
                 volume(0.009615384615384616, Origin::Partner),
@@ -389,9 +441,16 @@ fee = "volume(2)"
         order.metadata.wait_for_cow = true;
         let fees = |canonical_batches| {
             let config = toml::from_str(RULES).unwrap();
-            FeeEngineFees::new(&config, WETH, &[JIT_OWNER], canonical_batches)
-                .unwrap()
-                .auction_fees(&order, None, Utc::now())
+            FeeEngineFees::new(
+                &config,
+                Chain::Mainnet,
+                WETH,
+                &[JIT_OWNER],
+                canonical_batches,
+            )
+            .unwrap()
+            .auction_fees(&order, None, Utc::now())
+            .0
         };
         assert_eq!(
             fees(true),

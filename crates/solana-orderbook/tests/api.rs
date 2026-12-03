@@ -9,7 +9,7 @@ use {
         solana::{OrderEventLabel, OrderKind},
     },
     solana_orderbook::infra::{
-        api::Api,
+        api::{Api, BannedUsers},
         db,
         prices::NativePrices,
         quoter::Quoter,
@@ -22,7 +22,7 @@ use {
         transfer_fee::TransferFeeConfig,
     },
     sqlx::PgPool,
-    std::{net::SocketAddr, num::NonZero, time::Duration},
+    std::{net::SocketAddr, num::NonZero, sync::Arc, time::Duration},
     tokio_util::sync::CancellationToken,
 };
 
@@ -41,6 +41,8 @@ async fn mock_api() -> Api {
         sponsoring: None,
         verifier: None,
         app_data_size_limit: 8192,
+        banned_users: Arc::new(BannedUsers::none()),
+        on_chain_quote_interval: None,
     }
 }
 
@@ -2334,6 +2336,196 @@ async fn post_order_response(
         .unwrap();
     let status = response.status();
     (status, response.json().await.unwrap())
+}
+
+/// A banned account gets no quote and no sponsored placement, as the owner
+/// and as the receiver. The check runs before any database access.
+#[tokio::test]
+async fn banned_accounts_are_refused() {
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let banned = solana_sdk::signer::keypair::Keypair::new();
+    let api = Api {
+        sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
+            funder,
+            settlement_program: program_id(),
+            rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(true, classic_mints())),
+            max_priority_fee_lamports: 100_000,
+            mints: Default::default(),
+            blockhash_catch_up: Duration::ZERO,
+        }),
+        banned_users: Arc::new(BannedUsers::from_set([banned.pubkey()].into())),
+        ..mock_api().await
+    };
+    let (listener, addr) = api.bind().await.unwrap();
+    let shutdown = CancellationToken::new();
+    tokio::spawn(async move { api.serve(listener, shutdown).await.unwrap() });
+    let forbidden = (reqwest::StatusCode::FORBIDDEN, "Forbidden".to_owned());
+
+    let mut banned_from = quote_body(serde_json::json!({"validFor": 1800}));
+    banned_from["from"] = serde_json::json!(banned.pubkey().to_string());
+    assert_eq!(post_quote(addr, banned_from).await, forbidden);
+    let mut banned_receiver = quote_body(serde_json::json!({"validFor": 1800}));
+    banned_receiver["receiver"] = serde_json::json!(banned.pubkey().to_string());
+    assert_eq!(post_quote(addr, banned_receiver).await, forbidden);
+
+    let banned_owner = sponsored_creation_tx(funder, &banned, true);
+    assert_eq!(post_order(addr, banned_owner).await, forbidden);
+    let banned_receiver = serde_json::json!({
+        "partiallySignedTx": sponsored_creation_tx(funder, &owner, true),
+        "receiver": banned.pubkey().to_string(),
+    });
+    assert_eq!(post_order_body(addr, banned_receiver).await, forbidden);
+}
+
+/// A quote is refused when its `receiver` is a token account of a banned
+/// wallet. The token account of a wallet that is not banned passes the check.
+#[tokio::test]
+async fn quotes_into_token_accounts_of_banned_wallets_are_refused() {
+    let banned = solana_sdk::pubkey::Pubkey::new_unique();
+    let allowed = solana_sdk::pubkey::Pubkey::new_unique();
+    let mint = solana_sdk::pubkey::Pubkey::new_unique();
+    for (wallet, refused) in [(banned, true), (allowed, false)] {
+        let accounts =
+            solana_testlib::multiple_accounts_json([solana_testlib::token_account_json(
+                &mint, &wallet,
+            )]);
+        let api = Api {
+            sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
+                funder: solana_sdk::pubkey::Pubkey::new_unique(),
+                settlement_program: program_id(),
+                rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(true, accounts)),
+                max_priority_fee_lamports: 100_000,
+                mints: Default::default(),
+                blockhash_catch_up: Duration::ZERO,
+            }),
+            banned_users: Arc::new(BannedUsers::from_set([banned].into())),
+            ..mock_api().await
+        };
+        let (listener, addr) = api.bind().await.unwrap();
+        let shutdown = CancellationToken::new();
+        tokio::spawn(async move { api.serve(listener, shutdown).await.unwrap() });
+        let mut body = quote_body(serde_json::json!({"validFor": 1800}));
+        body["receiver"] = serde_json::json!(solana_sdk::pubkey::Pubkey::new_unique().to_string());
+        let (status, _) = post_quote(addr, body).await;
+        assert_eq!(
+            status == reqwest::StatusCode::FORBIDDEN,
+            refused,
+            "{wallet}"
+        );
+    }
+}
+
+/// A placement is refused when a banned wallet gets the payout, also when
+/// the owner and the receiver are not banned: a banned wallet owns the
+/// existing buy token account, the buy token account itself is banned, or a
+/// native SOL buy pays a banned wallet. The same accounts of a wallet that is
+/// not banned pass the account checks.
+#[tokio::test]
+async fn banned_payout_wallets_are_refused() {
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let banned = solana_sdk::pubkey::Pubkey::new_unique();
+    let allowed = solana_sdk::pubkey::Pubkey::new_unique();
+    let forbidden = (reqwest::StatusCode::FORBIDDEN, "Forbidden".to_owned());
+    let passed = (
+        reqwest::StatusCode::BAD_REQUEST,
+        PASSED_ACCOUNT_CHECKS.to_owned(),
+    );
+
+    let token_buy = sponsored_intent(owner.pubkey(), false);
+    let mint = buy_mint(&token_buy);
+    let mut foreign_account = token_buy.clone();
+    foreign_account.buy = cow_settlement_interface::data::intent::Asset::TokenProgram(
+        cow_settlement_interface::data::intent::TokenAsset {
+            mint,
+            token_account: solana_sdk::pubkey::Pubkey::new_unique(),
+        },
+    );
+    let mut banned_account = foreign_account.clone();
+    banned_account.buy = cow_settlement_interface::data::intent::Asset::TokenProgram(
+        cow_settlement_interface::data::intent::TokenAsset {
+            mint,
+            token_account: banned,
+        },
+    );
+    // The lookup reads the sell mint, the buy mint, the Clock sysvar, then
+    // the buy token account.
+    let token_lookup = |wallet| {
+        let mint = solana_testlib::account_json(&mint_account(spl_token_interface::ID));
+        solana_testlib::multiple_accounts_json([
+            mint.clone(),
+            mint,
+            serde_json::Value::Null,
+            solana_testlib::token_account_json(&buy_mint(&token_buy), &wallet),
+        ])
+    };
+    let native_buy = |wallet| {
+        let mut intent = native_buy_intent(owner.pubkey(), 1_000_000_000);
+        intent.buy = cow_settlement_interface::data::intent::Asset::Native(wallet);
+        intent
+    };
+    // The lookup reads the sell mint, the Clock sysvar, then the wallet.
+    let native_lookup = accounts_response(&[
+        Some(mint_account(spl_token_interface::ID)),
+        None,
+        Some(solana_sdk::account::Account {
+            lamports: 2_039_280,
+            owner: solana_system_interface::program::ID,
+            ..Default::default()
+        }),
+    ]);
+
+    for (name, intent, accounts, expected) in [
+        (
+            "token account of a banned wallet",
+            foreign_account.clone(),
+            token_lookup(banned),
+            &forbidden,
+        ),
+        (
+            "banned token account of a wallet that is not banned",
+            banned_account,
+            token_lookup(allowed),
+            &forbidden,
+        ),
+        (
+            "token account of a wallet that is not banned",
+            foreign_account,
+            token_lookup(allowed),
+            &passed,
+        ),
+        (
+            "native SOL buy into a banned wallet",
+            native_buy(banned),
+            native_lookup.clone(),
+            &forbidden,
+        ),
+        (
+            "native SOL buy into a wallet that is not banned",
+            native_buy(allowed),
+            native_lookup.clone(),
+            &passed,
+        ),
+    ] {
+        let api = Api {
+            sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
+                funder,
+                settlement_program: program_id(),
+                rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(false, accounts)),
+                max_priority_fee_lamports: 100_000,
+                mints: Default::default(),
+                blockhash_catch_up: Duration::ZERO,
+            }),
+            banned_users: Arc::new(BannedUsers::from_set([banned].into())),
+            ..mock_api().await
+        };
+        let (listener, addr) = api.bind().await.unwrap();
+        let shutdown = CancellationToken::new();
+        tokio::spawn(async move { api.serve(listener, shutdown).await.unwrap() });
+        let transaction = creation_tx(funder, &owner, &intent, vec![], true);
+        assert_eq!(&post_order(addr, transaction).await, expected, "{name}");
+    }
 }
 
 /// Placement validation runs before any database access: every rejection
@@ -4656,4 +4848,453 @@ async fn solana_db_app_data_round_trips() {
     .await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
     assert_eq!(json["errorType"], "AppDataMismatch");
+}
+
+/// A server that decides the quotes of orders created on chain, asking
+/// `quoter` for the fresh ones. It has no sponsoring.
+async fn spawn_on_chain_quoting_server(pool: PgPool, quoter: Quoter) {
+    let api = Api {
+        pool,
+        quoter,
+        on_chain_quote_interval: Some(Duration::from_millis(20)),
+        ..mock_api().await
+    };
+    let (listener, _) = api.bind().await.unwrap();
+    let shutdown = CancellationToken::new();
+    tokio::spawn(async move { api.serve(listener, shutdown).await.unwrap() });
+}
+
+/// A quoter whose only driver has no route.
+async fn routeless_quoter() -> Quoter {
+    let driver = spawn_routeless_driver().await;
+    Quoter::new(
+        vec![format!("http://{driver}/").parse().unwrap()],
+        Duration::from_secs(1),
+    )
+}
+
+/// Empty the order and quote tables.
+async fn wipe_orders_and_quotes(pool: &PgPool) {
+    sqlx::query(
+        "TRUNCATE solana.order_pda, solana.orders, solana.order_quotes, solana.order_events, \
+         solana.quotes CASCADE",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The mints of the orders [`insert_on_chain_order`] stores.
+const ON_CHAIN_SELL_TOKEN: [u8; 32] = [0x66; 32];
+const ON_CHAIN_BUY_TOKEN: [u8; 32] = [0x55; 32];
+
+/// Store a sell order as the indexer stores one created on chain: `age` old
+/// and waiting for its quote decision.
+async fn insert_on_chain_order(
+    pool: &PgPool,
+    uid: [u8; 32],
+    sell_amount: u64,
+    buy_amount: u64,
+    valid_to: u32,
+    age: Duration,
+) {
+    sqlx::query(
+        r#"
+INSERT INTO solana.orders (uid, owner, sell_token, buy_token, sell_token_account,
+    buy_token_account, sell_amount, buy_amount, valid_to, kind,
+    partially_fillable, app_data, creation_timestamp, order_pda, quote_pending)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'sell'::solana.OrderKind, false, $10,
+        now() - make_interval(secs => $11), $1, true)
+        "#,
+    )
+    .bind(ByteArray(uid))
+    .bind(ByteArray([0xAA; 32]))
+    .bind(ByteArray(ON_CHAIN_SELL_TOKEN))
+    .bind(ByteArray(ON_CHAIN_BUY_TOKEN))
+    .bind(ByteArray([0x33; 32]))
+    .bind(ByteArray([0x22; 32]))
+    .bind(sqlx::types::BigDecimal::from(sell_amount))
+    .bind(sqlx::types::BigDecimal::from(buy_amount))
+    .bind(i64::from(valid_to))
+    .bind(ByteArray([0; 32]))
+    .bind(age.as_secs_f64())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Record that the creation transaction of the order named `quote_id` in its
+/// memo.
+async fn name_quote_in_memo(pool: &PgPool, uid: [u8; 32], quote_id: i64) {
+    sqlx::query(
+        "INSERT INTO solana.order_pda (order_uid, created_by, quote_id) VALUES ($1, $2, $3)",
+    )
+    .bind(ByteArray(uid))
+    .bind(ByteArray([0xAA; 32]))
+    .bind(quote_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A stored quote selling `sell_amount` of the on-chain orders' pair, valid
+/// for `seconds` from now, already expired when negative.
+fn on_chain_pair_quote(sell_amount: u64, buy_amount: u64, seconds: i64) -> db::Quote {
+    db::Quote {
+        sell_token: ByteArray(ON_CHAIN_SELL_TOKEN),
+        buy_token: ByteArray(ON_CHAIN_BUY_TOKEN),
+        sell_amount,
+        buy_amount,
+        network_fee: 0,
+        sell_token_price: 1_000_000_000_000_000,
+        buy_token_price: 1_000_000_000_000_000,
+        kind: OrderKind::Sell,
+        solver: ByteArray([0xDD; 32]),
+        verified: false,
+        expiration: chrono::Utc::now() + chrono::Duration::seconds(seconds),
+    }
+}
+
+/// Wait for the order's quote decision and answer the id of the quote it
+/// was linked to, `None` when it was decided without one.
+async fn quote_decision(pool: &PgPool, uid: [u8; 32]) -> Option<i64> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending: bool =
+                sqlx::query_scalar("SELECT quote_pending FROM solana.orders WHERE uid = $1")
+                    .bind(ByteArray(uid))
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if !pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("quote decided before the timeout");
+    sqlx::query_scalar("SELECT quote_id FROM solana.order_quotes WHERE order_uid = $1")
+        .bind(ByteArray(uid))
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .map(|id: Option<i64>| id.expect("a linked quote keeps its id"))
+}
+
+/// An order created on chain is linked to the best stored quote of its pair,
+/// side and amount, by an orderbook without sponsoring too.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_links_the_best_stored_quote() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    db::save_quote(&pool, &on_chain_pair_quote(1_000, 2_100, 60))
+        .await
+        .unwrap();
+    let best = db::save_quote(&pool, &on_chain_pair_quote(1_000, 2_500, 60))
+        .await
+        .unwrap();
+    db::save_quote(&pool, &on_chain_pair_quote(999, 9_000, 60))
+        .await
+        .unwrap();
+    let uid = [0x11; 32];
+    insert_on_chain_order(&pool, uid, 1_000, 2_000, u32::MAX, Duration::from_secs(1)).await;
+
+    spawn_on_chain_quoting_server(pool.clone(), routeless_quoter().await).await;
+
+    assert_eq!(quote_decision(&pool, uid).await, Some(best));
+    let (buy_amount, verified): (String, bool) =
+        sqlx::query_as("SELECT buy_amount::text, verified FROM solana.order_quotes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((buy_amount.as_str(), verified), ("2500", false));
+}
+
+/// A stored quote counts for an order created on chain when it was live as
+/// the indexer stored the order, however late the orderbook gets to it. One
+/// that had expired by then does not.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_takes_stored_quotes_as_of_its_creation() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    // Expired 5 s ago: live for the order stored 30 s ago.
+    let live_then = db::save_quote(&pool, &on_chain_pair_quote(1_000, 2_500, -5))
+        .await
+        .unwrap();
+    let early = [0x11; 32];
+    insert_on_chain_order(
+        &pool,
+        early,
+        1_000,
+        2_000,
+        u32::MAX,
+        Duration::from_secs(30),
+    )
+    .await;
+    // Expired 10 s ago: dead for the order stored 5 s ago.
+    db::save_quote(&pool, &on_chain_pair_quote(2_000, 5_000, -10))
+        .await
+        .unwrap();
+    let late = [0x12; 32];
+    insert_on_chain_order(&pool, late, 2_000, 4_000, u32::MAX, Duration::from_secs(5)).await;
+
+    spawn_on_chain_quoting_server(pool.clone(), routeless_quoter().await).await;
+
+    assert_eq!(quote_decision(&pool, early).await, Some(live_then));
+    assert_eq!(quote_decision(&pool, late).await, None);
+}
+
+/// An order created on chain that no stored quote matches is quoted afresh,
+/// and the fresh quote is stored and linked.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_links_a_fresh_quote() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    let solver = solana_sdk::pubkey::Pubkey::new_unique();
+    let driver = spawn_mock_driver(serde_json::json!({
+        "sellAmount": "10000000",
+        "buyAmount": "3461207",
+        "solver": solver.to_string(),
+        "networkFee": "6400",
+    }))
+    .await;
+    let quoter = Quoter::new(
+        vec![format!("http://{driver}/").parse().unwrap()],
+        Duration::from_secs(1),
+    );
+    let uid = [0x11; 32];
+    insert_on_chain_order(
+        &pool,
+        uid,
+        10_000_000,
+        1_000_000,
+        u32::MAX,
+        Duration::from_secs(1),
+    )
+    .await;
+
+    spawn_on_chain_quoting_server(pool.clone(), quoter).await;
+
+    let linked = quote_decision(&pool, uid).await;
+    let stored: (i64, String, Vec<u8>) =
+        sqlx::query_as("SELECT id, buy_amount::text, solver FROM solana.quotes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(linked, Some(stored.0));
+    assert_eq!(stored.1, "3461207");
+    assert_eq!(stored.2, solver.to_bytes().to_vec());
+}
+
+/// An order created on chain that no driver routes is decided without a
+/// quote.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_without_a_route_is_decided_unquoted() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    let uid = [0x11; 32];
+    insert_on_chain_order(&pool, uid, 1_000, 2_000, u32::MAX, Duration::from_secs(1)).await;
+
+    spawn_on_chain_quoting_server(pool.clone(), routeless_quoter().await).await;
+
+    assert_eq!(quote_decision(&pool, uid).await, None);
+}
+
+/// An order created on chain whose quote fails is decided without a quote
+/// all the same: it exists and cannot be refused.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_is_decided_when_its_quote_fails() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    let uid = [0x11; 32];
+    insert_on_chain_order(&pool, uid, 1_000, 2_000, u32::MAX, Duration::from_secs(1)).await;
+
+    spawn_on_chain_quoting_server(pool.clone(), dead_quoter()).await;
+
+    assert_eq!(quote_decision(&pool, uid).await, None);
+}
+
+/// An order created on chain is quoted once, however many polls pass while
+/// its quote is on the way.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_is_quoted_once_while_its_quote_is_slow() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    let driver = spawn_mock_driver_after(
+        Duration::from_millis(300),
+        serde_json::json!({
+            "sellAmount": "10000000",
+            "buyAmount": "3461207",
+            "solver": solana_sdk::pubkey::Pubkey::new_unique().to_string(),
+            "networkFee": "6400",
+        }),
+    )
+    .await;
+    let quoter = Quoter::new(
+        vec![format!("http://{driver}/").parse().unwrap()],
+        Duration::from_secs(1),
+    );
+    let uid = [0x11; 32];
+    insert_on_chain_order(
+        &pool,
+        uid,
+        10_000_000,
+        1_000_000,
+        u32::MAX,
+        Duration::from_secs(1),
+    )
+    .await;
+
+    spawn_on_chain_quoting_server(pool.clone(), quoter).await;
+
+    assert!(quote_decision(&pool, uid).await.is_some());
+    // Long enough for a quote started by a later poll to be stored too.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let quotes: i64 = sqlx::query_scalar("SELECT count(*) FROM solana.quotes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(quotes, 1);
+}
+
+/// Several orderbooks on one database quote an order created on chain once:
+/// the one holding the leader lock quotes, the others stand by.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_is_quoted_by_one_of_several_orderbooks() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    let driver = spawn_mock_driver_after(
+        Duration::from_millis(300),
+        serde_json::json!({
+            "sellAmount": "10000000",
+            "buyAmount": "3461207",
+            "solver": solana_sdk::pubkey::Pubkey::new_unique().to_string(),
+            "networkFee": "6400",
+        }),
+    )
+    .await;
+    let quoter = || {
+        Quoter::new(
+            vec![format!("http://{driver}/").parse().unwrap()],
+            Duration::from_secs(1),
+        )
+    };
+    let uid = [0x11; 32];
+    insert_on_chain_order(
+        &pool,
+        uid,
+        10_000_000,
+        1_000_000,
+        u32::MAX,
+        Duration::from_secs(1),
+    )
+    .await;
+
+    spawn_on_chain_quoting_server(pool.clone(), quoter()).await;
+    spawn_on_chain_quoting_server(pool.clone(), quoter()).await;
+
+    assert!(quote_decision(&pool, uid).await.is_some());
+    // Long enough for the quote of a second orderbook to be stored too.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let quotes: i64 = sqlx::query_scalar("SELECT count(*) FROM solana.quotes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(quotes, 1);
+}
+
+/// An expired order created on chain is not quoted: it stays as it is while
+/// a live one stored after it is decided.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_expired_on_chain_order_is_not_quoted() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    let expired = [0x11; 32];
+    insert_on_chain_order(&pool, expired, 1_000, 2_000, 500, Duration::from_secs(2)).await;
+    let live = [0x12; 32];
+    insert_on_chain_order(&pool, live, 1_000, 2_000, u32::MAX, Duration::from_secs(1)).await;
+
+    spawn_on_chain_quoting_server(pool.clone(), routeless_quoter().await).await;
+
+    assert_eq!(quote_decision(&pool, live).await, None);
+    let pending: bool =
+        sqlx::query_scalar("SELECT quote_pending FROM solana.orders WHERE uid = $1")
+            .bind(ByteArray(expired))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(pending);
+}
+
+/// An order created on chain is linked to the quote its creation memo names,
+/// whatever better stored quote matches it.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_links_the_quote_its_memo_names() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    let named = db::save_quote(&pool, &on_chain_pair_quote(1_000, 2_100, 60))
+        .await
+        .unwrap();
+    db::save_quote(&pool, &on_chain_pair_quote(1_000, 2_500, 60))
+        .await
+        .unwrap();
+    let uid = [0x11; 32];
+    insert_on_chain_order(&pool, uid, 1_000, 2_000, u32::MAX, Duration::from_secs(1)).await;
+    name_quote_in_memo(&pool, uid, named).await;
+
+    spawn_on_chain_quoting_server(pool.clone(), routeless_quoter().await).await;
+
+    assert_eq!(quote_decision(&pool, uid).await, Some(named));
+}
+
+/// An order created on chain whose memo names a quote of another amount is
+/// quoted afresh. The stored quote matching it is not taken in its place.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_naming_a_mismatched_quote_is_quoted_afresh() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    let mismatched = db::save_quote(&pool, &on_chain_pair_quote(999, 9_000, 60))
+        .await
+        .unwrap();
+    db::save_quote(&pool, &on_chain_pair_quote(1_000, 2_500, 60))
+        .await
+        .unwrap();
+    let uid = [0x11; 32];
+    insert_on_chain_order(&pool, uid, 1_000, 2_000, u32::MAX, Duration::from_secs(1)).await;
+    name_quote_in_memo(&pool, uid, mismatched).await;
+
+    spawn_on_chain_quoting_server(pool.clone(), routeless_quoter().await).await;
+
+    assert_eq!(quote_decision(&pool, uid).await, None);
+}
+
+/// The quote a creation memo names counts when it was live as the indexer
+/// stored the order, like a stored quote the search finds.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_on_chain_order_takes_its_memo_quote_as_of_its_creation() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    wipe_orders_and_quotes(&pool).await;
+    // Expired 5 s ago: live for the order stored 30 s ago.
+    let named = db::save_quote(&pool, &on_chain_pair_quote(1_000, 2_500, -5))
+        .await
+        .unwrap();
+    let uid = [0x11; 32];
+    insert_on_chain_order(&pool, uid, 1_000, 2_000, u32::MAX, Duration::from_secs(30)).await;
+    name_quote_in_memo(&pool, uid, named).await;
+
+    spawn_on_chain_quoting_server(pool.clone(), routeless_quoter().await).await;
+
+    assert_eq!(quote_decision(&pool, uid).await, Some(named));
 }
