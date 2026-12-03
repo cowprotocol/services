@@ -50,12 +50,14 @@ impl<A: Address> Users<A> {
         Self {
             list: HashSet::from_iter(config.addresses),
             remote: config.hermod.map(|hermod| {
-                let (refresh_interval, max_idle) = (hermod.refresh_interval, hermod.max_idle);
+                let (refresh_interval, max_idle, ban_ttl) =
+                    (hermod.refresh_interval, hermod.max_idle, hermod.ban_ttl);
                 Cached::new(
                     Hermod::new(hermod, max_cache_size),
                     max_cache_size,
                     refresh_interval,
                     max_idle,
+                    ban_ttl,
                 )
             }),
         }
