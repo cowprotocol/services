@@ -659,33 +659,27 @@ when = "order.?volume.hasValue() && order.volume >= 100000.0"
 fee = "volume(1)"
 "#;
         let engine = engine_with(rules, None);
-        // The order sells 1000 atoms for 2000 atoms. One USD is 2.5e14 native
-        // atoms, so one sell atom of 3e16 native atoms is 120 USD.
-        let quote = |sell_token_price, usd_token_price| {
-            let mut quote = quote();
-            quote.data.fee_parameters.sell_token_price = sell_token_price;
-            quote.data.usd_token_price = usd_token_price;
-            quote
+        // With ETH at 2,500 USD, one USDC atom (1e-6 USD) is 4e8 wei.
+        let mut quote = quote();
+        quote.data.fee_parameters.sell_token_price = 4e8;
+        quote.data.usd_token_price = Some(4e8);
+        let app_data = validated("{}");
+        let fees = |usdc: u64, quote: &Quote| {
+            let mut order = order(USDC, WETH);
+            order.data.sell_amount = U256::from(usdc * 1_000_000);
+            (
+                engine.quote_volume_fee(&order, quote, &app_data, None),
+                // A fast-path order reads the prices of its quote.
+                engine.fast_path_volume_fees(&order, quote, &app_data),
+            )
         };
-        for (sell_token_price, usd_token_price, large) in [
-            (3e16, Some(2.5e8), true),
-            (2e16, Some(2.5e8), false),
-            (3e16, None, false),
-        ] {
-            let quote = quote(sell_token_price, usd_token_price);
-            let (order, app_data) = (order(USDC, WETH), validated("{}"));
-            assert_eq!(
-                engine.quote_volume_fee(&order, &quote, &app_data, None),
-                large.then(|| factor(0.0001)),
-                "{sell_token_price} {usd_token_price:?}"
-            );
-            // A fast-path order reads the prices of its quote.
-            assert_eq!(
-                engine.fast_path_volume_fees(&order, &quote, &app_data),
-                Vec::from_iter(large.then(|| factor(0.0001))),
-                "{sell_token_price} {usd_token_price:?}"
-            );
-        }
+
+        let large = Some(factor(0.0001));
+        assert_eq!(fees(120_000, &quote), (large, Vec::from_iter(large)));
+        assert_eq!(fees(80_000, &quote), (None, vec![]));
+        // Without the price of USD no order has a volume.
+        quote.data.usd_token_price = None;
+        assert_eq!(fees(120_000, &quote), (None, vec![]));
     }
 
     #[test]

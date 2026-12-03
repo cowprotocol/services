@@ -460,26 +460,23 @@ fee = "volume(1)"
         .unwrap();
         let engine =
             FeeEngineFees::new(&config, USDC_REFERENCE, Chain::Mainnet, WETH, &[], false).unwrap();
-        // The order sells 1000 atoms of USDC.
-        let order = order(USDC, WETH, None);
-        let fees = |sell_token, usd| {
-            let native_prices = NativePrices {
-                sell_token,
-                buy_token: None,
-                usd,
-            };
+        // With ETH at 2,500 USD, one USD is 4e14 wei and one USDC atom
+        // (1e-6 USD) is 4e8 wei.
+        let native_prices = NativePrices {
+            sell_token: Some(4e8),
+            buy_token: None,
+            usd: Some(4e14),
+        };
+        let fees = |usdc: u64| {
+            let mut order = order(USDC, WETH, None);
+            order.data.sell_amount = U256::from(usdc * 1_000_000);
             engine
                 .auction_fees(&order, None, native_prices, Utc::now())
                 .0
         };
 
-        // One USD is 2.5e14 native atoms. At 3e16 native atoms per atom of
-        // USDC the order sells 120,000 USD, at 2e16 it sells 80,000 USD.
-        assert_eq!(
-            fees(Some(3e16), Some(2.5e14)),
-            [volume(0.0001, Origin::Protocol)]
-        );
-        assert_eq!(fees(Some(2e16), Some(2.5e14)), []);
+        assert_eq!(fees(120_000), [volume(0.0001, Origin::Protocol)]);
+        assert_eq!(fees(80_000), []);
     }
 
     #[test]
