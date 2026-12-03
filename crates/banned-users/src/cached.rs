@@ -48,16 +48,14 @@ impl<A: Address> Cached<A> {
     /// without a cached verdict are sent to Hermod.
     pub(super) async fn banned(&self, addresses: &HashSet<A>) -> HashSet<A> {
         let mut banned = HashSet::new();
-        let mut missing = HashSet::new();
+        let mut missing = Vec::new();
         for address in addresses {
             match self.verdicts.cached_status(address) {
                 Status::Banned => {
                     banned.insert(*address);
                 }
                 Status::NotBanned => {}
-                Status::Unknown => {
-                    missing.insert(*address);
-                }
+                Status::Unknown => missing.push(*address),
             }
         }
         Metrics::cache(addresses.len() - missing.len(), missing.len());
@@ -139,7 +137,7 @@ impl<A: Address> Verdicts<A> {
 
     /// Returns the addresses that the refresh task checks. Reads them with
     /// `iter`, which does not count as a request.
-    fn not_banned_addresses(&self) -> HashSet<A> {
+    fn not_banned_addresses(&self) -> Vec<A> {
         self.not_banned
             .iter()
             .map(|(address, ())| *address)
@@ -201,7 +199,7 @@ mod tests {
         verdicts.store_fetched(address(1), Status::Banned);
         verdicts.store_fetched(address(2), Status::NotBanned);
 
-        assert_eq!(verdicts.not_banned_addresses(), HashSet::from([address(2)]));
+        assert_eq!(verdicts.not_banned_addresses(), vec![address(2)]);
     }
 
     #[test]
@@ -221,10 +219,9 @@ mod tests {
         assert_eq!(verdicts.cached_status(&address(1)), Status::Banned);
         assert_eq!(verdicts.cached_status(&address(2)), Status::NotBanned);
         assert_eq!(verdicts.cached_status(&address(3)), Status::NotBanned);
-        assert_eq!(
-            verdicts.not_banned_addresses(),
-            HashSet::from([address(2), address(3)])
-        );
+        let mut not_banned = verdicts.not_banned_addresses();
+        not_banned.sort();
+        assert_eq!(not_banned, vec![address(2), address(3)]);
     }
 
     #[test]

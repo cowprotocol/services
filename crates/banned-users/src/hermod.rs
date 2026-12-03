@@ -10,7 +10,7 @@ use {
     serde::Deserialize,
     sha2::Sha256,
     std::{
-        collections::{HashMap, HashSet},
+        collections::HashMap,
         time::{Duration, Instant},
     },
     url::Url,
@@ -94,8 +94,8 @@ impl<A: Address> Client<A> {
     }
 
     /// Returns the status of each address. The addresses of a failed batch
-    /// request are [`Status::Unknown`].
-    pub(super) async fn fetch_statuses(&self, addresses: &HashSet<A>) -> HashMap<A, Status> {
+    /// request are [`Status::Unknown`]. The caller must not repeat an address.
+    pub(super) async fn fetch_statuses(&self, addresses: &[A]) -> HashMap<A, Status> {
         let signed: Vec<(Signature, A)> = addresses
             .iter()
             .map(|address| (self.sign(*address), *address))
