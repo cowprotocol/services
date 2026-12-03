@@ -19,10 +19,7 @@
 
 use {
     axum::http::{HeaderMap, HeaderValue},
-    std::{
-        fmt,
-        sync::{OnceLock, atomic::AtomicUsize},
-    },
+    std::fmt,
     tracing::{
         Id,
         Span,
@@ -34,16 +31,11 @@ use {
 };
 
 pub(crate) fn request_id(headers: &HeaderMap<HeaderValue>) -> String {
-    static INSTANCE: OnceLock<AtomicUsize> = OnceLock::new();
-    let counter = INSTANCE.get_or_init(|| AtomicUsize::new(0));
-
     if let Some(header) = headers.get("X-Request-ID") {
         String::from_utf8_lossy(header.as_bytes()).to_string()
     } else {
-        format!(
-            "{}",
-            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        )
+        // Random, so that ids stay unique across replicas and restarts.
+        format!("{:032x}", rand::random::<u128>())
     }
 }
 
@@ -235,18 +227,13 @@ mod test {
     }
 
     #[test]
-    fn generates_incrementing_request_id_when_header_missing() {
+    fn generates_unique_request_id_when_header_missing() {
         let headers = HeaderMap::new();
 
         let id1 = request_id(&headers);
         let id2 = request_id(&headers);
-        let id3 = request_id(&headers);
 
-        let n1: usize = id1.parse().unwrap();
-        let n2: usize = id2.parse().unwrap();
-        let n3: usize = id3.parse().unwrap();
-
-        assert!(n2 > n1);
-        assert!(n3 > n2);
+        assert_eq!(id1.len(), 32);
+        assert_ne!(id1, id2);
     }
 }

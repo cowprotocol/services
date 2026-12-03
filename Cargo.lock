@@ -6894,6 +6894,7 @@ dependencies = [
  "prometheus",
  "prometheus-client",
  "prometheus-metric-storage",
+ "rand 0.9.4",
  "reqwest 0.13.4",
  "scopeguard",
  "serde",
