@@ -306,6 +306,14 @@ components:
         - partiallyFillable
         - orderPda
         - appData
+    FeeOrigin:
+      description: >
+        Who a protocol fee benefits. Missing means `protocol`. The solver's own
+        fee is not part of the API. Both origins take the same fee math.
+      type: string
+      enum:
+        - protocol
+        - partner
     FeePolicy:
       description: |-
         A protocol fee policy, keyed by its kind. A factor outside `[0, 1)`
@@ -329,6 +337,8 @@ components:
               description: Never take more than this share of the order's volume.
               type: number
               example: 0.01
+            origin:
+              $ref: "#/components/schemas/FeeOrigin"
           required:
             - factor
             - maxVolumeFactor
@@ -350,6 +360,8 @@ components:
               example: 0.01
             quote:
               $ref: "#/components/schemas/Quote"
+            origin:
+              $ref: "#/components/schemas/FeeOrigin"
           required:
             - factor
             - maxVolumeFactor
@@ -368,6 +380,8 @@ components:
                 order, the sell amount of a buy order.
               type: number
               example: 0.001
+            origin:
+              $ref: "#/components/schemas/FeeOrigin"
           required:
             - factor
       required:

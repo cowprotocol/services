@@ -78,7 +78,7 @@ impl Fulfillment {
             .order()
             .protocol_fees
             .iter()
-            .map(protocol_fees::FeePolicy::from)
+            .map(|fee| protocol_fees::FeePolicy::from(&fee.policy))
             .collect();
         if policies.is_empty() {
             return Ok(self.clone());
@@ -159,7 +159,13 @@ mod tests {
                     data: Default::default(),
                     signer: Default::default(),
                 },
-                protocol_fees,
+                protocol_fees: protocol_fees
+                    .into_iter()
+                    .map(|policy| order::ProtocolFee {
+                        origin: order::Origin::Protocol,
+                        policy,
+                    })
+                    .collect(),
                 quote: Default::default(),
                 penalty_cap_native: Default::default(),
             }),
@@ -219,7 +225,7 @@ mod tests {
         let policies: Vec<_> = order
             .protocol_fees
             .iter()
-            .map(protocol_fees::FeePolicy::from)
+            .map(|fee| protocol_fees::FeePolicy::from(&fee.policy))
             .collect();
         let fulfillment = Fulfillment::new(
             order,

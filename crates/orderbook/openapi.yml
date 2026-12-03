@@ -2472,6 +2472,8 @@ components:
           minimum: 0
           maximum: 1
           exclusiveMaximum: true
+        origin:
+          $ref: "#/components/schemas/FeeOrigin"
       required:
         - factor
         - maxVolumeFactor
@@ -2484,6 +2486,8 @@ components:
           minimum: 0
           maximum: 1
           exclusiveMaximum: true
+        origin:
+          $ref: "#/components/schemas/FeeOrigin"
       required:
         - factor
     PriceImprovement:
@@ -2506,10 +2510,20 @@ components:
           description: The best quote received.
           allOf:
             - $ref: "#/components/schemas/Quote"
+        origin:
+          $ref: "#/components/schemas/FeeOrigin"
       required:
         - factor
         - maxVolumeFactor
         - quote
+    FeeOrigin:
+      description: >
+        Who a protocol fee benefits. Missing means `protocol`. The solver's own
+        fee is not part of the API.
+      type: string
+      enum:
+        - protocol
+        - partner
     FeePolicy:
       description: >
         Defines the ways to calculate the protocol fee.
