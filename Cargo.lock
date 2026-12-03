@@ -4999,7 +4999,6 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "toml",
- "tracing",
 ]
 
 [[package]]
@@ -6895,6 +6894,7 @@ dependencies = [
  "prometheus",
  "prometheus-client",
  "prometheus-metric-storage",
+ "rand 0.9.4",
  "reqwest 0.13.4",
  "scopeguard",
  "serde",

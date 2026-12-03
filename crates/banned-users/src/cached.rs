@@ -1,6 +1,6 @@
 //! Verdict cache in front of the Hermod client. A miss asks Hermod and stores
-//! the answer. A background task checks the cached addresses again. If Hermod
-//! gives no status for an address, its cached verdict stays.
+//! the answer. A background task checks the addresses that are not banned
+//! again. A banned address moves to a long lived cache without more checks.
 
 use {
     super::{
@@ -10,33 +10,27 @@ use {
     },
     moka::{policy::EvictionPolicy, sync::Cache},
     std::{
-        collections::{HashMap, HashSet},
-        sync::{
-            Arc,
-            Weak,
-            atomic::{AtomicBool, Ordering},
-        },
+        collections::HashSet,
+        sync::{Arc, Weak},
         time::Duration,
     },
 };
 
-/// `true` if banned. Shared so that a refresh can replace the verdict in
-/// place: an `insert` would count as a request and keep the address cached.
-type Verdict = Arc<AtomicBool>;
-
 pub(super) struct Cached<A: Address> {
     hermod: Hermod<A>,
-    verdicts: Cache<A, Verdict>,
+    verdicts: Verdicts<A>,
 }
 
 impl<A: Address> Cached<A> {
-    /// Checks the cached addresses again every `refresh_interval`. An address
-    /// that nobody requested for `max_idle` leaves the cache.
+    /// Checks the cached addresses that are not banned again every
+    /// `refresh_interval`. Such an address leaves the cache if nobody
+    /// requested it for `max_idle`. A ban stays cached for `ban_ttl`.
     pub(super) fn new(
         hermod: Hermod<A>,
         max_entries: u64,
         refresh_interval: Duration,
         max_idle: Duration,
+        ban_ttl: Duration,
     ) -> Arc<Self> {
         assert!(
             !refresh_interval.is_zero(),
@@ -44,7 +38,7 @@ impl<A: Address> Cached<A> {
         );
         let cached = Arc::new(Self {
             hermod,
-            verdicts: verdict_cache(max_entries, max_idle),
+            verdicts: Verdicts::new(max_entries, max_idle, ban_ttl),
         });
         cached.spawn_refresh_task(refresh_interval);
         cached
@@ -54,13 +48,15 @@ impl<A: Address> Cached<A> {
     /// without a cached verdict are sent to Hermod.
     pub(super) async fn banned(&self, addresses: &HashSet<A>) -> HashSet<A> {
         let mut banned = HashSet::new();
-        let mut missing = HashSet::new();
+        let mut missing = Vec::new();
         for address in addresses {
-            match self.verdicts.get(address) {
-                Some(verdict) if verdict.load(Ordering::Relaxed) => banned.insert(*address),
-                Some(_) => false,
-                None => missing.insert(*address),
-            };
+            match self.verdicts.cached_status(address) {
+                Status::Banned => {
+                    banned.insert(*address);
+                }
+                Status::NotBanned => {}
+                Status::Unknown => missing.push(*address),
+            }
         }
         Metrics::cache(addresses.len() - missing.len(), missing.len());
         if missing.is_empty() {
@@ -68,26 +64,19 @@ impl<A: Address> Cached<A> {
         }
 
         for (address, status) in self.hermod.fetch_statuses(&missing).await {
-            // An address with an unknown status has no cached verdict, so it
-            // passes. It is cached as not banned so that the next requests do
-            // not wait for Hermod; the next refresh that succeeds corrects it.
-            let is_banned = status == Status::Banned;
-            if is_banned {
+            if status == Status::Banned {
                 banned.insert(address);
             }
-            self.verdicts
-                .insert(address, Arc::new(AtomicBool::new(is_banned)));
+            self.verdicts.store_fetched(address, status);
         }
         banned
     }
 
-    /// Checks all cached addresses again. Reads them with `iter`, which does
-    /// not count as a request.
+    /// Checks the cached addresses that are not banned again.
     async fn refresh(&self) {
-        let cached: Vec<(Arc<A>, Verdict)> = self.verdicts.iter().collect();
-        let addresses = cached.iter().map(|(address, _)| **address).collect();
+        let addresses = self.verdicts.not_banned_addresses();
         let statuses = self.hermod.fetch_statuses(&addresses).await;
-        store_verdicts(&cached, &statuses);
+        self.verdicts.store_refreshed(statuses);
     }
 
     /// Holds a [`Weak`] handle so the task exits once the last external
@@ -106,85 +95,196 @@ impl<A: Address> Cached<A> {
     }
 }
 
-/// Stores the verdicts of a refresh. An address with an unknown status keeps
-/// its cached verdict: a failed request must not clear a ban.
-fn store_verdicts<A: Address>(cached: &[(Arc<A>, Verdict)], statuses: &HashMap<A, Status>) {
-    for (address, verdict) in cached {
-        match statuses.get(&**address) {
-            Some(Status::Banned) => verdict.store(true, Ordering::Relaxed),
-            Some(Status::NotBanned) => verdict.store(false, Ordering::Relaxed),
-            Some(Status::Unknown) | None => {}
-        }
-    }
+/// The cached verdicts, one cache for each verdict. An address in both
+/// caches is banned.
+struct Verdicts<A: Address> {
+    /// Short lived: the refresh task checks these addresses again.
+    not_banned: Cache<A, ()>,
+    /// Long lived: these addresses are not checked again until they expire.
+    /// A ban expires after `ban_ttl` (24 h by default). Thus an unban needs
+    /// no explicit update: the next request after expiry asks Hermod again.
+    banned: Cache<A, ()>,
 }
 
-/// LRU, because the default policy can refuse a new address when the cache is
-/// full.
-fn verdict_cache<A: Address>(max_entries: u64, max_idle: Duration) -> Cache<A, Verdict> {
-    Cache::builder()
-        .max_capacity(max_entries)
-        .eviction_policy(EvictionPolicy::lru())
-        .time_to_idle(max_idle)
-        .build()
+impl<A: Address> Verdicts<A> {
+    /// Both caches are LRU, because the default policy can refuse a new
+    /// address when the cache is full.
+    fn new(max_entries: u64, max_idle: Duration, ban_ttl: Duration) -> Self {
+        let lru_cache = || Cache::builder().eviction_policy(EvictionPolicy::lru());
+        Self {
+            not_banned: lru_cache()
+                .max_capacity(max_entries)
+                .time_to_idle(max_idle)
+                .build(),
+            banned: lru_cache()
+                // The amount of banned users is much smaller than the non-banned ones,
+                // so we don't need to keep a cache nearly as big
+                .max_capacity((max_entries / 10).max(100))
+                .time_to_live(ban_ttl)
+                .build(),
+        }
+    }
+
+    /// Returns the cached verdict of a requested address, or
+    /// [`Status::Unknown`] if there is no cached verdict.
+    fn cached_status(&self, address: &A) -> Status {
+        if self.banned.get(address).is_some() {
+            Status::Banned
+        } else if self.not_banned.get(address).is_some() {
+            Status::NotBanned
+        } else {
+            Status::Unknown
+        }
+    }
+
+    /// Returns the addresses that the refresh task checks. Reads them with
+    /// `iter`, which does not count as a request.
+    fn not_banned_addresses(&self) -> Vec<A> {
+        self.not_banned
+            .iter()
+            .map(|(address, ())| *address)
+            .collect()
+    }
+
+    /// Stores the status that Hermod gave for a requested address.
+    fn store_fetched(&self, address: A, status: Status) {
+        match status {
+            Status::Banned => self.banned.insert(address, ()),
+            // An address with an unknown status passes. It is cached as not
+            // banned so that the next requests do not wait for Hermod; the
+            // next refresh that succeeds corrects it.
+            Status::NotBanned | Status::Unknown => self.not_banned.insert(address, ()),
+        }
+    }
+
+    /// Stores the statuses of a refresh. The refresh only checks addresses
+    /// that are cached as not banned, so only a ban changes a verdict. Do not
+    /// insert them again: an `insert` counts as a request and keeps them
+    /// cached.
+    fn store_refreshed(&self, statuses: impl IntoIterator<Item = (A, Status)>) {
+        for (address, status) in statuses {
+            if status == Status::Banned {
+                self.banned.insert(address, ());
+                self.not_banned.invalidate(&address);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use {super::*, alloy_primitives::Address as EvmAddress};
 
+    const LONG: Duration = Duration::from_secs(3600);
+
+    fn address(byte: u8) -> EvmAddress {
+        EvmAddress::repeat_byte(byte)
+    }
+
     #[test]
-    fn unknown_status_keeps_the_cached_verdict() {
-        let address = EvmAddress::repeat_byte;
-        let entry = |byte, banned: bool| (Arc::new(address(byte)), Verdict::new(banned.into()));
-        let cached = [
-            entry(1, true),
-            entry(2, false),
-            entry(3, true),
-            entry(4, false),
-        ];
-        // Hermod gave no verdict for 1 and 2, cleared 3 and banned 4.
-        let statuses = HashMap::from([
-            (address(1), Status::Unknown),
-            (address(2), Status::Unknown),
-            (address(3), Status::NotBanned),
-            (address(4), Status::Banned),
+    fn fetched_status_gives_the_cached_verdict() {
+        let verdicts = Verdicts::new(10, LONG, LONG);
+
+        verdicts.store_fetched(address(1), Status::Banned);
+        verdicts.store_fetched(address(2), Status::NotBanned);
+        verdicts.store_fetched(address(3), Status::Unknown);
+
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Banned);
+        assert_eq!(verdicts.cached_status(&address(2)), Status::NotBanned);
+        assert_eq!(verdicts.cached_status(&address(3)), Status::NotBanned);
+        assert_eq!(verdicts.cached_status(&address(4)), Status::Unknown);
+    }
+
+    #[test]
+    fn only_addresses_that_are_not_banned_are_refreshed() {
+        let verdicts = Verdicts::new(10, LONG, LONG);
+
+        verdicts.store_fetched(address(1), Status::Banned);
+        verdicts.store_fetched(address(2), Status::NotBanned);
+
+        assert_eq!(verdicts.not_banned_addresses(), vec![address(2)]);
+    }
+
+    #[test]
+    fn refresh_moves_a_new_ban_to_the_long_lived_cache() {
+        let verdicts = Verdicts::new(10, LONG, LONG);
+        for byte in 1..=3 {
+            verdicts.store_fetched(address(byte), Status::NotBanned);
+        }
+
+        // Hermod banned 1, kept 2 and gave no verdict for 3.
+        verdicts.store_refreshed([
+            (address(1), Status::Banned),
+            (address(2), Status::NotBanned),
+            (address(3), Status::Unknown),
         ]);
 
-        store_verdicts(&cached, &statuses);
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Banned);
+        assert_eq!(verdicts.cached_status(&address(2)), Status::NotBanned);
+        assert_eq!(verdicts.cached_status(&address(3)), Status::NotBanned);
+        let mut not_banned = verdicts.not_banned_addresses();
+        not_banned.sort();
+        assert_eq!(not_banned, vec![address(2), address(3)]);
+    }
 
-        let verdicts = cached.map(|(_, verdict)| verdict.load(Ordering::Relaxed));
-        assert_eq!(verdicts, [true, false, false, true]);
+    #[test]
+    fn ban_stays_cached_after_max_idle() {
+        let max_idle = Duration::from_millis(50);
+        let verdicts = Verdicts::new(10, max_idle, LONG);
+        verdicts.store_fetched(address(1), Status::Banned);
+        verdicts.store_fetched(address(2), Status::NotBanned);
+
+        std::thread::sleep(max_idle * 2);
+
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Banned);
+        assert_eq!(verdicts.cached_status(&address(2)), Status::Unknown);
+    }
+
+    #[test]
+    fn ban_expires_after_its_ttl_even_if_requested() {
+        let ban_ttl = Duration::from_millis(50);
+        let verdicts = Verdicts::new(10, LONG, ban_ttl);
+        verdicts.store_fetched(address(1), Status::Banned);
+
+        // No pause is longer than `ban_ttl`, so a request that extended the
+        // lifetime would keep the ban cached.
+        for _ in 0..3 {
+            std::thread::sleep(ban_ttl * 3 / 5);
+            verdicts.cached_status(&address(1));
+        }
+
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Unknown);
     }
 
     #[test]
     fn full_cache_evicts_the_oldest_address() {
-        let verdicts = verdict_cache(1, Duration::from_secs(60));
-        let old = EvmAddress::repeat_byte(1);
-        let new = EvmAddress::repeat_byte(2);
+        let verdicts = Verdicts::new(1, LONG, LONG);
 
-        verdicts.insert(old, Verdict::default());
-        verdicts.insert(new, Verdict::default());
-        verdicts.run_pending_tasks();
+        verdicts.store_fetched(address(1), Status::NotBanned);
+        verdicts.store_fetched(address(2), Status::NotBanned);
+        verdicts.not_banned.run_pending_tasks();
 
-        assert!(verdicts.get(&old).is_none());
-        assert!(verdicts.get(&new).is_some());
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Unknown);
+        assert_eq!(verdicts.cached_status(&address(2)), Status::NotBanned);
     }
 
     #[test]
-    fn iterating_does_not_keep_an_address_cached() {
+    fn refresh_does_not_keep_an_address_cached() {
         let max_idle = Duration::from_millis(50);
-        let verdicts = verdict_cache(10, max_idle);
-        let address = EvmAddress::repeat_byte(1);
-        verdicts.insert(address, Verdict::default());
+        let verdicts = Verdicts::new(10, max_idle, LONG);
+        verdicts.store_fetched(address(1), Status::NotBanned);
 
-        // No pause is longer than `max_idle`, so an iteration that counted
-        // as a request would keep the address cached.
+        // No pause is longer than `max_idle`, so a refresh that counted as a
+        // request would keep the address cached.
         for _ in 0..3 {
             std::thread::sleep(max_idle * 3 / 5);
-            verdicts.iter().count();
+            let statuses = verdicts
+                .not_banned_addresses()
+                .into_iter()
+                .map(|address| (address, Status::NotBanned));
+            verdicts.store_refreshed(statuses);
         }
-        verdicts.run_pending_tasks();
 
-        assert!(verdicts.get(&address).is_none());
+        assert_eq!(verdicts.cached_status(&address(1)), Status::Unknown);
     }
 }

@@ -317,8 +317,9 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
             vec![dto::FeePolicy::Surplus {
                 factor: 0.5,
                 max_volume_factor: 0.9,
+                origin: dto::Origin::Protocol,
             }],
-            "policy forwarded to the driver"
+            "policy forwarded to the driver, with its origin"
         );
         let ranking = SolanaArbitrator::new(1, wrapped_native).arbitrate(solutions, &auction);
         assert_eq!(ranking.winner_count(), 1, "solution won");

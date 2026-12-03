@@ -1591,7 +1591,7 @@ components:
             order.
           type: array
           items:
-            $ref: "#/components/schemas/FeePolicy"
+            $ref: "#/components/schemas/AuctionFeePolicy"
         quote:
           description: |
             A winning quote.
@@ -2530,6 +2530,52 @@ components:
           properties:
             priceImprovement:
               $ref: "#/components/schemas/PriceImprovement"
+          required:
+            - priceImprovement
+    FeeOrigin:
+      description: >
+        Who a protocol fee benefits. Missing means `protocol`. The solver's own
+        fee is not part of the API.
+      type: string
+      enum:
+        - protocol
+        - partner
+    AuctionFeePolicy:
+      description: >
+        A fee policy of an order in the auction. It is a `FeePolicy` that also
+        says who the fee benefits.
+      oneOf:
+        - type: object
+          properties:
+            surplus:
+              allOf:
+                - $ref: "#/components/schemas/Surplus"
+                - type: object
+                  properties:
+                    origin:
+                      $ref: "#/components/schemas/FeeOrigin"
+          required:
+            - surplus
+        - type: object
+          properties:
+            volume:
+              allOf:
+                - $ref: "#/components/schemas/Volume"
+                - type: object
+                  properties:
+                    origin:
+                      $ref: "#/components/schemas/FeeOrigin"
+          required:
+            - volume
+        - type: object
+          properties:
+            priceImprovement:
+              allOf:
+                - $ref: "#/components/schemas/PriceImprovement"
+                - type: object
+                  properties:
+                    origin:
+                      $ref: "#/components/schemas/FeeOrigin"
           required:
             - priceImprovement
     ExecutedProtocolFee:
