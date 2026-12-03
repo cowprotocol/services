@@ -49,6 +49,8 @@ pub struct DbAuctionProvider {
     /// How long an order may wait for its quote decision before a cut takes
     /// it without one.
     quote_link_grace_period: Duration,
+    /// Orders each filter reason left out of the previous cut.
+    filtered_orders: Mutex<HashMap<OrderFilterReason, HashSet<IntentHash>>>,
 }
 
 impl DbAuctionProvider {
@@ -74,6 +76,7 @@ impl DbAuctionProvider {
             banned_users,
             last_block_height: Mutex::default(),
             quote_link_grace_period,
+            filtered_orders: Mutex::default(),
         }
     }
 
@@ -177,27 +180,51 @@ impl DbAuctionProvider {
     }
 
     /// Record the orders a cut leaves out for `reason`: the per-reason gauge,
-    /// a debug line with their uids and a `filtered` order event. An order
-    /// repeats this on every cut while the reason holds, so the line stays at
-    /// debug. Every completed cut sets the gauge, so an empty reason reads
-    /// zero. A skipped cut leaves the previous values in place.
+    /// a `filtered` order event, and a debug line with the uids that entered
+    /// or left `reason` since the previous cut. Every completed cut sets the
+    /// gauge, so an empty reason reads zero. A skipped cut leaves the previous
+    /// values in place.
     fn track_filtered_orders(&self, reason: OrderFilterReason, uids: Vec<IntentHash>) {
         metrics()
             .filtered_orders
             .with_label_values(&[reason.as_str()])
             .set(i64::try_from(uids.len()).unwrap_or(i64::MAX));
-        if uids.is_empty() {
-            return;
+        let (entered, left) =
+            update_filtered_orders(&mut self.filtered_orders.lock().unwrap(), reason, &uids);
+        if !entered.is_empty() || !left.is_empty() {
+            let strings = |uids: &[IntentHash]| -> Vec<String> {
+                uids.iter().map(ToString::to_string).collect()
+            };
+            tracing::debug!(
+                reason = reason.as_str(),
+                count = uids.len(),
+                entered_count = entered.len(),
+                left_count = left.len(),
+                entered = ?strings(&entered),
+                left = ?strings(&left),
+                "filtered orders"
+            );
         }
-        let orders: Vec<String> = uids.iter().map(ToString::to_string).collect();
-        tracing::debug!(
-            reason = reason.as_str(),
-            count = orders.len(),
-            ?orders,
-            "filtered orders"
-        );
-        order_events::store_detached(self.pool.clone(), uids, OrderEventLabel::Filtered);
+        if !uids.is_empty() {
+            order_events::store_detached(self.pool.clone(), uids, OrderEventLabel::Filtered);
+        }
     }
+}
+
+/// Stores `uids` as filtered for `reason` and returns the ones that entered
+/// and left `reason` since the previous call.
+fn update_filtered_orders(
+    filtered: &mut HashMap<OrderFilterReason, HashSet<IntentHash>>,
+    reason: OrderFilterReason,
+    uids: &[IntentHash],
+) -> (Vec<IntentHash>, Vec<IntentHash>) {
+    let previous = filtered
+        .insert(reason, uids.iter().copied().collect())
+        .unwrap_or_default();
+    let current = &filtered[&reason];
+    let entered = current.difference(&previous).copied().collect();
+    let left = previous.difference(current).copied().collect();
+    (entered, left)
 }
 
 /// Drop orders on a sell or buy mint the program cannot move. Returns the kept
@@ -452,7 +479,7 @@ struct CheckedOrders {
 }
 
 /// Why an auction cut leaves an order out.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum OrderFilterReason {
     /// A settlement from an earlier auction can still land.
     InFlight,
@@ -1087,6 +1114,29 @@ mod tests {
         assert_eq!(gauge(), 2);
         provider.track_filtered_orders(OrderFilterReason::InFlight, Vec::new());
         assert_eq!(gauge(), 0);
+    }
+
+    #[test]
+    fn update_filtered_orders_reports_changes_per_reason() {
+        let uids = |bytes: &[u8]| -> Vec<IntentHash> {
+            bytes.iter().map(|byte| IntentHash([*byte; 32])).collect()
+        };
+        let mut filtered = HashMap::new();
+        let mut update = |reason: OrderFilterReason, bytes: &[u8]| {
+            update_filtered_orders(&mut filtered, reason, &uids(bytes))
+        };
+        let (unfunded, in_flight) = (
+            OrderFilterReason::UnfundedSellTokenAccount,
+            OrderFilterReason::InFlight,
+        );
+
+        assert_eq!(update(unfunded, &[1]), (uids(&[1]), vec![]));
+        assert_eq!(update(unfunded, &[1, 2]), (uids(&[2]), vec![]));
+        assert_eq!(update(unfunded, &[2]), (vec![], uids(&[1])));
+        assert_eq!(update(in_flight, &[1]), (uids(&[1]), vec![]));
+        assert_eq!(update(unfunded, &[]), (vec![], uids(&[2])));
+        assert_eq!(update(unfunded, &[]), (vec![], vec![]));
+        assert_eq!(update(unfunded, &[2]), (uids(&[2]), vec![]));
     }
 
     /// A failed lookup (here a malformed response) keeps every order.
