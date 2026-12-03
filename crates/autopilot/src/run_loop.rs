@@ -695,7 +695,7 @@ impl RunLoop {
             async {
                 let request = solve::Request::new(auction, &trusted_tokens, deadline).await;
                 let compress = full_body_needs_compression(self.extensions());
-                solve::EncodedRequests::new(request, compress).await
+                solve::EncodedRequests::new(request, compress)
             },
             async {
                 self.build_delta_request(auction, &trusted_tokens, deadline)
@@ -727,8 +727,10 @@ impl RunLoop {
             } else {
                 &request
             };
-            let solve_request = requests.for_driver(driver.extensions.compression);
-            self.solve(driver, solve_request)
+            async move {
+                let solve_request = requests.for_driver(driver.extensions.compression).await;
+                self.solve(driver, solve_request).await
+            }
         }))
         .await
         .into_iter()
@@ -786,7 +788,7 @@ impl RunLoop {
             .advance(Instant::now(), auction)?;
         let request = solve::Request::new_delta(&previous, auction, trusted_tokens, deadline).await;
         let compress = delta_body_needs_compression(self.extensions());
-        Some(solve::EncodedRequests::new(request, compress).await)
+        Some(solve::EncodedRequests::new(request, compress))
     }
 
     /// Sends a `/solve` request to the driver and manages all error cases and
@@ -1218,14 +1220,19 @@ impl Metrics {
         });
     }
 
-    fn solve_request_body_sizes(kind: &str, requests: &solve::EncodedRequests) {
+    fn solve_request_body_sizes(kind: &'static str, requests: &solve::EncodedRequests) {
         let metric = &Self::get().solve_request_body_size;
         metric
             .with_label_values(&[kind, "uncompressed"])
             .observe(requests.body_size() as f64);
-        if let Some(size) = requests.compressed_body_size() {
-            metric.with_label_values(&[kind, "br"]).observe(size as f64);
-        }
+        // The compressed copy is built in the background, thus a task waits
+        // for its size.
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            if let Some(size) = requests.compressed_body_size().await {
+                metric.with_label_values(&[kind, "br"]).observe(size as f64);
+            }
+        });
     }
 }
 
