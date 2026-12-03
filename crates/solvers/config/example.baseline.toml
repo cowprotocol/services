@@ -6,3 +6,4 @@ max-hops = 0
 max-partial-attempts = 5
 native-token-price-estimation-amount = "100000000000000000"
 # solution-gas-offset = 106391 # rough estimate of the settlement overhead
+# flashloan-gas-cost = 0 # extra gas charged for orders that need a flashloan
