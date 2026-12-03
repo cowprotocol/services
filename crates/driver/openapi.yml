@@ -715,6 +715,14 @@ components:
       properties:
         calldata:
           $ref: "#/components/schemas/Calldata"
+    FeeOrigin:
+      description: >
+        Who a protocol fee benefits. Missing means `protocol`. The solver's own
+        fee is not part of the API.
+      type: string
+      enum:
+        - protocol
+        - partner
     FeePolicy:
       description: >
         A fee policy that applies to an order.
@@ -746,6 +754,8 @@ components:
             the solver after settling the order
           type: number
           example: 0.5
+        origin:
+          $ref: "#/components/schemas/FeeOrigin"
     PriceImprovement:
       description: >
         A cut from the price improvement over the best quote is taken as a
@@ -768,6 +778,8 @@ components:
           example: 0.5
         quote:
           $ref: "#/components/schemas/Quote"
+        origin:
+          $ref: "#/components/schemas/FeeOrigin"
     VolumeFee:
       type: object
       properties:
@@ -781,6 +793,8 @@ components:
             from the solver after settling the order.
           type: number
           example: 0.5
+        origin:
+          $ref: "#/components/schemas/FeeOrigin"
     Quote:
       type: object
       properties:

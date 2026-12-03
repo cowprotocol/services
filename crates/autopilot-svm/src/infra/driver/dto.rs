@@ -86,10 +86,18 @@ pub struct Order {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub sell_balance: Option<u64>,
-    /// The protocol fee policies the driver takes from the order's fills,
-    /// in order. An empty list is omitted.
+    /// The protocol fees the driver takes from the order's fills, in order.
+    /// An empty list is omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protocol_fees: Vec<FeePolicy>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    #[default]
+    Protocol,
+    Partner,
 }
 
 /// A protocol fee policy, in the EVM driver's wire shape.
@@ -97,15 +105,26 @@ pub struct Order {
 #[serde(rename_all = "camelCase")]
 pub enum FeePolicy {
     #[serde(rename_all = "camelCase")]
-    Surplus { factor: f64, max_volume_factor: f64 },
+    Surplus {
+        factor: f64,
+        max_volume_factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
     #[serde(rename_all = "camelCase")]
     PriceImprovement {
         factor: f64,
         max_volume_factor: f64,
         quote: Quote,
+        #[serde(default)]
+        origin: Origin,
     },
     #[serde(rename_all = "camelCase")]
-    Volume { factor: f64 },
+    Volume {
+        factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
 }
 
 /// The quote a price improvement policy measures the fill against.
@@ -125,6 +144,9 @@ pub struct Quote {
 
 impl From<&fee::FeePolicy> for FeePolicy {
     fn from(policy: &fee::FeePolicy) -> Self {
+        // Solana orders carry no partner fee (see `max-partner-fee` in
+        // config.rs), so every fee is protocol.
+        let origin = Origin::Protocol;
         match *policy {
             fee::FeePolicy::Surplus {
                 factor,
@@ -132,6 +154,7 @@ impl From<&fee::FeePolicy> for FeePolicy {
             } => Self::Surplus {
                 factor,
                 max_volume_factor,
+                origin,
             },
             fee::FeePolicy::PriceImprovement {
                 factor,
@@ -146,8 +169,9 @@ impl From<&fee::FeePolicy> for FeePolicy {
                     fee: quote.fee,
                     solver: quote.solver,
                 },
+                origin,
             },
-            fee::FeePolicy::Volume { factor } => Self::Volume { factor },
+            fee::FeePolicy::Volume { factor } => Self::Volume { factor, origin },
         }
     }
 }
@@ -387,7 +411,7 @@ mod tests {
         assert_eq!(
             json["orders"][0]["protocolFees"],
             serde_json::json!([
-                {"surplus": {"factor": 0.5, "maxVolumeFactor": 0.01}},
+                {"surplus": {"factor": 0.5, "maxVolumeFactor": 0.01, "origin": "protocol"}},
                 {"priceImprovement": {
                     "factor": 0.5,
                     "maxVolumeFactor": 0.01,
@@ -397,8 +421,9 @@ mod tests {
                         "fee": "0",
                         "solver": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
                     },
+                    "origin": "protocol",
                 }},
-                {"volume": {"factor": 0.001}},
+                {"volume": {"factor": 0.001, "origin": "protocol"}},
             ])
         );
         assert_eq!(

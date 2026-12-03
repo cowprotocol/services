@@ -66,7 +66,7 @@ pub fn from_domain(order: &domain::Order) -> Order {
         protocol_fees: order
             .protocol_fees
             .iter()
-            .map(|fee| FeePolicy::from_domain(fee.policy))
+            .map(|fee| FeePolicy::from_domain(*fee))
             .collect(),
         created: order.created,
         valid_to: order.valid_to,
@@ -111,12 +111,7 @@ pub fn to_domain(order: Order) -> domain::Order {
         protocol_fees: order
             .protocol_fees
             .into_iter()
-            .map(|fee| domain::fee::PolicyWithOrigin {
-                policy: fee.into_domain(),
-                // The wire format doesn't distinguish protocol from partner
-                // fees, so the origin can't be recovered here.
-                origin: domain::fee::Origin::Protocol,
-            })
+            .map(FeePolicy::into_domain)
             .collect(),
         created: order.created,
         valid_to: order.valid_to,
@@ -282,30 +277,71 @@ impl From<boundary::EcdsaSignature> for domain::auction::order::EcdsaSignature {
     }
 }
 
+/// Who a protocol fee benefits. Solver fees are added by the driver and
+/// never appear here.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    #[default]
+    Protocol,
+    Partner,
+}
+
+impl From<domain::fee::Origin> for Origin {
+    fn from(origin: domain::fee::Origin) -> Self {
+        match origin {
+            domain::fee::Origin::Protocol => Self::Protocol,
+            domain::fee::Origin::Partner => Self::Partner,
+        }
+    }
+}
+
+impl From<Origin> for domain::fee::Origin {
+    fn from(origin: Origin) -> Self {
+        match origin {
+            Origin::Protocol => Self::Protocol,
+            Origin::Partner => Self::Partner,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FeePolicy {
     #[serde(rename_all = "camelCase")]
-    Surplus { factor: f64, max_volume_factor: f64 },
+    Surplus {
+        factor: f64,
+        max_volume_factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
     #[serde(rename_all = "camelCase")]
     PriceImprovement {
         factor: f64,
         max_volume_factor: f64,
         quote: Quote,
+        #[serde(default)]
+        origin: Origin,
     },
     #[serde(rename_all = "camelCase")]
-    Volume { factor: f64 },
+    Volume {
+        factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
 }
 
 impl FeePolicy {
-    pub fn from_domain(policy: domain::fee::Policy) -> Self {
-        match policy {
+    pub fn from_domain(fee: domain::fee::PolicyWithOrigin) -> Self {
+        let origin = fee.origin.into();
+        match fee.policy {
             domain::fee::Policy::Surplus {
                 factor,
                 max_volume_factor,
             } => Self::Surplus {
                 factor: factor.get(),
                 max_volume_factor: max_volume_factor.get(),
+                origin,
             },
             domain::fee::Policy::PriceImprovement {
                 factor,
@@ -320,39 +356,56 @@ impl FeePolicy {
                     fee: quote.fee,
                     solver: quote.solver,
                 },
+                origin,
             },
             domain::fee::Policy::Volume { factor } => Self::Volume {
                 factor: factor.get(),
+                origin,
             },
         }
     }
 
-    pub fn into_domain(self) -> domain::fee::Policy {
-        match self {
+    pub fn into_domain(self) -> domain::fee::PolicyWithOrigin {
+        let (policy, origin) = match self {
             Self::Surplus {
                 factor,
                 max_volume_factor,
-            } => domain::fee::Policy::Surplus {
-                factor: FeeFactor::try_from(factor).unwrap(),
-                max_volume_factor: FeeFactor::try_from(max_volume_factor).unwrap(),
-            },
+                origin,
+            } => (
+                domain::fee::Policy::Surplus {
+                    factor: FeeFactor::try_from(factor).unwrap(),
+                    max_volume_factor: FeeFactor::try_from(max_volume_factor).unwrap(),
+                },
+                origin,
+            ),
             Self::PriceImprovement {
                 factor,
                 max_volume_factor,
                 quote,
-            } => domain::fee::Policy::PriceImprovement {
-                factor: FeeFactor::try_from(factor).unwrap(),
-                max_volume_factor: FeeFactor::try_from(max_volume_factor).unwrap(),
-                quote: domain::fee::Quote {
-                    sell_amount: quote.sell_amount,
-                    buy_amount: quote.buy_amount,
-                    fee: quote.fee,
-                    solver: quote.solver,
+                origin,
+            } => (
+                domain::fee::Policy::PriceImprovement {
+                    factor: FeeFactor::try_from(factor).unwrap(),
+                    max_volume_factor: FeeFactor::try_from(max_volume_factor).unwrap(),
+                    quote: domain::fee::Quote {
+                        sell_amount: quote.sell_amount,
+                        buy_amount: quote.buy_amount,
+                        fee: quote.fee,
+                        solver: quote.solver,
+                    },
                 },
-            },
-            Self::Volume { factor } => domain::fee::Policy::Volume {
-                factor: FeeFactor::try_from(factor).unwrap(),
-            },
+                origin,
+            ),
+            Self::Volume { factor, origin } => (
+                domain::fee::Policy::Volume {
+                    factor: FeeFactor::try_from(factor).unwrap(),
+                },
+                origin,
+            ),
+        };
+        domain::fee::PolicyWithOrigin {
+            policy,
+            origin: origin.into(),
         }
     }
 }
