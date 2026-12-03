@@ -54,10 +54,12 @@ paths:
         - in: query
           name: quoteExpiresAt
           description: >-
-            Set for fast-path quotes. An order placed with this quote after
-            this time is not settled via the fast path: the orderbook computes
-            a fresh regular quote for it and sends the order to the regular
-            auction if its limit price still fits, or rejects it if not.
+            Set for fast-path quotes. Orders with this quote must be placed by
+            this time to be settled via the fast path. Later orders get a fresh
+            regular quote and go to the regular auction if their limit price
+            still fits, or are rejected if not. The settlement itself can happen
+            after this time, up to the `/settle_fast_path` request's
+            `submissionDeadlineLatestBlock`.
           schema:
             $ref: "#/components/schemas/DateTime"
           required: false
