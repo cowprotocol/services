@@ -101,15 +101,10 @@ impl Request {
 
     /// Returns a compressed copy of this request, or `None` if
     /// compression failed.
-    async fn compressed(&self) -> Option<Self> {
+    fn compressed(&self) -> Option<Self> {
         let _timer =
             observe::metrics::metrics().on_auction_overhead_start("autopilot", "compress_request");
-        let json = self.body.clone();
-
-        let body = tokio::task::spawn_blocking(move || compress(&json))
-            .await
-            .expect("inner task should not panic")?;
-
+        let body = compress(&self.body.clone())?;
         Some(Self {
             body,
             content_encoding: Some(HeaderValue::from_static("br")),
@@ -154,11 +149,10 @@ impl EncodedRequests {
     pub fn new(plain: Request, compress: bool) -> Self {
         let compressed = compress.then(|| {
             let plain = plain.clone();
-            let compressed = async move { plain.compressed().await }.boxed().shared();
-            // A shared future only makes progress while it is awaited. The
-            // task makes the compression start now.
-            tokio::spawn(compressed.clone());
-            compressed
+            tokio::task::spawn_blocking(move || plain.compressed())
+                .map(|r| r.expect("inner task should not panic"))
+                .boxed()
+                .shared()
         });
         Self { plain, compressed }
     }
