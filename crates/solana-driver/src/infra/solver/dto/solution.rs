@@ -91,6 +91,7 @@ impl Trade {
             executed_buy,
             solver_fee: 0,
             protocol_fee: 0,
+            execution_cost: 0,
         })
     }
 
@@ -284,6 +285,7 @@ mod tests {
             }],
             deadline: chrono::Utc::now() + chrono::Duration::seconds(60),
             tokens: HashMap::new(),
+            buffer_balances: HashMap::new(),
         }
     }
 
@@ -438,6 +440,7 @@ mod tests {
             }],
             deadline: chrono::Utc::now() + chrono::Duration::seconds(60),
             tokens: HashMap::new(),
+            buffer_balances: HashMap::new(),
         };
         let solutions = Solutions {
             solutions: vec![Solution {

@@ -4,12 +4,11 @@ use {
     configs::{
         autopilot::fee_policy::FeePoliciesConfig,
         database::DatabasePoolConfig,
-        deserialize_env::deserialize_string_from_env,
         shared::LoggingConfig,
     },
     cow_settlement_interface::pda::state::STATE_PDA_SEEDS,
     serde::Deserialize,
-    serde_ext::{deserialize_nonempty_vec, deserialize_solana_pubkey_b58},
+    serde_ext::{Env, deserialize_nonempty_vec, deserialize_solana_pubkey_b58},
     solana_sdk::pubkey::Pubkey,
     std::{net::SocketAddr, num::NonZero, path::Path, time::Duration},
     tokio::fs,
@@ -74,6 +73,11 @@ pub struct Config {
     /// skipped, so a stalled indexer stops feeding stale orders to solvers.
     #[serde(default = "default_max_indexer_lag_slots")]
     pub max_indexer_lag_slots: u64,
+    /// How long an order created on chain may wait for the orderbook to
+    /// decide its quote before a cut takes it without one. Zero holds no
+    /// order, which suits an orderbook that does not quote such orders.
+    #[serde(with = "humantime_serde", default)]
+    pub quote_link_grace_period: Duration,
     /// Take a leader lock in the database, so several instances can run and
     /// only the one holding it cuts auctions.
     #[serde(default)]
@@ -92,6 +96,9 @@ pub struct Config {
     /// Periodic deletion of expired quotes and old order events.
     #[serde(default)]
     pub db_cleanup: DbCleanup,
+    /// Accounts whose orders stay out of every auction.
+    #[serde(default)]
+    pub banned_users: banned_users::Config<Pubkey>,
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -161,8 +168,7 @@ pub struct CoinGecko {
     /// header. Empty sends none. A value like `%COIN_GECKO_API_KEY` reads
     /// the key from that environment variable, keeping the literal out of
     /// the config file, and fails the load when the variable is unset.
-    #[serde(deserialize_with = "deserialize_string_from_env")]
-    pub api_key: String,
+    pub api_key: Env<String, true>,
     /// Age past which a price is stale and its token counts as unpriced by
     /// CoinGecko, which keeps answering with the last price of a token whose
     /// market data stopped updating.
@@ -175,7 +181,7 @@ impl Default for CoinGecko {
         Self {
             url: url::Url::parse("https://api.coingecko.com/api/v3/simple/token_price")
                 .expect("valid URL"),
-            api_key: String::new(),
+            api_key: Env(String::new()),
             max_price_age: Duration::from_hours(1),
         }
     }
@@ -337,6 +343,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn banned_users_addresses_are_base58() {
+        let config: banned_users::Config<Pubkey> =
+            toml::from_str(r#"addresses = ["9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"]"#)
+                .unwrap();
+        assert_eq!(
+            config.addresses,
+            [Pubkey::from_str_const(
+                "9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"
+            )]
+        );
+    }
+
+    #[test]
     fn contracts_default_to_the_interface_program_id() {
         let contracts: Contracts = toml::de::from_str(
             "wrapped-native-mint = \"So11111111111111111111111111111111111111112\"",
@@ -367,6 +386,7 @@ mod tests {
         assert_eq!(config.max_auction_age, Duration::from_secs(5 * 60));
         assert_eq!(config.min_auction_interval, Duration::from_secs(2));
         assert_eq!(config.max_indexer_lag_slots, 150);
+        assert_eq!(config.quote_link_grace_period, Duration::from_secs(10));
         assert!(config.enable_leader_lock);
         assert_eq!(config.db_cleanup.cleanup_interval, Duration::from_hours(24));
         assert_eq!(
@@ -403,6 +423,16 @@ mod tests {
         assert_eq!(config.logging.filter, "info,autopilot_svm=debug");
     }
 
+    /// A config without the key holds no order for its quote.
+    #[test]
+    fn quote_link_grace_period_defaults_to_zero() {
+        let example = std::fs::read_to_string("example.toml").unwrap();
+        let without = example.replace("quote-link-grace-period = \"10s\"\n", "");
+        assert_ne!(without, example);
+        let config: Config = toml::de::from_str(&without).unwrap();
+        assert_eq!(config.quote_link_grace_period, Duration::ZERO);
+    }
+
     #[test]
     fn coin_gecko_api_key_reads_the_environment() {
         let var = "TEST_SVM_COIN_GECKO_API_KEY";
@@ -418,7 +448,7 @@ mod tests {
         ))
         .unwrap();
         unsafe { std::env::remove_var(var) };
-        assert_eq!(prices.coin_gecko.api_key, "secret");
+        assert_eq!(prices.coin_gecko.api_key.into_inner(), "secret");
         assert_eq!(prices.coin_gecko.max_price_age, Duration::from_mins(10));
         assert!(matches!(
             &prices.estimators[0][..],

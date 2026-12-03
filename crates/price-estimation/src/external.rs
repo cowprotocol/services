@@ -8,8 +8,9 @@ use {
         trade_verifier::TradeVerifying,
     },
     ethrpc::block_stream::CurrentBlockWatcher,
+    observe::redact::PartiallyRedactedUrl,
     rate_limit::RateLimiter,
-    reqwest::{Client, Url},
+    reqwest::Client,
     std::sync::Arc,
 };
 
@@ -17,7 +18,7 @@ pub struct ExternalPriceEstimator(TradeEstimator);
 
 impl ExternalPriceEstimator {
     pub fn new(
-        driver: Url,
+        driver: PartiallyRedactedUrl,
         client: Client,
         rate_limiter: Arc<RateLimiter>,
         block_stream: CurrentBlockWatcher,

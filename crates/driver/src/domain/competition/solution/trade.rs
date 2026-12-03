@@ -49,9 +49,9 @@ impl Trade {
         }
     }
 
-    pub fn fee(&self) -> SellAmount {
+    pub fn network_fee(&self) -> SellAmount {
         match self {
-            Trade::Fulfillment(fulfillment) => fulfillment.fee(),
+            Trade::Fulfillment(fulfillment) => fulfillment.network_fee(),
             Trade::Jit(jit) => jit.fee,
         }
     }
@@ -120,16 +120,22 @@ pub struct Fulfillment {
     /// order is not partial, the executed amount must equal the amount from the
     /// order.
     executed: order::TargetAmount,
-    /// The fee that is charged to the user for executing the order, in sell
-    /// token.
-    fee: order::SellAmount,
+    /// The network fee the solver charges the user for executing the order,
+    /// in sell token. Taken from the solver's response and never changed.
+    network_fee: order::SellAmount,
+    /// The protocol fees taken from the user, in the surplus token: the buy
+    /// token of a sell order, the sell token of a buy order. Kept apart from
+    /// `network_fee` because a sell token amount would round a sell order's
+    /// protocol fees to whole sell token atoms, see the rounding notes in
+    /// [`super::fee`].
+    protocol_fee: eth::SurplusTokenAmount,
 }
 
 impl Fulfillment {
     pub fn new(
         order: competition::Order,
         executed: order::TargetAmount,
-        fee: order::SellAmount,
+        network_fee: order::SellAmount,
     ) -> Result<Self, error::Trade> {
         // If the order is partial, the total executed amount can be smaller
         // than the target amount. Otherwise, the executed amount must
@@ -137,7 +143,7 @@ impl Fulfillment {
         let valid_execution = {
             let fee = match order.side {
                 order::Side::Buy => order::TargetAmount::default(),
-                order::Side::Sell => order::TargetAmount(fee.0),
+                order::Side::Sell => order::TargetAmount(network_fee.0),
             };
 
             let executed_with_fee = order::TargetAmount(
@@ -156,7 +162,8 @@ impl Fulfillment {
             Ok(Self {
                 order,
                 executed,
-                fee,
+                network_fee,
+                protocol_fee: Default::default(),
             })
         } else {
             Err(error::Trade::InvalidExecutedAmount)
@@ -171,27 +178,56 @@ impl Fulfillment {
         self.executed
     }
 
-    /// Returns the effectively paid fee from the user's perspective
-    /// considering their signed order and the uniform clearing prices
-    pub fn fee(&self) -> order::SellAmount {
-        self.fee
+    /// The network fee the solver charges, in sell token. Protocol fees are
+    /// kept apart in the `protocol_fee` field.
+    pub fn network_fee(&self) -> order::SellAmount {
+        self.network_fee
+    }
+
+    /// The protocol fees taken from the user.
+    #[cfg(test)]
+    pub(super) fn protocol_fee(&self) -> eth::SurplusTokenAmount {
+        self.protocol_fee
+    }
+
+    /// The fulfillment with `amount` added to the protocol fees it already
+    /// pays.
+    pub(super) fn with_additional_protocol_fee(
+        self,
+        amount: eth::SurplusTokenAmount,
+    ) -> Result<Self, error::Math> {
+        Ok(Self {
+            protocol_fee: eth::SurplusTokenAmount(
+                self.protocol_fee
+                    .0
+                    .checked_add(amount.0)
+                    .ok_or(Math::Overflow)?,
+            ),
+            ..self
+        })
     }
 
     /// The effective amount that left the user's wallet including all fees.
     pub fn sell_amount(&self, prices: &ClearingPrices) -> Result<eth::TokenAmount, error::Math> {
-        let before_fee = match self.order.side {
-            order::Side::Sell => self.executed.0,
-            order::Side::Buy => self
-                .executed
-                .0
-                .checked_mul(prices.buy)
-                .ok_or(Math::Overflow)?
-                .checked_div(prices.sell)
-                .ok_or(Math::DivisionByZero)?,
+        let (before_fee, protocol_fee) = match self.order.side {
+            order::Side::Sell => (self.executed.0, eth::U256::ZERO),
+            order::Side::Buy => (
+                self.executed
+                    .0
+                    .checked_mul(prices.buy)
+                    .ok_or(Math::Overflow)?
+                    .checked_div(prices.sell)
+                    .ok_or(Math::DivisionByZero)?,
+                self.protocol_fee.0,
+            ),
         };
 
         Ok(eth::TokenAmount(
-            before_fee.checked_add(self.fee().0).ok_or(Math::Overflow)?,
+            before_fee
+                .checked_add(self.network_fee().0)
+                .ok_or(Math::Overflow)?
+                .checked_add(protocol_fee)
+                .ok_or(Math::Overflow)?,
         ))
     }
 
@@ -207,7 +243,9 @@ impl Fulfillment {
                 .checked_mul(prices.sell)
                 .ok_or(Math::Overflow)?
                 .checked_ceil_div(&prices.buy)
-                .ok_or(Math::DivisionByZero)?,
+                .ok_or(Math::DivisionByZero)?
+                .checked_sub(self.protocol_fee.0)
+                .ok_or(Math::Negative)?,
         };
         Ok(eth::TokenAmount(amount))
     }

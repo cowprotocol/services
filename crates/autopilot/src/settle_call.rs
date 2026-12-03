@@ -18,6 +18,12 @@ use {
     tracing::instrument,
 };
 
+/// How long the lookup on the submission deadline block waits for maintenance
+/// to process that block. It is the last chance to see the settlement, and
+/// nothing waits on this lookup, so it outlasts the maintenance timeout, which
+/// is sized for building the next auction.
+const DEADLINE_LOOKUP_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, thiserror::Error)]
 pub enum SettleError {
     #[error(transparent)]
@@ -210,12 +216,18 @@ impl SettleCall {
         tracing::debug!(%current, deadline=%submission_deadline_latest_block, %auction_id, "waiting for tag");
         loop {
             let block = ethrpc::block_stream::next_block(self.eth.current_block()).await;
+            let deadline_reached = block.number >= submission_deadline_latest_block;
             // Run maintenance to ensure the system processed the last available
             // block so it's possible to find the tx in the DB in
             // the next line.
-            self.maintenance
-                .wait_until_block_processed(SyncTarget::FullyProcessed(block.number))
-                .await;
+            let target = SyncTarget::FullyProcessed(block.number);
+            if deadline_reached {
+                self.maintenance
+                    .wait_until_block_processed_within(target, DEADLINE_LOOKUP_MAINTENANCE_TIMEOUT)
+                    .await;
+            } else {
+                self.maintenance.wait_until_block_processed(target).await;
+            }
 
             match self
                 .persistence
@@ -233,7 +245,7 @@ impl SettleCall {
                     );
                 }
             }
-            if block.number >= submission_deadline_latest_block {
+            if deadline_reached {
                 break;
             }
         }
