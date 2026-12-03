@@ -790,6 +790,9 @@ pub const QUOTE_ID: i64 = 7;
 /// The `priceQuality` every /quote request of a test carries, and which the
 /// mock solver expects back in the `/solve` request.
 pub const QUOTE_PRICE_QUALITY: &str = "verified";
+/// The `quoteExpiresAt` every fast-path /quote request of a test carries, and
+/// which the mock solver expects back in the `/solve` request.
+pub const QUOTE_EXPIRES_AT: &str = "2023-11-14T22:13:20Z";
 
 impl Setup {
     /// Set an explicit name for this test. If a name is set, it will be logged

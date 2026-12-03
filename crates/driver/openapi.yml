@@ -52,6 +52,16 @@ paths:
             type: boolean
           required: false
         - in: query
+          name: quoteExpiresAt
+          description: >-
+            Set for fast-path quotes. An order placed with this quote after
+            this time is not settled via the fast path: the orderbook computes
+            a fresh regular quote for it and sends the order to the regular
+            auction if its limit price still fits, or rejects it if not.
+          schema:
+            $ref: "#/components/schemas/DateTime"
+          required: false
+        - in: query
           name: priceQuality
           description: >-
             The price quality the orderbook was asked for. For `verified` the orderbook

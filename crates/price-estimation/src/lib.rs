@@ -169,6 +169,10 @@ pub struct Query {
     /// execution; propagated to the driver.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fast_path: bool,
+    /// When the quote expires. Set for fast-path quotes; propagated to the
+    /// driver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The price quality the quote was requested with; propagated to the
     /// driver. Native price queries are `Fast`.
     pub price_quality: PriceQuality,

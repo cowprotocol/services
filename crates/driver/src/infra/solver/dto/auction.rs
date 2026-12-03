@@ -74,10 +74,12 @@ pub fn new(
             competition::auction::Kind::Quote {
                 id,
                 fast_path,
+                expires_at,
                 price_quality,
             } => solvers_dto::auction::Id::Quote {
                 id: id.0,
                 fast_path,
+                expires_at,
                 price_quality: match price_quality {
                     quote::PriceQuality::Fast => solvers_dto::auction::PriceQuality::Fast,
                     quote::PriceQuality::Optimal => solvers_dto::auction::PriceQuality::Optimal,

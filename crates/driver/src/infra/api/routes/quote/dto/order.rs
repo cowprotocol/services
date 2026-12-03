@@ -16,6 +16,7 @@ impl Order {
             },
             deadline: self.deadline,
             enable_fast_path: self.enable_fast_path,
+            quote_expires_at: self.quote_expires_at,
             price_quality: match self.price_quality {
                 PriceQuality::Fast => quote::PriceQuality::Fast,
                 PriceQuality::Optimal => quote::PriceQuality::Optimal,
@@ -38,6 +39,8 @@ pub struct Order {
     deadline: chrono::DateTime<chrono::Utc>,
     #[serde(default)]
     enable_fast_path: bool,
+    #[serde(default)]
+    quote_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     price_quality: PriceQuality,
     quote_id: i64,
 }

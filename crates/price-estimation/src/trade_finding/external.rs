@@ -117,6 +117,7 @@ impl ExternalTradeFinder {
                         kind: query.kind,
                         deadline: chrono::Utc::now() + query.timeout,
                         enable_fast_path: query.fast_path,
+                        quote_expires_at: query.quote_expires_at,
                         price_quality: query.price_quality,
                         quote_id,
                     };
@@ -401,6 +402,7 @@ mod tests {
             verification: Default::default(),
             block_dependent: false,
             fast_path,
+            quote_expires_at: fast_path.then(chrono::Utc::now),
             price_quality: model::quote::PriceQuality::Verified,
             timeout: std::time::Duration::from_secs(5),
         }
@@ -433,13 +435,15 @@ mod tests {
         let (first, second) = (first.unwrap(), second.unwrap());
 
         assert_eq!(quote_ids_sent(&hits), vec!["1"]);
+        assert!(!hits.lock().unwrap()[0].contains("quoteExpiresAt="));
         let mut ids = [first.quote_id(), second.quote_id()];
         ids.sort();
         assert_eq!(ids, [1, 2]);
     }
 
     /// Fast-path queries are never shared: the driver caches one settleable
-    /// solution per quote id, so every caller sends its own request.
+    /// solution per quote id, so every caller sends its own request, carrying
+    /// the quote's expiry.
     #[tokio::test]
     async fn fast_path_requests_are_not_shared() {
         let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -452,6 +456,12 @@ mod tests {
         let mut sent = quote_ids_sent(&hits);
         sent.sort();
         assert_eq!(sent, vec!["1", "2"]);
+        assert!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .all(|query| query.contains("quoteExpiresAt="))
+        );
         let mut ids = [first.quote_id(), second.quote_id()];
         ids.sort();
         assert_eq!(ids, [1, 2]);
@@ -540,6 +550,8 @@ pub mod dto {
         pub deadline: chrono::DateTime<chrono::Utc>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub enable_fast_path: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub quote_expires_at: Option<chrono::DateTime<chrono::Utc>>,
         pub price_quality: PriceQuality,
         pub quote_id: i64,
     }

@@ -43,6 +43,9 @@ pub enum Kind {
         /// Whether the quote opted into fast-path (out-of-competition)
         /// execution.
         fast_path: bool,
+        /// When the orderbook stops accepting orders with this quote for the
+        /// fast path. Set for fast-path quotes.
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
         /// The price quality the quote was requested with.
         price_quality: crate::domain::quote::PriceQuality,
     },
