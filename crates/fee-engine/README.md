@@ -277,9 +277,8 @@ of tokens, and it is the same amount on each chain.
 The engine converts the amount with `OrderView::native_prices` as the host
 passes them: the native price of the token and the native price of USD. The
 price of USD comes from the token that `usd-reference-token` names in
-`[fee-engine]`, e.g. USDC. `volume` is absent when the host has no price for
-the token or for USD, and always when `usd-reference-token` is not set: read
-it with `.?`. The hosts pass:
+`[fee-engine]`, e.g. USDC. The section must set it. `volume` is absent when
+the host has no price for the token or for USD: read it with `.?`. The hosts pass:
 
 - Autopilot auction: the auction's native prices.
 - Autopilot fast path: the prices stored with the quote's competition.

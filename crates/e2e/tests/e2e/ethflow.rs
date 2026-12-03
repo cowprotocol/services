@@ -331,6 +331,7 @@ async fn eth_flow_native_bridge_post_hook(web3: Web3) {
     let services = Services::new(&onchain).await;
     // A 1% volume fee, but none on same-token trades.
     let fee_engine = fee_engine_config(
+        *onchain.contracts().weth.address(),
         r#"
 [[rule]]
 name = "Same token"

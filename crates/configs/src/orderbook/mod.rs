@@ -85,9 +85,7 @@ pub struct Configuration {
     /// Configuration for the IPFS gateway, supports token authentication.
     pub ipfs: Option<IpfsConfig>,
 
-    /// Protocol fee rules and the partner fee cap. Absent, no quote or
-    /// fast-path order pays a volume fee.
-    #[serde(default)]
+    /// Protocol fee rules, the partner fee cap and the USD reference token.
     pub fee_engine: FeeEngineConfig,
 
     /// Maximum allowed size (in bytes) for order app-data.
@@ -220,7 +218,7 @@ pub mod test_util {
                 order_validation: Default::default(),
                 banned_users: Default::default(),
                 ipfs: Default::default(),
-                fee_engine: Default::default(),
+                fee_engine: super::FeeEngineConfig::test_default(),
                 app_data_size_limit: default_app_data_size_limit(),
                 app_data_cache_max_bytes: default_app_data_cache_max_bytes(),
                 active_order_competition_threshold: default_active_order_competition_threshold(),
@@ -303,9 +301,7 @@ mod tests {
         let fee_engine = config.fee_engine;
         assert_eq!(
             fee_engine.usd_reference_token,
-            Some(alloy_primitives::address!(
-                "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
-            ))
+            alloy_primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
         );
         assert_eq!(fee_engine.rules.unwrap().as_array().unwrap().len(), 1);
         assert_eq!(
@@ -354,6 +350,9 @@ mod tests {
 
         [order-quoting]
         price-estimation-drivers = []
+
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
         "#;
         let config: Configuration = toml::from_str(toml).unwrap();
 
@@ -402,7 +401,7 @@ mod tests {
             app_data_size_limit: 4096,
             app_data_cache_max_bytes: 1_048_576,
             active_order_competition_threshold: 10,
-            fee_engine: Default::default(),
+            fee_engine: FeeEngineConfig::test_default(),
             unsupported_tokens: vec![
                 "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
                     .parse()

@@ -375,7 +375,7 @@ pub async fn run(config: Configuration) {
             config.price_estimation.quote_timeout,
             config.price_estimation.max_quote_timeout,
         )
-        .with_usd_reference_token(usd_reference_token.map(|token| token.address))
+        .with_usd_reference_token(Some(usd_reference_token.address))
     };
 
     let verified_quoter = Arc::new(
@@ -429,12 +429,12 @@ pub async fn run(config: Configuration) {
     let volume_fees = Arc::new(
         shared::fee_engine::FeeEngineVolumeFees::new(
             &config.fee_engine,
+            usd_reference_token,
             chain,
             *native_token.address(),
             config.order_validation.canonical_batch_interval.is_some(),
         )
-        .expect("fee engine rules must load")
-        .with_usd_reference_token(usd_reference_token),
+        .expect("fee engine rules must load"),
     );
 
     let order_validator = OrderValidator::new(

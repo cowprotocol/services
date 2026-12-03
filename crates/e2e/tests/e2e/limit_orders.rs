@@ -1106,6 +1106,7 @@ async fn no_liquidity_limit_order(web3: Web3) {
                 drivers: vec![Solver::test("test_solver", solver.address())],
                 unsupported_tokens: vec![*unsupported.address()],
                 fee_engine: fee_engine_config(
+                    *onchain.contracts().weth.address(),
                     r#"
 [[rule]]
 name = "Default"

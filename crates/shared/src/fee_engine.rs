@@ -72,22 +72,19 @@ pub struct UsdReferenceToken {
 }
 
 impl UsdReferenceToken {
-    /// Reads the decimals of the token that `[fee-engine]` names. `None` when
-    /// the section names no token.
+    /// Reads the decimals of the token that `[fee-engine]` names.
     pub async fn fetch(
         config: &FeeEngineConfig,
         token_infos: &dyn TokenInfoFetching,
-    ) -> anyhow::Result<Option<Self>> {
-        let Some(address) = config.usd_reference_token else {
-            return Ok(None);
-        };
+    ) -> anyhow::Result<Self> {
+        let address = config.usd_reference_token;
         let decimals = token_infos
             .get_token_info(address)
             .await
             .with_context(|| format!("fetching the USD reference token {address}"))?
             .decimals
             .with_context(|| format!("the USD reference token {address} has no decimals"))?;
-        Ok(Some(Self { address, decimals }))
+        Ok(Self { address, decimals })
     }
 
     /// The native atoms that one USD is worth, from the token's auction price.
@@ -142,15 +139,17 @@ pub fn fast_path_partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
 pub struct FeeEngineVolumeFees {
     rules: RuleSet,
     canonical_batches: bool,
-    usd_reference_token: Option<UsdReferenceToken>,
+    usd_reference_token: UsdReferenceToken,
 }
 
 impl FeeEngineVolumeFees {
     /// Loads the rules of `[fee-engine]` for `chain`, with the list
-    /// `wrapped_native` added. `canonical_batches` tells whether the orderbook
-    /// runs canonical batches.
+    /// `wrapped_native` added. `usd_reference_token` is the token of the
+    /// section. `canonical_batches` tells whether the orderbook runs canonical
+    /// batches.
     pub fn new(
         config: &FeeEngineConfig,
+        usd_reference_token: UsdReferenceToken,
         chain: Chain,
         native_token: Address,
         canonical_batches: bool,
@@ -159,15 +158,8 @@ impl FeeEngineVolumeFees {
         Ok(Self {
             rules,
             canonical_batches,
-            usd_reference_token: None,
+            usd_reference_token,
         })
-    }
-
-    /// Sets the token that gives the price of USD. Without it no order has a
-    /// volume.
-    pub fn with_usd_reference_token(mut self, token: Option<UsdReferenceToken>) -> Self {
-        self.usd_reference_token = token;
-        self
     }
 
     /// The native prices a quote was computed with, rounded as the autopilot
@@ -184,10 +176,11 @@ impl FeeEngineVolumeFees {
                 .and_then(to_normalized_price)
                 .as_ref()
                 .map(auction_native_price),
-            usd: self.usd_reference_token.and_then(|token| {
-                let price = quote.data.usd_token_price.and_then(to_normalized_price)?;
-                Some(token.usd_native_price(&price))
-            }),
+            usd: quote
+                .data
+                .usd_token_price
+                .and_then(to_normalized_price)
+                .map(|price| self.usd_reference_token.usd_native_price(&price)),
         }
     }
 
@@ -331,13 +324,21 @@ fee = "volume(2)"
         FeeFactor::try_from(value).unwrap()
     }
 
+    const USDC_REFERENCE: UsdReferenceToken = UsdReferenceToken {
+        address: USDC,
+        decimals: 6,
+    };
+
     /// The engine with `rules` and, with `max_partner_fee_bps`, the cap.
     fn engine_with(rules: &str, max_partner_fee_bps: Option<u32>) -> FeeEngineVolumeFees {
         let cap = max_partner_fee_bps
             .map(|bps| format!("[partner-fees]\nmax-volume-bps = {bps}\n"))
             .unwrap_or_default();
-        let config = toml::from_str(&format!("{cap}{rules}")).unwrap();
-        FeeEngineVolumeFees::new(&config, Chain::Mainnet, WETH, false).unwrap()
+        let config = toml::from_str(&format!(
+            "usd-reference-token = \"0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48\"\n{cap}{rules}"
+        ))
+        .unwrap();
+        FeeEngineVolumeFees::new(&config, USDC_REFERENCE, Chain::Mainnet, WETH, false).unwrap()
     }
 
     fn engine(max_partner_fee_bps: Option<u32>) -> FeeEngineVolumeFees {
@@ -452,9 +453,7 @@ fee = "volume(2)"
 
     #[test]
     fn no_rules_charge_no_volume_fee() {
-        let engine =
-            FeeEngineVolumeFees::new(&FeeEngineConfig::default(), Chain::Mainnet, WETH, false)
-                .unwrap();
+        let engine = engine_with("", None);
         let (order, app_data) = (order(USDC, WETH), validated(VOLUME_PARTNER_FEES));
         assert_eq!(
             engine.quote_volume_fee(&order, &quote(), &app_data, None),
@@ -468,13 +467,34 @@ fee = "volume(2)"
 
     #[test]
     fn rules_must_load() {
-        let broken =
-            toml::from_str("[[rule]]\nname = 'x'\nwhen = 'true'\nfee = 'volume('\n").unwrap();
-        assert!(FeeEngineVolumeFees::new(&broken, Chain::Mainnet, WETH, false).is_err());
-        let missing_fee = toml::from_str("[[rule]]\nname = 'x'\nwhen = 'true'\n").unwrap();
-        let error = FeeEngineVolumeFees::new(&missing_fee, Chain::Mainnet, WETH, false)
-            .err()
-            .unwrap();
+        let broken = toml::from_str(
+            r#"
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
+[[rule]]
+name = "x"
+when = "true"
+fee = "volume("
+"#,
+        )
+        .unwrap();
+        assert!(
+            FeeEngineVolumeFees::new(&broken, USDC_REFERENCE, Chain::Mainnet, WETH, false).is_err()
+        );
+        let missing_fee = toml::from_str(
+            r#"
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
+[[rule]]
+name = "x"
+when = "true"
+"#,
+        )
+        .unwrap();
+        let error =
+            FeeEngineVolumeFees::new(&missing_fee, USDC_REFERENCE, Chain::Mainnet, WETH, false)
+                .err()
+                .unwrap();
         assert!(
             format!("{error:#}").contains("rule number 1 is malformed: missing field `fee`"),
             "{error:#}"
@@ -485,22 +505,41 @@ fee = "volume(2)"
     fn the_section_may_not_set_wrapped_native() {
         // The rule loads only with the list the host adds.
         let mut config: FeeEngineConfig = toml::from_str(
-            "[[rule]]\nname = 'x'\nwhen = 'order.sellToken in wrapped_native'\nfee = 'volume(1)'\n",
+            r#"
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
+[[rule]]
+name = "x"
+when = "order.sellToken in wrapped_native"
+fee = "volume(1)"
+"#,
         )
         .unwrap();
-        assert!(FeeEngineVolumeFees::new(&config, Chain::Mainnet, WETH, false).is_ok());
+        assert!(
+            FeeEngineVolumeFees::new(&config, USDC_REFERENCE, Chain::Mainnet, WETH, false).is_ok()
+        );
         config.lists = Some(toml::from_str("wrapped_native = []").unwrap());
-        assert!(FeeEngineVolumeFees::new(&config, Chain::Mainnet, WETH, false).is_err());
+        assert!(
+            FeeEngineVolumeFees::new(&config, USDC_REFERENCE, Chain::Mainnet, WETH, false).is_err()
+        );
     }
 
     #[test]
     fn drops_the_rules_specific_to_other_chains() {
         let config = toml::from_str(
-            "[[rule]]\nname = 'x'\nwhen = 'true'\nfee = 'volume(1)'\nspecific-to = ['gnosis']\n",
+            r#"
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
+[[rule]]
+name = "x"
+when = "true"
+fee = "volume(1)"
+specific-to = ["gnosis"]
+"#,
         )
         .unwrap();
         let fee = |chain| {
-            FeeEngineVolumeFees::new(&config, chain, WETH, false)
+            FeeEngineVolumeFees::new(&config, USDC_REFERENCE, chain, WETH, false)
                 .unwrap()
                 .quote_volume_fee(&order(USDC, WETH), &quote(), &validated("{}"), None)
         };
@@ -510,8 +549,10 @@ fee = "volume(2)"
 
     #[test]
     fn wait_for_cow_quotes_skip_the_volume_fee_only_with_canonical_batches() {
-        let config: FeeEngineConfig = toml::from_str(
+        let config = toml::from_str(
             r#"
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
 [[rule]]
 name = "Wait for CoW: no volume fee"
 when = "order.waitForCow"
@@ -527,9 +568,15 @@ fee = "[surplus(50, 98), volume(2)]"
         let fee = |wait_for_cow, canonical_batches| {
             let mut order = order(USDC, WETH);
             order.metadata.wait_for_cow = wait_for_cow;
-            FeeEngineVolumeFees::new(&config, Chain::Mainnet, WETH, canonical_batches)
-                .unwrap()
-                .quote_volume_fee(&order, &quote(), &validated("{}"), None)
+            FeeEngineVolumeFees::new(
+                &config,
+                USDC_REFERENCE,
+                Chain::Mainnet,
+                WETH,
+                canonical_batches,
+            )
+            .unwrap()
+            .quote_volume_fee(&order, &quote(), &validated("{}"), None)
         };
         assert_eq!(fee(true, true), None);
         assert_eq!(fee(true, false), Some(factor(0.0002)));
@@ -577,14 +624,9 @@ fee = "[surplus(50, 98), volume(2)]"
         assert_eq!(fees(Some(100), surplus_first), [protocol, factor(0.005)]);
     }
 
-    const USDC_REFERENCE: UsdReferenceToken = UsdReferenceToken {
-        address: USDC,
-        decimals: 6,
-    };
-
     #[test]
     fn quote_native_prices_are_rounded_as_the_autopilot_stores_them() {
-        let engine = engine(None).with_usd_reference_token(Some(USDC_REFERENCE));
+        let engine = engine(None);
         let mut quote = quote();
         // The autopilot stores a whole number of native atoms per 1e18 token
         // atoms: 1033 for 1033.4, 4 for 3.7 and 251 for 250.9.
@@ -600,9 +642,6 @@ fee = "[surplus(50, 98), volume(2)]"
                 usd: Some(251e-18 * 1e6),
             }
         );
-        // Without a USD reference token the price of USD is absent.
-        assert_eq!(self::engine(None).quote_native_prices(&quote).usd, None);
-
         // Less than 1 native atom per 1e18 token atoms: the autopilot has none.
         quote.data.fee_parameters.sell_token_price = 0.4e-18;
         // A quote stored before the database kept these prices.
@@ -619,7 +658,7 @@ name = "Large: 1 bps"
 when = "order.?volume.hasValue() && order.volume >= 100000.0"
 fee = "volume(1)"
 "#;
-        let engine = engine_with(rules, None).with_usd_reference_token(Some(USDC_REFERENCE));
+        let engine = engine_with(rules, None);
         // The order sells 1000 atoms for 2000 atoms. One USD is 2.5e14 native
         // atoms, so one sell atom of 3e16 native atoms is 120 USD.
         let quote = |sell_token_price, usd_token_price| {

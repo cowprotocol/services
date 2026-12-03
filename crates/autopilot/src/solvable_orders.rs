@@ -256,11 +256,7 @@ impl SolvableOrdersCache {
                         .as_ref()
                         .map(|calculator| calculator.usd_reference_token())
                         .into_iter()
-                        .chain(
-                            self.protocol_fees
-                                .usd_reference_token()
-                                .map(|token| token.address),
-                        ),
+                        .chain([self.protocol_fees.usd_reference_token().address]),
                 ),
             )
             .await;
@@ -303,10 +299,10 @@ impl SolvableOrdersCache {
         // One time for the whole auction, so time-dependent fees are
         // consistent.
         let now = chrono::Utc::now();
-        let usd_native_price = self
-            .protocol_fees
-            .usd_reference_token()
-            .and_then(|token| Some(token.usd_native_price(prices.get(&token.address)?)));
+        let usd_reference_token = self.protocol_fees.usd_reference_token();
+        let usd_native_price = prices
+            .get(&usd_reference_token.address)
+            .map(|price| usd_reference_token.usd_native_price(price));
         let (orders, skipped): (Vec<_>, Vec<_>) =
             tracing::info_span!("assemble_orders").in_scope(|| {
                 // TODO: evaluate the fees of the orders in parallel; the fee

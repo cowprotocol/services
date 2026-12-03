@@ -107,7 +107,7 @@ async fn wait_for_cow_test(web3: Web3) {
                     canonical_batch_interval: Some(interval),
                     ..RunLoopConfig::test_default()
                 },
-                fee_engine: fee_engine_config(FEE_RULES),
+                fee_engine: fee_engine_config(*onchain.contracts().weth.address(), FEE_RULES),
                 ..AutopilotConfiguration::test("test_solver", solver.address())
             },
             OrderbookConfiguration {
@@ -115,7 +115,7 @@ async fn wait_for_cow_test(web3: Web3) {
                     canonical_batch_interval: Some(interval),
                     ..Default::default()
                 },
-                fee_engine: fee_engine_config(FEE_RULES),
+                fee_engine: fee_engine_config(*onchain.contracts().weth.address(), FEE_RULES),
                 ..OrderbookConfiguration::test_default()
             },
             solver,
