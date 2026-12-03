@@ -258,8 +258,7 @@ lowercase. An order with every field set looks like this (hashes shortened):
   "fastPath": false,
   "waitForCow": true,
   "inMarket": true,
-  "sellTokenNativePrice": 3.3e8,
-  "buyTokenNativePrice": 1.0,
+  "volume": 2500.0,
   "ethflowData": {
     "userValidTo": 1793284991
   }
@@ -269,17 +268,20 @@ lowercase. An order with every field set looks like this (hashes shortened):
 `inMarket` is `OrderView::in_market` as the host passes it. The engine does not
 check it: the host must pass false when the order has no quote.
 
-`sellTokenNativePrice` and `buyTokenNativePrice` are `OrderView::native_prices`
-as the host passes them: the native token atoms that one atom of the token is
-worth, as a double. `order.sellAmount * order.sellTokenNativePrice` is the
-sell amount in native atoms (wei on mainnet), so a size threshold does not
-need a list of tokens. The size of a buy order is
-`order.buyAmount * order.buyTokenNativePrice`: its `sellAmount` is a limit
-that the user sets. A price is absent when the host has none: read it with
-`.?`. The hosts pass:
+`volume` is the size of the order in USD, as a double. The engine computes
+it from the amount that the order fixes: the `sellAmount` of a sell order and
+the `buyAmount` of a buy order. The other amount is only a limit that the user
+sets, so it does not measure the order. A threshold on `volume` needs no list
+of tokens, and it is the same amount on each chain.
 
-- Autopilot auction: the auction's native prices. Every order in an
-  auction has both.
+The engine converts the amount with `OrderView::native_prices` as the host
+passes them: the native price of the token and the native price of USD. The
+price of USD comes from the token that `usd-reference-token` names in
+`[fee-engine]`, e.g. USDC. `volume` is absent when the host has no price for
+the token or for USD, and always when `usd-reference-token` is not set: read
+it with `.?`. The hosts pass:
+
+- Autopilot auction: the auction's native prices.
 - Autopilot fast path: the prices stored with the quote's competition.
 - Orderbook quote: the prices the quote was computed with.
 - Orderbook order placement (fast-path check): the prices of the order's
@@ -287,16 +289,14 @@ that the user sets. A price is absent when the host has none: read it with
 
 The autopilot stores a price as an integer number of native atoms per 1e18
 token atoms. The orderbook rounds its prices in the same way, so both
-services give a rule the same price for the same quote.
+services give a rule the same volume for the same quote.
 
 The quote and the auction get their prices from different estimators at
 different times. An order near a threshold can therefore match one rule
-when quoted and another in the auction, as with `inMarket`. The native
-token is different on each chain (ETH, xDAI, BNB, AVAX, XPL), so a
-threshold in native units is a different amount on each chain.
+when quoted and another in the auction, as with `inMarket`.
 
 ```
-when: order.kind == "sell" && order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 1e20
+when: order.?volume.orValue(0.0) >= 100000.0
 fee:  volume(1)
 ```
 

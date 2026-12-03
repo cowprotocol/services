@@ -34,6 +34,10 @@ pub struct StagedQuoteCompetition {
     pub side: OrderKind,
     /// Native prices captured at quote time.
     pub native_prices: HashMap<Address, U256>,
+    /// Native price of the USD reference token captured at quote time.
+    /// `None` when the quote has none.
+    #[serde(default)]
+    pub usd_token_price: Option<U256>,
     /// One entry per participating solver. Ordered from best to worst
     /// so the winning solver is always at index 0.
     pub solutions: Vec<StagedSolution>,
@@ -152,6 +156,7 @@ async fn stage_competition(
         buy_token: data.request.buy_token,
         side: data.request.kind,
         native_prices: build_native_prices(data),
+        usd_token_price: data.metadata.usd_token_price.and_then(to_normalized_price),
         solutions,
     };
     let json = serde_json::to_value(&competition)

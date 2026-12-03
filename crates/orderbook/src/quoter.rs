@@ -165,9 +165,9 @@ impl QuoteHandler {
 
         let volume_fee = self.volume_fees.quote_volume_fee(
             &quote_order(request, &quote, valid_to, &app_data),
+            &quote,
             &app_data,
             app_code.as_deref(),
-            shared::fee_engine::quote_native_prices(&quote),
         );
         let adjusted = get_vol_fee_adjusted_quote_data(&quote, &request.side, volume_fee)
             .map_err(|err| OrderQuoteError::CalculateQuote(err.into()))?;
@@ -228,9 +228,9 @@ impl QuoteHandler {
                 };
                 let volume_fee = volume_fees.quote_volume_fee(
                     &quote_order(&request, &quote, valid_to, &app_data),
+                    &quote,
                     &app_data,
                     app_code.as_deref(),
-                    shared::fee_engine::quote_native_prices(&quote),
                 );
                 let response = get_vol_fee_adjusted_quote_data(&quote, &request.side, volume_fee)
                     .map_err(|err| OrderQuoteError::CalculateQuote(err.into()))
@@ -564,6 +564,7 @@ mod tests {
                 quoted_buy_amount: buy_amount,
                 fee_parameters: Default::default(),
                 buy_token_price: None,
+                usd_token_price: None,
                 kind: model::order::OrderKind::Sell,
                 expiration: chrono::Utc::now(),
                 quote_kind: database::quotes::QuoteKind::Standard,

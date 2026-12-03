@@ -490,6 +490,12 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         None => None,
     };
 
+    let usd_reference_token = shared::fee_engine::UsdReferenceToken::fetch(
+        &config.fee_engine,
+        token_info_fetcher.as_ref(),
+    )
+    .await
+    .expect("fee engine USD reference token must load");
     let protocol_fees = Arc::new(
         fee_engine::FeeEngineFees::new(
             &config.fee_engine,
@@ -498,7 +504,8 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
             &config.surplus_capturing_jit_order_owners,
             config.run_loop.canonical_batch_interval.is_some(),
         )
-        .expect("fee engine rules must load"),
+        .expect("fee engine rules must load")
+        .with_usd_reference_token(usd_reference_token),
     );
     let surplus_capturing_jit_order_owners =
         Arc::new(config.surplus_capturing_jit_order_owners.clone());

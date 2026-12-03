@@ -188,7 +188,7 @@ pub struct SampleOrderError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
     /// Every optional field present, every timestamp `now`, amounts and
-    /// native prices 1.
+    /// `volume` 1.
     Full,
     /// No optional field present; otherwise the same.
     Bare,
@@ -464,11 +464,12 @@ pub(crate) fn full_sample_order(now: DateTime<Utc>) -> Order {
     order
 }
 
-/// Both native prices set to 1, for the full sample order.
+/// Every native price set to 1, for the full sample order.
 pub(crate) fn sample_native_prices() -> NativePrices {
     NativePrices {
         sell_token: Some(1.),
         buy_token: Some(1.),
+        usd: Some(1.),
     }
 }
 
@@ -760,7 +761,7 @@ mod tests {
             ),
             rule(
                 "Size",
-                "order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 1e20",
+                "order.?volume.orValue(0.0) >= 100000.0",
                 "volume(1)",
             ),
         ])
@@ -779,11 +780,7 @@ mod tests {
             ),
             rule("Misspelt", "order.sellAmout > 0", "volume(1)"),
             rule("App code", "order.appData.appCode == 'sample'", "no_fee()"),
-            rule(
-                "Unguarded price",
-                "order.buyTokenNativePrice > 0.0",
-                "no_fee()",
-            ),
+            rule("Unguarded volume", "order.volume > 0.0", "no_fee()"),
         ])
         .unwrap_err();
         let reported: Vec<_> = errors
@@ -797,7 +794,7 @@ mod tests {
                 ("Unguarded", Field::When, Sample::Bare),
                 ("Last field only", Field::When, Sample::Bare),
                 ("App code", Field::When, Sample::Bare),
-                ("Unguarded price", Field::When, Sample::Bare),
+                ("Unguarded volume", Field::When, Sample::Bare),
             ]
         );
         assert!(errors.iter().all(|error| matches!(

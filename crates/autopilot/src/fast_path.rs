@@ -226,6 +226,9 @@ impl FastPathHandler {
             buy_token: prices
                 .get(&pending.model_order.data.buy_token)
                 .map(auction_native_price),
+            usd: self.protocol_fees.usd_reference_token().and_then(|token| {
+                Some(token.usd_native_price(staged.data.usd_token_price.as_ref()?))
+            }),
         };
         // Volume-only: fast-path settles at the quoted price, so any
         // policy that requires a surplus baseline doesn't apply.

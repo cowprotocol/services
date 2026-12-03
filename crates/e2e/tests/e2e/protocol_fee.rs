@@ -75,8 +75,8 @@ async fn local_node_volume_fee_charged_on_same_token_when_enabled() {
 
 #[tokio::test]
 #[ignore]
-async fn local_node_volume_fee_by_native_order_size() {
-    run_test(volume_fee_by_native_order_size).await;
+async fn local_node_volume_fee_by_order_volume() {
+    run_test(volume_fee_by_order_volume).await;
 }
 
 #[tokio::test]
@@ -1434,29 +1434,34 @@ async fn volume_fee_dropped_on_same_token(web3: Web3) {
     assert_volume_fee(different_token_trade, *token.address(), 0.01, sell_amount);
 }
 
-/// A rule reads the native price of the sell token to measure the size of an
-/// order. A large order pays 0.1%, a small one 1%, on the quote and on the
-/// settled trade. The threshold of 5 ETH is far from both orders, so the
-/// price estimates do not change the result.
-async fn volume_fee_by_native_order_size(web3: Web3) {
+/// A rule reads the volume of an order in USD. A large order pays 0.1%, a
+/// small one 1%, on the quote and on the settled trade. WETH is the USD
+/// reference token (the test tokens have no decimals), so the volume of an
+/// order is its size in ETH. The threshold of 5 is far from both orders, so
+/// the price estimates do not change the result.
+async fn volume_fee_by_order_volume(web3: Web3) {
     let (onchain, solver, trader) = deploy_with_solver_and_trader(web3).await;
     let [token] = onchain
         .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
         .await;
-    let rules = r#"
+    let weth = *onchain.contracts().weth.address();
+    let rules = format!(
+        r#"
+usd-reference-token = "{weth:?}"
+
 [[rule]]
 name = "Large"
-when = "order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 5e18"
+when = "order.?volume.orValue(0.0) >= 5.0"
 fee = "volume(10)"
 
 [[rule]]
 name = "Default"
 when = "true"
 fee = "volume(100)"
-"#;
-    let services = start_protocol_with_rules(&onchain, solver, &trader, rules).await;
+"#
+    );
+    let services = start_protocol_with_rules(&onchain, solver, &trader, &rules).await;
 
-    let weth = *onchain.contracts().weth.address();
     let valid_to = model::time::now_in_epoch_seconds() + 300;
     let (small, large) = (1u64.eth(), 10u64.eth());
 

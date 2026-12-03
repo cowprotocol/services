@@ -286,6 +286,9 @@ mod tests {
         [order-quoting]
         price-estimation-drivers = []
 
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
         [fee-engine.partner-fees]
         max-volume-bps = 500
 
@@ -298,6 +301,12 @@ mod tests {
         let config: Configuration = toml::from_str(toml).unwrap();
 
         let fee_engine = config.fee_engine;
+        assert_eq!(
+            fee_engine.usd_reference_token,
+            Some(alloy_primitives::address!(
+                "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            ))
+        );
         assert_eq!(fee_engine.rules.unwrap().as_array().unwrap().len(), 1);
         assert_eq!(
             fee_engine.partner_fees.unwrap()["max-volume-bps"].as_integer(),

@@ -13,7 +13,7 @@ use {
     chrono::{DateTime, Utc},
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
     fee_engine::{Evaluation, Fee, Match, NativePrices, RuleSet, Skipped},
-    shared::fee_engine::load_host_rules,
+    shared::fee_engine::{UsdReferenceToken, load_host_rules},
     std::collections::BTreeMap,
 };
 
@@ -27,6 +27,7 @@ const JIT_OWNERS: &str = "jit_owners";
 pub struct FeeEngineFees {
     rules: RuleSet,
     canonical_batches: bool,
+    usd_reference_token: Option<UsdReferenceToken>,
 }
 
 impl FeeEngineFees {
@@ -49,7 +50,19 @@ impl FeeEngineFees {
         Ok(Self {
             rules,
             canonical_batches,
+            usd_reference_token: None,
         })
+    }
+
+    /// Sets the token that gives the price of USD. Without it no order has a
+    /// volume.
+    pub fn with_usd_reference_token(mut self, token: Option<UsdReferenceToken>) -> Self {
+        self.usd_reference_token = token;
+        self
+    }
+
+    pub fn usd_reference_token(&self) -> Option<UsdReferenceToken> {
+        self.usd_reference_token
     }
 
     fn evaluate(
@@ -89,7 +102,7 @@ impl FeeEngineFees {
 
     /// The fee policies of an order in an auction, protocol then partner, and
     /// the rules that the evaluation skipped. `native_prices` are the
-    /// auction's prices of the order's tokens.
+    /// auction's prices of the order's tokens and of USD.
     pub fn auction_fees(
         &self,
         order: &boundary::Order,
@@ -427,12 +440,12 @@ fee = "volume(2)"
     }
 
     #[test]
-    fn rules_measure_auction_orders_with_native_prices() {
+    fn rules_measure_auction_orders_by_their_volume() {
         let config = toml::from_str(
             r#"
 [[rule]]
 name = "Large: 1 bps"
-when = "order.sellAmount * order.?sellTokenNativePrice.orValue(0.0) >= 1e20"
+when = "order.?volume.orValue(0.0) >= 100000.0"
 fee = "volume(1)"
 "#,
         )
@@ -440,40 +453,27 @@ fee = "volume(1)"
         let engine = FeeEngineFees::new(&config, Chain::Mainnet, WETH, &[], false).unwrap();
         // The order sells 1000 atoms of USDC.
         let order = order(USDC, WETH, None);
-
-        // At 1e17 native atoms per atom of USDC, the order sells 1e20 native
-        // atoms.
-        assert_eq!(
+        let fees = |sell_token, usd| {
+            let native_prices = NativePrices {
+                sell_token,
+                buy_token: None,
+                usd,
+            };
             engine
-                .auction_fees(
-                    &order,
-                    None,
-                    NativePrices {
-                        sell_token: Some(1e17),
-                        buy_token: None,
-                    },
-                    Utc::now(),
-                )
-                .0,
+                .auction_fees(&order, None, native_prices, Utc::now())
+                .0
+        };
+
+        // One USD is 2.5e14 native atoms. At 3e16 native atoms per atom of
+        // USDC the order sells 120,000 USD, at 2e16 it sells 80,000 USD.
+        assert_eq!(
+            fees(Some(3e16), Some(2.5e14)),
             [volume(0.0001, Origin::Protocol)]
         );
-
-        // At 1e16 native atoms per atom of USDC, the order sells 1e19 native
-        // atoms.
-        assert_eq!(
-            engine
-                .auction_fees(
-                    &order,
-                    None,
-                    NativePrices {
-                        sell_token: Some(1e16),
-                        buy_token: None,
-                    },
-                    Utc::now(),
-                )
-                .0,
-            []
-        );
+        assert_eq!(fees(Some(2e16), Some(2.5e14)), []);
+        // Without a price the order has no volume.
+        assert_eq!(fees(Some(3e16), None), []);
+        assert_eq!(fees(None, Some(2.5e14)), []);
     }
 
     #[test]
