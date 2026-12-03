@@ -43,7 +43,7 @@ struct Config {
 
     /// Units of gas that get added to the gas estimate of orders that need a
     /// flashloan to account for taking out and repaying the loan.
-    #[serde(default)]
+    #[serde(default = "default_flashloan_gas_cost")]
     flashloan_gas_cost: u64,
 
     /// The amount of the native token to use to estimate native price of a
@@ -98,4 +98,11 @@ pub async fn load(path: &Path) -> solver::Config {
 /// (not accounting for the cost of additional interactions)
 fn default_gas_offset() -> i64 {
     SETTLEMENT_OVERHEAD.try_into().unwrap()
+}
+
+/// Gas that flashloan orders (e.g. Aave debt swaps) typically need on top of a
+/// regular single order settlement. Besides the flashloan itself this covers
+/// the hooks that such orders usually come with.
+fn default_flashloan_gas_cost() -> u64 {
+    625_000
 }
