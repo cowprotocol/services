@@ -352,7 +352,7 @@ impl From<infra::persistence::DatabaseError> for Error {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ExecutionStarted {
     pub auction_id: AuctionId,
     pub solver: eth::Address,
@@ -367,6 +367,11 @@ pub struct ExecutionEnded {
     pub auction_id: AuctionId,
     pub solver: eth::Address,
     pub solution_uid: usize,
+    /// Start fields are carried along so the end write can be an upsert that
+    /// creates the row even if the started insert never landed.
+    pub start_timestamp: DateTime<Utc>,
+    pub start_block: u64,
+    pub deadline_block: u64,
     pub end_timestamp: DateTime<Utc>,
     pub end_block: u64,
     pub outcome: String,

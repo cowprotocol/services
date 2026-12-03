@@ -1047,22 +1047,26 @@ mod tests {
         let solution_uid = 2; // winning solution holding order 2
         let deadline_block = 10; // still ahead of the queried block (5) below
         let solver: Address = Default::default();
+        let start_timestamp = chrono::Utc::now();
         settlement_executions::insert(
             &mut db,
             auction_id,
             solver,
             solution_uid,
-            chrono::Utc::now(), // start_timestamp
-            5,                  // start_block
+            start_timestamp, // start_timestamp
+            5,               // start_block
             deadline_block,
         )
         .await
         .unwrap();
-        settlement_executions::update(
+        settlement_executions::upsert(
             &mut db,
             auction_id,
             solver,
             solution_uid,
+            start_timestamp,
+            5,
+            deadline_block,
             chrono::Utc::now(),                          // end_timestamp
             6,                                           // end_block
             "driver failed: FailedToSubmit".to_string(), // non-success outcome
@@ -1078,12 +1082,13 @@ mod tests {
         );
     }
 
-    /// If the execution end write races ahead of the start insert, the UPDATE
-    /// is a no-op and the row keeps `outcome = NULL`, so `fetch_in_flight_orders`
-    /// still treats the order as in-flight until the auction deadline.
+    /// The end write is an upsert and the start write is `ON CONFLICT DO
+    /// NOTHING`, so their order does not matter: even if the end write lands
+    /// first (or the start insert fails), the row ends up with a non-NULL
+    /// outcome and `fetch_in_flight_orders` releases the order.
     #[tokio::test]
     #[ignore]
-    async fn postgres_out_of_order_settlement_execution_end_leaves_orders_in_flight() {
+    async fn postgres_settlement_execution_writes_are_order_independent() {
         let mut db = PgConnection::connect("postgresql://").await.unwrap();
         let mut db = db.begin().await.unwrap();
         crate::clear_DANGER_(&mut db).await.unwrap();
@@ -1120,45 +1125,58 @@ mod tests {
         let auction_id = 1;
         let solution_uid = 2;
         let solver: Address = Default::default();
+        let start_timestamp = chrono::Utc::now();
 
-        settlement_executions::update(
+        // End write first: creates the row on its own.
+        settlement_executions::upsert(
             &mut db,
             auction_id,
             solver,
             solution_uid,
+            start_timestamp,
+            5,
+            10,
             chrono::Utc::now(),
             6,
             "driver failed: FailedToSubmit".to_string(),
         )
         .await
         .unwrap();
+        // Start write second: must not clobber the end fields.
         settlement_executions::insert(
             &mut db,
             auction_id,
             solver,
             solution_uid,
-            chrono::Utc::now(),
+            start_timestamp,
             5,
             10,
         )
         .await
         .unwrap();
 
-        let still_in_flight = fetch_in_flight_orders(&mut db, 5).await.unwrap();
-        assert_eq!(still_in_flight, vec![order_uid]);
-
-        settlement_executions::update(
-            &mut db,
-            auction_id,
-            solver,
-            solution_uid,
-            chrono::Utc::now(),
-            6,
-            "driver failed: FailedToSubmit".to_string(),
-        )
-        .await
-        .unwrap();
         let released = fetch_in_flight_orders(&mut db, 5).await.unwrap();
-        assert!(released.is_empty());
+        assert!(
+            released.is_empty(),
+            "order should be released from in-flight regardless of write order, got {released:?}"
+        );
+
+        let executions = settlement_executions::read_by_auction_ids(&mut db, &[auction_id])
+            .await
+            .unwrap();
+        assert_eq!(executions.len(), 1);
+        let execution = &executions[0];
+        assert_eq!(
+            execution.start_timestamp.timestamp(),
+            start_timestamp.timestamp()
+        );
+        assert_eq!(execution.start_block, 5);
+        assert_eq!(execution.deadline_block, 10);
+        assert_eq!(execution.end_block, Some(6));
+        assert_eq!(
+            execution.outcome.as_deref(),
+            Some("driver failed: FailedToSubmit")
+        );
+        assert!(execution.end_timestamp.is_some());
     }
 }

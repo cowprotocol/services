@@ -103,13 +103,18 @@ impl SettleCall {
             )));
         }
 
-        let started = self.store_execution_started(
+        // The started and ended writes are order independent in the database
+        // layer (end write is an upsert, start write is `ON CONFLICT DO
+        // NOTHING`), so they can run on independent background tasks.
+        let execution_started = ExecutionStarted {
             auction_id,
             solver,
             solution_uid,
-            current_block,
-            deadline,
-        );
+            start_timestamp: chrono::Utc::now(),
+            start_block: current_block,
+            deadline_block: deadline,
+        };
+        self.store_execution_started(execution_started.clone());
 
         let settle = request
             .send(driver, self.max_settlement_transaction_wait)
@@ -131,60 +136,39 @@ impl SettleCall {
             }
         };
 
-        self.store_execution_ended(
-            solver,
-            auction_id,
-            solution_uid,
-            &result,
-            started,
-        );
+        self.store_execution_ended(&result, execution_started);
 
         result
     }
 
     /// Stores settlement execution started event in the DB in a background
     /// task to not block the caller.
-    fn store_execution_started(
-        &self,
-        auction_id: i64,
-        solver: eth::Address,
-        solution_uid: usize,
-        start_block: u64,
-        deadline_block: u64,
-    ) -> tokio::task::JoinHandle<()> {
+    fn store_execution_started(&self, execution_started: ExecutionStarted) {
         let persistence = self.persistence.clone();
         tokio::spawn(async move {
-            let execution_started = ExecutionStarted {
-                auction_id,
-                solver,
-                solution_uid,
-                start_timestamp: chrono::Utc::now(),
-                start_block,
-                deadline_block,
-            };
-
             if let Err(err) = persistence
                 .store_settlement_execution_started(execution_started)
                 .await
             {
                 tracing::error!(?err, "failed to store settlement execution event");
             }
-        })
+        });
     }
 
     /// Stores settlement execution ended event in the DB in a background task
-    /// to not block the caller.
-    fn store_execution_ended(
-        &self,
-        solver: eth::Address,
-        auction_id: i64,
-        solution_uid: usize,
-        result: &Result<TxId, SettleError>,
-        started: tokio::task::JoinHandle<()>,
-    ) {
+    /// to not block the caller. The start fields of `started` are forwarded so
+    /// the end write can upsert the row even if the started insert has not
+    /// committed yet or failed.
+    fn store_execution_ended(&self, result: &Result<TxId, SettleError>, started: ExecutionStarted) {
         let end_timestamp = chrono::Utc::now();
         let current_block = self.eth.current_block().borrow().number;
         let persistence = self.persistence.clone();
+        let auction_id = started.auction_id;
+        let solver = started.solver;
+        let solution_uid = started.solution_uid;
+        let start_timestamp = started.start_timestamp;
+        let start_block = started.start_block;
+        let deadline_block = started.deadline_block;
         let outcome = match result {
             Ok(_) => "success".to_string(),
             Err(SettleError::Timeout) => "timeout".to_string(),
@@ -192,17 +176,13 @@ impl SettleCall {
         };
 
         tokio::spawn(async move {
-            if let Err(err) = started.await {
-                tracing::error!(
-                    ?err,
-                    "failed to join settlement execution started persistence task"
-                );
-            }
-
             let execution_ended = ExecutionEnded {
                 auction_id,
                 solver,
                 solution_uid,
+                start_timestamp,
+                start_block,
+                deadline_block,
                 end_timestamp,
                 end_block: current_block,
                 outcome,
@@ -259,37 +239,5 @@ impl SettleCall {
             }
         }
         Err(SettleError::Timeout)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    /// Regression for #5031: the end persistence must not update the DB row
-    /// before the started insert task has finished.
-    #[tokio::test]
-    async fn settlement_execution_end_waits_for_started_persistence() {
-        let stage = Arc::new(AtomicUsize::new(0));
-        let started = {
-            let stage = stage.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                stage.store(1, Ordering::SeqCst);
-            })
-        };
-        let stage_for_end = stage.clone();
-        tokio::spawn(async move {
-            if let Err(err) = started.await {
-                panic!("started task panicked: {err}");
-            }
-            stage_for_end.store(2, Ordering::SeqCst);
-        })
-        .await
-        .unwrap();
-        assert_eq!(stage.load(Ordering::SeqCst), 2);
     }
 }
