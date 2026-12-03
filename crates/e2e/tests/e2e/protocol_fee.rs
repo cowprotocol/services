@@ -1435,30 +1435,37 @@ async fn volume_fee_dropped_on_same_token(web3: Web3) {
 }
 
 /// A rule reads the volume of an order in USD. A large order pays 0.1%, a
-/// small one 1%, on the quote and on the settled trade. WETH is the USD
-/// reference token (the test tokens have no decimals), so the volume of an
-/// order is its size in ETH. The threshold of 5 is far from both orders, so
-/// the price estimates do not change the result.
+/// small one 1%, on the quote and on the settled trade. The USD reference
+/// token trades at 2000 per WETH and the bought token at 100 per WETH, so a
+/// service that reads the price of another token computes another volume.
+/// The orders are 2,000 USD and 20,000 USD. The threshold of 10,000 USD is far
+/// from both, so the price estimates do not change the result.
 async fn volume_fee_by_order_volume(web3: Web3) {
     let (onchain, solver, trader) = deploy_with_solver_and_trader(web3).await;
+    let tokens_per_weth = U256::from(100);
     let [token] = onchain
-        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
+        .deploy_tokens_with_weth_uni_v2_pools(100_000u64.eth(), 1_000u64.eth())
+        .await;
+    // The reference token must have `decimals()`, which `token` does not.
+    let usd = onchain
+        .deploy_cow_weth_pool(2_000_000u64.eth(), 2_000_000u64.eth(), 1_000u64.eth())
         .await;
     let weth = *onchain.contracts().weth.address();
     let rules = format!(
         r#"
-usd-reference-token = "{weth:?}"
+usd-reference-token = "{:?}"
 
 [[rule]]
 name = "Large"
-when = "order.?volume.orValue(0.0) >= 5.0"
+when = "order.?volume.orValue(0.0) >= 10000.0"
 fee = "volume(10)"
 
 [[rule]]
 name = "Default"
 when = "true"
 fee = "volume(100)"
-"#
+"#,
+        usd.address()
     );
     let services = start_protocol_with_rules(&onchain, solver, &trader, &rules).await;
 
@@ -1514,10 +1521,16 @@ fee = "volume(100)"
     .await
     .expect("Timeout waiting for the orders to settle");
 
+    // The fee is in the buy token: about 100 tokens for each WETH sold.
     let small_trade = &services.get_trades(&uids[0]).await.unwrap()[0];
-    assert_volume_fee(small_trade, *token.address(), 0.01, small);
+    assert_volume_fee(small_trade, *token.address(), 0.01, small * tokens_per_weth);
     let large_trade = &services.get_trades(&uids[1]).await.unwrap()[0];
-    assert_volume_fee(large_trade, *token.address(), 0.001, large);
+    assert_volume_fee(
+        large_trade,
+        *token.address(),
+        0.001,
+        large * tokens_per_weth,
+    );
 }
 
 /// Counterpart to [`volume_fee_dropped_on_same_token`]: without the rule that

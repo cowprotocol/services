@@ -160,7 +160,7 @@ fn volume(order: &OrderData, prices: NativePrices) -> Option<f64> {
         OrderKind::Sell => (order.sell_amount, prices.sell_token?),
         OrderKind::Buy => (order.buy_amount, prices.buy_token?),
     };
-    let volume = as_double(amount) * price / prices.usd?;
+    let volume = f64::from(amount) * price / prices.usd?;
     volume.is_finite().then_some(volume)
 }
 
@@ -169,15 +169,12 @@ fn double(value: f64) -> Box<dyn Val> {
 }
 
 /// A decimal amount as a double, rounded once from its plain text.
-fn as_double(decimal: impl ToString) -> f64 {
-    decimal
+fn number(decimal: impl ToString) -> Option<Box<dyn Val>> {
+    let number: f64 = decimal
         .to_string()
         .parse()
-        .expect("decimals parse as doubles")
-}
-
-fn number(decimal: impl ToString) -> Option<Box<dyn Val>> {
-    Some(double(as_double(decimal)))
+        .expect("decimals parse as doubles");
+    Some(double(number))
 }
 
 fn is_hex(text: &str) -> bool {
@@ -576,6 +573,13 @@ mod tests {
         assert_eq!(volume(OrderKind::Buy, no_buy), None);
         assert_eq!(volume(OrderKind::Sell, no_usd), None);
         assert_eq!(volume(OrderKind::Buy, no_usd), None);
+
+        // A price of USD of zero gives no volume, not an infinite one.
+        let zero_usd = NativePrices {
+            usd: Some(0.),
+            ..prices
+        };
+        assert_eq!(volume(OrderKind::Sell, zero_usd), None);
     }
 
     #[test]

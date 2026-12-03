@@ -1291,6 +1291,12 @@ mod tests {
                 move |q, _| *q == buy_token
             })
             .returning(|_, _| async { Ok(0.2) }.boxed());
+        // The quote also keeps the price of the USD reference token.
+        let usd_token = Address::repeat_byte(4);
+        native_price_estimator
+            .expect_estimate_native_price()
+            .withf(move |q, _| *q == usd_token)
+            .returning(|_, _| async { Ok(0.4) }.boxed());
 
         let gas_estimator = FakeGasPriceEstimator::new(gas_price);
 
@@ -1324,7 +1330,7 @@ mod tests {
                     gas_price: 2.,
                     buy_token_price: 0.2,
                     sell_token_price: 0.2,
-                    usd_token_price: None,
+                    usd_token_price: Some(0.4),
                 },
             )))
             .returning(|_| Ok(1337));
@@ -1339,7 +1345,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: Some(usd_token),
         };
 
         let competition = quoter.calculate_quote(parameters.clone()).await.unwrap();
@@ -1362,7 +1368,7 @@ mod tests {
                         sell_token_price: 0.2,
                     },
                     buy_token_price: Some(0.2),
-                    usd_token_price: None,
+                    usd_token_price: Some(0.4),
                     kind: OrderKind::Sell,
                     expiration: now + chrono::Duration::seconds(60i64),
                     quote_kind: QuoteKind::Standard,

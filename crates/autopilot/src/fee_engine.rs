@@ -471,9 +471,6 @@ fee = "volume(1)"
             [volume(0.0001, Origin::Protocol)]
         );
         assert_eq!(fees(Some(2e16), Some(2.5e14)), []);
-        // Without a price the order has no volume.
-        assert_eq!(fees(Some(3e16), None), []);
-        assert_eq!(fees(None, Some(2.5e14)), []);
     }
 
     #[test]

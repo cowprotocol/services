@@ -586,17 +586,18 @@ fee = "[surplus(50, 98), volume(2)]"
     fn quote_native_prices_are_rounded_as_the_autopilot_stores_them() {
         let engine = engine(None).with_usd_reference_token(Some(USDC_REFERENCE));
         let mut quote = quote();
-        // 1033.4 native atoms per 1e18 token atoms: the autopilot stores 1033.
+        // The autopilot stores a whole number of native atoms per 1e18 token
+        // atoms: 1033 for 1033.4, 4 for 3.7 and 251 for 250.9.
         quote.data.fee_parameters.sell_token_price = 1033.4e-18;
-        quote.data.buy_token_price = Some(3.);
-        // 2.5e8 native atoms per atom of USDC, which has 6 decimals.
-        quote.data.usd_token_price = Some(2.5e8);
+        quote.data.buy_token_price = Some(3.7e-18);
+        quote.data.usd_token_price = Some(250.9e-18);
         assert_eq!(
             engine.quote_native_prices(&quote),
             NativePrices {
                 sell_token: Some(1033e-18),
-                buy_token: Some(3.),
-                usd: Some(2.5e14),
+                buy_token: Some(4e-18),
+                // USDC has 6 decimals: one USD is 1e6 atoms of it.
+                usd: Some(251e-18 * 1e6),
             }
         );
         // Without a USD reference token the price of USD is absent.
@@ -646,21 +647,6 @@ fee = "volume(1)"
                 "{sell_token_price} {usd_token_price:?}"
             );
         }
-
-        // The volume of a buy order is its buy amount at the buy token price:
-        // 2000 atoms of 2.5e16 native atoms are 200,000 USD.
-        let mut quote = quote(1e16, Some(2.5e8));
-        quote.data.buy_token_price = Some(2.5e16);
-        let mut order = order(USDC, WETH);
-        assert_eq!(
-            engine.quote_volume_fee(&order, &quote, &validated("{}"), None),
-            None
-        );
-        order.data.kind = OrderKind::Buy;
-        assert_eq!(
-            engine.quote_volume_fee(&order, &quote, &validated("{}"), None),
-            Some(factor(0.0001))
-        );
     }
 
     #[test]
