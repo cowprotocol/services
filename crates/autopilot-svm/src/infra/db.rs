@@ -586,6 +586,9 @@ pub struct Competition {
     pub order_uids: Vec<Vec<u8>>,
     pub price_tokens: Vec<Vec<u8>>,
     pub price_values: Vec<BigDecimal>,
+    /// The penalty cap of each order in lamports, aligned with `order_uids`.
+    /// `None` when penalty caps are not configured.
+    pub penalty_caps_native: Option<Vec<BigDecimal>>,
     pub solutions: Vec<ProposedSolution>,
     pub reference_scores: Vec<ReferenceScore>,
     /// The policies of every order a ranked solution trades, in application
@@ -600,7 +603,7 @@ pub async fn persist_competition(pool: &sqlx::PgPool, competition: &Competition)
     let mut tx = pool.begin().await.context("begin competition persist")?;
     sqlx::query(
         "INSERT INTO solana.competition_auctions (id, tip_slot, deadline_slot, order_uids, \
-         price_tokens, price_values) VALUES ($1, $2, $3, $4, $5, $6)",
+         price_tokens, price_values, penalty_caps_native) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(competition.auction_id)
     .bind(competition.tip_slot)
@@ -608,6 +611,7 @@ pub async fn persist_competition(pool: &sqlx::PgPool, competition: &Competition)
     .bind(&competition.order_uids)
     .bind(&competition.price_tokens)
     .bind(&competition.price_values)
+    .bind(&competition.penalty_caps_native)
     .execute(&mut *tx)
     .await
     .context("insert competition auction")?;
@@ -1145,6 +1149,7 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
             order_uids: vec![charged.0.to_vec(), vec![2; 32]],
             price_tokens: vec![],
             price_values: vec![],
+            penalty_caps_native: None,
             solutions: vec![],
             reference_scores: vec![],
             fee_policies: vec![
@@ -1172,6 +1177,13 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
             ],
         };
         persist_competition(&pool, &competition).await.unwrap();
+        let caps: Option<Vec<BigDecimal>> = sqlx::query_scalar(
+            "SELECT penalty_caps_native FROM solana.competition_auctions WHERE id = 88",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(caps, None);
 
         type Row = (
             Vec<u8>,
