@@ -13,7 +13,7 @@ use {
     },
 };
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(try_from = "RawAuction<'static>")]
 pub struct Auction {
     pub id: Id,
