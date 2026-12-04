@@ -30,9 +30,14 @@ pub fn config_tmp_file<C: AsRef<[u8]>>(content: C) -> TempPath {
     file.into_temp_path()
 }
 
-/// The `[fee-engine]` section of a service config from its TOML.
-pub fn fee_engine_config(toml: &str) -> configs::fee_engine::FeeEngineConfig {
-    toml::from_str(toml).expect("fee engine section must parse")
+/// The `[fee-engine]` section of a service config with `usd_reference_token`
+/// and the `tables` as TOML.
+pub fn fee_engine_config(
+    usd_reference_token: ::alloy::primitives::Address,
+    tables: &str,
+) -> configs::fee_engine::FeeEngineConfig {
+    let toml = format!("usd-reference-token = \"{usd_reference_token}\"\n{tables}");
+    toml::from_str(&toml).expect("fee engine section must parse")
 }
 
 /// Reasonable default timeout for `wait_for_condition`.

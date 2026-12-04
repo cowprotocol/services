@@ -1440,7 +1440,11 @@ mod tests {
     fn no_volume_fees() -> Arc<FeeEngineVolumeFees> {
         Arc::new(
             FeeEngineVolumeFees::new(
-                &Default::default(),
+                &configs::test_util::TestDefault::test_default(),
+                crate::fee_engine::UsdReferenceToken {
+                    address: Address::ZERO,
+                    decimals: 6,
+                },
                 chain::Chain::Mainnet,
                 Address::ZERO,
                 false,

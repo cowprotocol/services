@@ -350,6 +350,8 @@ Stores quotes in order to determine whether it makes sense to allow a user to cr
  solver                | bytea              | not null | public address of the solver that provided this quote
  verified              | boolean            | not null | information if quote was verified
  metadata              | json               | not null | additional data associated with the quote in json format
+ buy\_token\_price     | double             | nullable | price of buy\_token in ETH. NULL for quotes stored before this column existed
+ usd\_token\_price     | double             | nullable | price of the USD reference token in ETH. NULL for quotes stored before this column existed or computed without that price
 
 Indexes:
 - PRIMARY KEY: btree(`id`)
