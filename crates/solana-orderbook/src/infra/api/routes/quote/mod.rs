@@ -3,6 +3,7 @@
 pub mod dto;
 
 use {
+    self::costs::Costs,
     super::mint::{ensure_settleable, token_mints},
     crate::infra::{
         api::{Sponsoring, State, ValidationParameters, error, extract},
@@ -180,10 +181,10 @@ pub async fn quote(
             fee_amount: quoted.amounts.fee_amount,
             costs: dto::Costs {
                 token: quoted.cost_token,
-                network_fees: quoted.costs.network_fees,
-                buy_token_ata_costs: quoted.costs.buy_token_ata_costs,
-                protocol_fee: quoted.costs.protocol_fee,
-                total: quoted.costs.total,
+                network_fees: quoted.costs.network_fees(),
+                buy_token_ata_costs: quoted.costs.buy_token_ata_costs(),
+                protocol_fee: quoted.costs.protocol_fee(),
+                total: quoted.costs.total(),
             },
             kind: quoted.kind,
             partially_fillable: false,
@@ -244,8 +245,7 @@ impl Quoted {
     /// The quoted order's execution cost in the token it does not fix: the
     /// network fee and the buy token account rent.
     pub(super) fn execution_cost(&self) -> u64 {
-        // `costs.total` holds the sum, so it fits.
-        self.costs.network_fees + self.costs.buy_token_ata_costs
+        self.costs.execution_cost()
     }
 
     /// Log the competition under the id the store gave the quote, `None` for
@@ -421,7 +421,7 @@ pub(super) async fn order_cost(
 ) -> Result<Option<u64>, error::Reply> {
     let buy_program = check_mints(sponsoring, request).await?;
     let rent = buy_account_rent(sponsoring, request, buy_program).await?;
-    Ok(execution_costs(network_fee, rent, price).map(|costs| costs.total))
+    Ok(execution_costs(network_fee, rent, price).map(|costs| costs.total()))
 }
 
 /// Every quote paired with its [`net`] self, best first. With
@@ -576,15 +576,62 @@ fn competition(
     }
 }
 
-/// A quote's execution cost and protocol fee in the token they come out of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Costs {
-    network_fees: u64,
-    buy_token_ata_costs: u64,
-    /// The volume fee the driver takes at settlement.
-    protocol_fee: u64,
-    /// The sum, what the quote is cut by.
-    total: u64,
+mod costs {
+    /// A quote's execution cost and protocol fee in the token they come out
+    /// of. Only [`Costs::new`] builds one, so the sum always fits.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Costs {
+        network_fees: u64,
+        buy_token_ata_costs: u64,
+        protocol_fee: u64,
+    }
+
+    impl Costs {
+        /// `None` when the sum does not fit.
+        pub(super) fn new(
+            network_fees: u64,
+            buy_token_ata_costs: u64,
+            protocol_fee: u64,
+        ) -> Option<Self> {
+            network_fees
+                .checked_add(buy_token_ata_costs)?
+                .checked_add(protocol_fee)?;
+            Some(Self {
+                network_fees,
+                buy_token_ata_costs,
+                protocol_fee,
+            })
+        }
+
+        /// These costs with `protocol_fee` instead. `None` when the sum does
+        /// not fit.
+        pub(super) fn with_protocol_fee(self, protocol_fee: u64) -> Option<Self> {
+            Self::new(self.network_fees, self.buy_token_ata_costs, protocol_fee)
+        }
+
+        pub(super) fn network_fees(&self) -> u64 {
+            self.network_fees
+        }
+
+        pub(super) fn buy_token_ata_costs(&self) -> u64 {
+            self.buy_token_ata_costs
+        }
+
+        /// The volume fee the driver takes at settlement.
+        pub(super) fn protocol_fee(&self) -> u64 {
+            self.protocol_fee
+        }
+
+        /// The network fees and the buy token account rent.
+        pub(super) fn execution_cost(&self) -> u64 {
+            self.network_fees + self.buy_token_ata_costs
+        }
+
+        /// The sum, what the quote is cut by.
+        pub(super) fn total(&self) -> u64 {
+            self.execution_cost() + self.protocol_fee
+        }
+    }
 }
 
 /// The amounts of the answer in the EVM shape: `fee_amount` is the execution
@@ -617,11 +664,11 @@ fn amounts(
     sell_price: NonZero<u64>,
     buy_price: u64,
 ) -> Option<(Amounts, Costs)> {
-    let execution_cost = costs.network_fees.checked_add(costs.buy_token_ata_costs)?;
+    let execution_cost = costs.execution_cost();
     match side {
         dto::Side::Buy { .. } => Some((
             Amounts {
-                sell_amount: route.sell_amount.checked_add(costs.protocol_fee)?,
+                sell_amount: route.sell_amount.checked_add(costs.protocol_fee())?,
                 buy_amount: quoted.buy_amount,
                 fee_amount: execution_cost,
             },
@@ -657,11 +704,7 @@ fn amounts(
                             buy_amount: route.buy_amount.checked_sub(protocol_fee)?,
                             fee_amount,
                         },
-                        Costs {
-                            protocol_fee,
-                            total: execution_cost.checked_add(protocol_fee)?,
-                            ..costs
-                        },
+                        costs.with_protocol_fee(protocol_fee)?,
                     ))
                 }
             }
@@ -684,7 +727,7 @@ fn net(
     factor: Option<FeeFactor>,
 ) -> Option<(quoter::Quote, Costs)> {
     let execution = execution_costs(quote.network_fee, rent, price)?;
-    let costs = execution.total;
+    let costs = execution.total();
     let fee = |leg: u64| match factor {
         Some(factor) => leg.try_mul_f64(factor.get()).ok(),
         None => Some(0),
@@ -716,28 +759,14 @@ fn net(
             )
         }
     };
-    Some((
-        quote,
-        Costs {
-            protocol_fee,
-            total: costs.checked_add(protocol_fee)?,
-            ..execution
-        },
-    ))
+    Some((quote, execution.with_protocol_fee(protocol_fee)?))
 }
 
 /// The execution cost of a route in the token priced at `price`, without a
 /// protocol fee: `network_fee` and `rent`, each converted on its own. `None`
 /// when the sum does not fit.
 fn execution_costs(network_fee: u64, rent: u64, price: NonZero<u64>) -> Option<Costs> {
-    let network_fees = in_token(network_fee, price)?;
-    let buy_token_ata_costs = in_token(rent, price)?;
-    Some(Costs {
-        network_fees,
-        buy_token_ata_costs,
-        protocol_fee: 0,
-        total: network_fees.checked_add(buy_token_ata_costs)?,
-    })
+    Costs::new(in_token(network_fee, price)?, in_token(rent, price)?, 0)
 }
 
 /// What `lamports` are worth in the token priced at `price`, rounded up.
@@ -1140,12 +1169,7 @@ mod tests {
     }
 
     fn costs(total: u64) -> Costs {
-        Costs {
-            network_fees: total,
-            buy_token_ata_costs: 0,
-            protocol_fee: 0,
-            total,
-        }
+        Costs::new(total, 0, 0).unwrap()
     }
 
     fn selling(sell_amount: dto::SellAmount) -> dto::Side {
@@ -1296,7 +1320,7 @@ mod tests {
                 let fee = protocol_fees::apply_protocol_fees(&mut fill, &policies).unwrap();
                 assert_eq!(
                     (fill.executed_buy, fee),
-                    (amounts.buy_amount, costs.protocol_fee),
+                    (amounts.buy_amount, costs.protocol_fee()),
                     "{factor} {buy_amount} {rent}"
                 );
             }
@@ -1345,10 +1369,7 @@ mod tests {
                     Solana::NATIVE_PRICE_DENOMINATOR,
                 )
                 .unwrap();
-                assert_eq!(
-                    amounts.fee_amount,
-                    costs.network_fees + costs.buy_token_ata_costs
-                );
+                assert_eq!(amounts.fee_amount, costs.execution_cost());
                 let sdk_fee = match kind {
                     dto::Kind::Sell => u128::from(amounts.buy_amount) * bps / (10_000 - bps),
                     dto::Kind::Buy => {
@@ -1356,9 +1377,9 @@ mod tests {
                     }
                 };
                 assert!(
-                    sdk_fee.abs_diff(costs.protocol_fee.into()) <= 1,
+                    sdk_fee.abs_diff(costs.protocol_fee().into()) <= 1,
                     "{side:?} {bps} {sdk_fee} {}",
-                    costs.protocol_fee
+                    costs.protocol_fee()
                 );
             }
         }
@@ -1391,15 +1412,8 @@ mod tests {
         let (sell, costs) =
             net(quote(1_000, 5_000, 400), dto::Kind::Sell, 600, price, None).unwrap();
         assert_eq!(legs(&sell), (1_000, 3_000));
-        assert_eq!(
-            costs,
-            Costs {
-                network_fees: 800,
-                buy_token_ata_costs: 1_200,
-                protocol_fee: 0,
-                total: 2_000,
-            }
-        );
+        assert_eq!(costs, Costs::new(800, 1_200, 0).unwrap());
+        assert_eq!(costs.total(), 2_000);
         let (buy, _) = net(quote(1_000, 5_000, 400), dto::Kind::Buy, 600, price, None).unwrap();
         assert_eq!(legs(&buy), (3_000, 5_000));
         let (free, _) = net(quote(1_000, 5_000, 0), dto::Kind::Sell, 0, price, None).unwrap();
@@ -1433,7 +1447,7 @@ mod tests {
             assert_eq!(buy.sell_amount, 1_000 + 5_000 - buy_amount);
         }
         let (sell, costs) = net(quote(1_000, 5_000, 1), dto::Kind::Sell, 1, price, None).unwrap();
-        assert_eq!((sell.buy_amount, costs.total), (4_998, 2));
+        assert_eq!((sell.buy_amount, costs.total()), (4_998, 2));
     }
 
     /// A sell order delivering nothing after the cut, a buy order whose sell
@@ -1490,15 +1504,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legs(&sell), (1_000, 999_000));
-        assert_eq!(
-            costs,
-            Costs {
-                network_fees: 0,
-                buy_token_ata_costs: 0,
-                protocol_fee: 1_000,
-                total: 1_000,
-            }
-        );
+        assert_eq!(costs, Costs::new(0, 0, 1_000).unwrap());
+        assert_eq!(costs.total(), 1_000);
         let (buy, costs) = net(
             quote(1_000_000, 5_000, 1_000),
             dto::Kind::Buy,
@@ -1508,7 +1515,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legs(&buy), (1_002_001, 5_000));
-        assert_eq!((costs.protocol_fee, costs.total), (1_001, 2_001));
+        assert_eq!((costs.protocol_fee(), costs.total()), (1_001, 2_001));
         for factor in [None, Some(FeeFactor::new(0.0))] {
             let (free, costs) = net(
                 quote(1_000, 1_000_000, 0),
@@ -1519,7 +1526,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(legs(&free), (1_000, 1_000_000));
-            assert_eq!((costs.protocol_fee, costs.total), (0, 0));
+            assert_eq!((costs.protocol_fee(), costs.total()), (0, 0));
         }
         assert!(
             net(
@@ -1561,7 +1568,7 @@ mod tests {
                 )
                 .unwrap();
                 // The fill as the driver's cut leaves it, before the fee.
-                let cut = costs.total - costs.protocol_fee;
+                let cut = costs.execution_cost();
                 let (executed_sell, executed_buy) = match kind {
                     dto::Kind::Sell => (sell_amount, buy_amount - cut),
                     dto::Kind::Buy => (sell_amount + cut, buy_amount),
@@ -1579,7 +1586,7 @@ mod tests {
                 let fee = protocol_fees::apply_protocol_fees(&mut fill, &policies).unwrap();
                 assert_eq!(
                     (fill.executed_sell, fill.executed_buy, fee),
-                    (quoted.sell_amount, quoted.buy_amount, costs.protocol_fee),
+                    (quoted.sell_amount, quoted.buy_amount, costs.protocol_fee()),
                     "{kind:?} {sell_amount} {buy_amount} {network_fee} {rent}"
                 );
             }
