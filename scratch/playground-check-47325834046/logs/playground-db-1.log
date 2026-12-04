@@ -1,0 +1,69 @@
+********************************************************************************
+WARNING: POSTGRES_HOST_AUTH_METHOD has been set to "trust". This will allow
+         anyone with access to the Postgres port to access your database without
+         a password, even if POSTGRES_PASSWORD is set. See PostgreSQL
+         documentation about "trust":
+         https://www.postgresql.org/docs/current/auth-trust.html
+         In Docker's default configuration, this is effectively any other
+         container on the same system.
+
+         It is not recommended to use POSTGRES_HOST_AUTH_METHOD=trust. Replace
+         it with "-e POSTGRES_PASSWORD=password" instead to set a password in
+         "docker run".
+********************************************************************************
+The files belonging to this database system will be owned by user "postgres".
+This user must also own the server process.
+
+The database cluster will be initialized with locale "en_US.utf8".
+The default database encoding has accordingly been set to "UTF8".
+The default text search configuration will be set to "english".
+
+Data page checksums are disabled.
+
+fixing permissions on existing directory /var/lib/postgresql/data ... ok
+creating subdirectories ... ok
+selecting dynamic shared memory implementation ... posix
+selecting default max_connections ... 100
+selecting default shared_buffers ... 128MB
+selecting default time zone ... Etc/UTC
+creating configuration files ... ok
+running bootstrap script ... ok
+performing post-bootstrap initialization ... ok
+syncing data to disk ... ok
+
+
+Success. You can now start the database server using:
+
+initdb: warning: enabling "trust" authentication for local connections
+initdb: hint: You can change this by editing pg_hba.conf or using the option -A, or --auth-local and --auth-host, the next time you run initdb.
+    pg_ctl -D /var/lib/postgresql/data -l logfile start
+
+waiting for server to start....2026-12-04 11:45:55.092 UTC [49] LOG:  starting PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+2026-12-04 11:45:55.092 UTC [49] LOG:  listening on Unix socket "/var/run/postgresql/.s.PGSQL.5432"
+2026-12-04 11:45:55.097 UTC [52] LOG:  database system was shut down at 2026-12-04 11:45:54 UTC
+2026-12-04 11:45:55.103 UTC [49] LOG:  database system is ready to accept connections
+ done
+server started
+
+/usr/local/bin/docker-entrypoint.sh: ignoring /docker-entrypoint-initdb.d/*
+
+waiting for server to shut down....2026-12-04 11:45:55.245 UTC [49] LOG:  received fast shutdown request
+2026-12-04 11:45:55.246 UTC [49] LOG:  aborting any active transactions
+2026-12-04 11:45:55.248 UTC [49] LOG:  background worker "logical replication launcher" (PID 55) exited with exit code 1
+2026-12-04 11:45:55.251 UTC [50] LOG:  shutting down
+2026-12-04 11:45:55.251 UTC [50] LOG:  checkpoint starting: shutdown immediate
+2026-12-04 11:45:55.255 UTC [50] LOG:  checkpoint complete: wrote 3 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.002 s, sync=0.001 s, total=0.005 s; sync files=2, longest=0.001 s, average=0.001 s; distance=0 kB, estimate=0 kB; lsn=0/1504858, redo lsn=0/1504858
+2026-12-04 11:45:55.262 UTC [49] LOG:  database system is shut down
+ done
+server stopped
+
+PostgreSQL init process complete; ready for start up.
+
+2026-12-04 11:45:55.373 UTC [1] LOG:  starting PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+2026-12-04 11:45:55.374 UTC [1] LOG:  listening on IPv4 address "0.0.0.0", port 5432
+2026-12-04 11:45:55.374 UTC [1] LOG:  listening on IPv6 address "::", port 5432
+2026-12-04 11:45:55.379 UTC [1] LOG:  listening on Unix socket "/var/run/postgresql/.s.PGSQL.5432"
+2026-12-04 11:45:55.384 UTC [63] LOG:  database system was shut down at 2026-12-04 11:45:55 UTC
+2026-12-04 11:45:55.389 UTC [1] LOG:  database system is ready to accept connections
+2026-12-04 11:50:55.483 UTC [61] LOG:  checkpoint starting: time
+2026-12-04 11:51:23.763 UTC [61] LOG:  checkpoint complete: wrote 285 buffers (1.7%); 0 WAL file(s) added, 0 removed, 0 recycled; write=28.266 s, sync=0.006 s, total=28.281 s; sync files=312, longest=0.002 s, average=0.001 s; distance=1914 kB, estimate=1914 kB; lsn=0/16E3260, redo lsn=0/16E3228
