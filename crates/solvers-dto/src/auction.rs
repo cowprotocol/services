@@ -12,8 +12,8 @@ use {
     },
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "RawAuction", into = "RawAuction")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RawAuction")]
 pub struct Auction {
     pub id: Id,
     pub tokens: HashMap<Address, Token>,
@@ -22,6 +22,12 @@ pub struct Auction {
     pub effective_gas_price: U256,
     pub deadline: chrono::DateTime<chrono::Utc>,
     pub surplus_capturing_jit_order_owners: Vec<Address>,
+}
+
+impl Serialize for Auction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RawAuctionRef::from(self).serialize(serializer)
+    }
 }
 
 /// Whether a `/solve` request is a competition auction or a quote. The variants
@@ -64,17 +70,17 @@ impl Id {
 /// The wire form of [`Auction`]. `id` is `null` for quotes, which is how
 /// solvers tell a quote from an auction.
 #[serde_as]
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawAuction {
     #[serde_as(as = "Option<DisplayFromStr>")]
     id: Option<i64>,
     #[serde_as(as = "Option<DisplayFromStr>")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     quote_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     fast_path: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     price_quality: Option<PriceQuality>,
     tokens: HashMap<Address, Token>,
     orders: Vec<Order>,
@@ -117,8 +123,33 @@ impl TryFrom<RawAuction> for Auction {
     }
 }
 
-impl From<Auction> for RawAuction {
-    fn from(auction: Auction) -> Self {
+/// The borrowing twin of [`RawAuction`]. It serializes an [`Auction`] without
+/// a clone of its orders and liquidity. Its fields, their order and their
+/// serde attributes must stay the same as in [`RawAuction`].
+#[serde_as]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAuctionRef<'a> {
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    id: Option<i64>,
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quote_id: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fast_path: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price_quality: Option<PriceQuality>,
+    tokens: &'a HashMap<Address, Token>,
+    orders: &'a [Order],
+    liquidity: &'a [Liquidity],
+    #[serde_as(as = "HexOrDecimalU256")]
+    effective_gas_price: U256,
+    deadline: chrono::DateTime<chrono::Utc>,
+    surplus_capturing_jit_order_owners: &'a [Address],
+}
+
+impl<'a> From<&'a Auction> for RawAuctionRef<'a> {
+    fn from(auction: &'a Auction) -> Self {
         let (id, quote_id, fast_path, price_quality) = match auction.id {
             Id::Auction(id) => (Some(id), None, false, None),
             Id::Quote {
@@ -127,17 +158,17 @@ impl From<Auction> for RawAuction {
                 price_quality,
             } => (None, Some(id), fast_path, Some(price_quality)),
         };
-        RawAuction {
+        RawAuctionRef {
             id,
             quote_id,
             fast_path,
             price_quality,
-            tokens: auction.tokens,
-            orders: auction.orders,
-            liquidity: auction.liquidity,
+            tokens: &auction.tokens,
+            orders: &auction.orders,
+            liquidity: &auction.liquidity,
             effective_gas_price: auction.effective_gas_price,
             deadline: auction.deadline,
-            surplus_capturing_jit_order_owners: auction.surplus_capturing_jit_order_owners,
+            surplus_capturing_jit_order_owners: &auction.surplus_capturing_jit_order_owners,
         }
     }
 }
