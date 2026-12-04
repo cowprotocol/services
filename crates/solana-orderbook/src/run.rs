@@ -86,7 +86,12 @@ pub async fn run(args: Args) {
 
     infra_observe::init(config.observe_config());
     if let Some(event_bus) = &config.event_bus {
-        observe::event_bus::init(event_bus.observe_config()).await;
+        observe::event_bus::init(observe::config::EventBusConfig {
+            url: event_bus.url.clone(),
+            stream_name: event_bus.channel.clone(),
+            chain_id: config.chain_id.expect("[event-bus] requires chain-id"),
+        })
+        .await;
     }
 
     let version = observe::version::git_version();

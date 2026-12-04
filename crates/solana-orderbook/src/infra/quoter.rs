@@ -43,7 +43,7 @@ pub struct Order {
 }
 
 impl Order {
-    fn query(&self) -> QueryFields {
+    fn query_fields(&self) -> QueryFields {
         QueryFields {
             sell_token: self.sell_token.to_string(),
             buy_token: self.buy_token.to_string(),
@@ -55,8 +55,8 @@ impl Order {
         }
     }
 
-    /// Publish one driver's answer to this order as a `priceEstimate` event.
-    fn publish_estimate(
+    /// Emit one driver's answer to this order as a `priceEstimate` event.
+    fn emit_quote_event(
         &self,
         timeout: Duration,
         driver: &str,
@@ -65,7 +65,7 @@ impl Order {
         result: EstimateResult,
     ) {
         observe::event_bus::publish_event(PriceEstimateEvent {
-            query: self.query(),
+            query: self.query_fields(),
             from: self.from.to_string(),
             timeout: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             elapsed: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
@@ -123,8 +123,23 @@ impl Quote {
 /// The `price_estimates` result of a driver without a route.
 const NO_LIQUIDITY: &str = "no_liquidity";
 
-/// The `priceEstimate` event error of a quote the verification dropped.
-const INACCURATE: &str = "inaccurate";
+/// The `price_estimates` result of a driver that rate limits.
+const RATE_LIMITED: &str = "rate_limited";
+
+/// The `priceEstimate` event error of a quote the verification dropped, the
+/// EVM trade verifier's.
+const BUFFERS_PAY_FOR_ORDER: &str = "buffers pay for order";
+
+/// The `priceEstimate` event error of a failed driver, in the wording of the
+/// EVM estimator errors.
+fn event_error(failure: &str) -> String {
+    match failure {
+        NO_LIQUIDITY => "No liquidity",
+        RATE_LIMITED => "Rate limited",
+        _ => "driver quote failed",
+    }
+    .to_owned()
+}
 
 /// Why no driver quoted.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -231,10 +246,10 @@ impl Quoter {
         Ok(quotes)
     }
 
-    /// Publish a `priceEstimate` event for each of the `quoted` answers to
+    /// Emit a `priceEstimate` event for each of the `quoted` answers to
     /// `order`: the quotes `kept` after verification as they stand, and the
     /// ones it dropped as inaccurate.
-    pub fn publish_estimates(&self, order: &Order, quoted: &[Quote], kept: &[Quote]) {
+    pub fn emit_quote_events(&self, order: &Order, quoted: &[Quote], kept: &[Quote]) {
         for quote in kept {
             let out_amount = match order.kind {
                 Kind::Sell => quote.buy_amount,
@@ -246,7 +261,7 @@ impl Quoter {
                 network_fee: Some(quote.network_fee.to_string()),
                 verified: quote.verified,
             };
-            order.publish_estimate(
+            order.emit_quote_event(
                 self.timeout,
                 &quote.driver,
                 quote.elapsed,
@@ -259,9 +274,9 @@ impl Quoter {
             .filter(|quote| !kept.iter().any(|kept| kept.driver == quote.driver));
         for quote in dropped {
             let result = EstimateResult::Err {
-                error: INACCURATE.to_owned(),
+                error: BUFFERS_PAY_FOR_ORDER.to_owned(),
             };
-            order.publish_estimate(
+            order.emit_quote_event(
                 self.timeout,
                 &quote.driver,
                 quote.elapsed,
@@ -305,9 +320,9 @@ impl Quoter {
         );
         let quoted = quoted.inspect_err(|failure| {
             let result = EstimateResult::Err {
-                error: (*failure).to_owned(),
+                error: event_error(failure),
             };
-            order.publish_estimate(self.timeout, &driver, elapsed, None, result);
+            order.emit_quote_event(self.timeout, &driver, elapsed, None, result);
         })?;
         let transaction = quoted.transaction.as_deref().and_then(|bytes| {
             wincode::deserialize(bytes)
@@ -384,7 +399,7 @@ fn driver_name(endpoint: &Url) -> String {
 /// fault.
 fn failure(status: reqwest::StatusCode, body: &str) -> &'static str {
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return "rate_limited";
+        return RATE_LIMITED;
     }
     match serde_json::from_str::<ErrorBody>(body) {
         Ok(error) if error.kind == "QuotingFailed" => NO_LIQUIDITY,

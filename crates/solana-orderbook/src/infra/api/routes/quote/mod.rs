@@ -138,7 +138,7 @@ pub async fn quote(
         state.app_data_size_limit(),
     )?;
     let app_code = ::app_data::app_code(document.as_bytes());
-    publish_requested(&request, app_code.clone());
+    emit_quote_requested_event(&request, app_code.clone());
     let quoted = compute(&state, &request, now).await?;
     // An order placed on the quote buys the quoted amount, so a native payout
     // its wallet cannot take is refused. The competition is worth having for
@@ -212,8 +212,8 @@ pub async fn quote(
     Ok(Json(response))
 }
 
-/// Publish the `quoteRequested` event of a quote request about to compete.
-fn publish_requested(request: &dto::Request, app_code: Option<String>) {
+/// Emit the `quoteRequested` event of a quote request about to compete.
+fn emit_quote_requested_event(request: &dto::Request, app_code: Option<String>) {
     let (kind, amount) = request.side.kind_and_amount();
     observe::event_bus::publish_event(QuoteRequestedEvent {
         query: query_fields(request.sell_token, request.buy_token, kind, amount),
@@ -226,6 +226,24 @@ fn publish_requested(request: &dto::Request, app_code: Option<String>) {
             dto::PriceQuality::Optimal => EventPriceQuality::Optimal,
             dto::PriceQuality::Verified => EventPriceQuality::Verified,
         },
+    });
+}
+
+fn emit_winning_price_estimate_event(
+    request: &CompetitionRequest,
+    winner: &quoter::Quote,
+    id: Option<i64>,
+) {
+    observe::event_bus::publish_event(WinningPriceEstimateEvent {
+        query: query_fields(
+            request.sell_token,
+            request.buy_token,
+            request.kind,
+            request.amount,
+        ),
+        estimator: winner.driver.clone(),
+        solver: Some(winner.solver.to_string()),
+        quote_id: id,
     });
 }
 
@@ -294,22 +312,11 @@ impl Quoted {
         self.costs.network_fees + self.costs.buy_token_ata_costs
     }
 
-    /// Log the competition and publish its winner under the id the store gave
+    /// Log the competition and emit its winner under the id the store gave
     /// the quote, `None` for one not stored.
     pub(super) fn log(mut self, id: Option<i64>) {
         self.competition.metadata.quote_id = id;
-        let request = &self.competition.request;
-        observe::event_bus::publish_event(WinningPriceEstimateEvent {
-            query: query_fields(
-                request.sell_token,
-                request.buy_token,
-                request.kind,
-                request.amount,
-            ),
-            estimator: self.route.driver.clone(),
-            solver: Some(self.route.solver.to_string()),
-            quote_id: id,
-        });
+        emit_winning_price_estimate_event(&self.competition.request, &self.route, id);
         log_competition(&self.competition);
     }
 }
@@ -368,7 +375,7 @@ pub(super) async fn compute(
             (Some(verifier), Some(owner)) => verifier.verify(&order, owner, quotes.clone()).await,
             _ => quotes.clone(),
         };
-        state.quoter().publish_estimates(&order, &quotes, &kept);
+        state.quoter().emit_quote_events(&order, &quotes, &kept);
         let quotes = kept;
         // The verification dropped every quote.
         if quotes.is_empty() {
