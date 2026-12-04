@@ -119,6 +119,11 @@ pub struct Order {
     /// in order. Missing means none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     protocol_fees: Vec<FeePolicy>,
+    /// The order's penalty cap in lamports. Absent when the autopilot
+    /// computes no caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    penalty_cap_native: Option<u64>,
 }
 
 /// Who benefits from a protocol fee, in the EVM driver's wire shape.
@@ -261,6 +266,11 @@ impl SolveRequest {
         let id = domain::auction::Id::try_from(self.id)?;
         let mut creations = HashMap::new();
         let mut fee_policies = HashMap::new();
+        let penalty_caps = self
+            .orders
+            .iter()
+            .filter_map(|order| Some((order.uid, order.penalty_cap_native?)))
+            .collect();
         for order in &self.orders {
             if let Some(bytes) = &order.creation {
                 let creation = wincode::deserialize(bytes).map_err(|_| Error::InvalidCreation)?;
@@ -289,6 +299,7 @@ impl SolveRequest {
                 .map(|(mint, token)| (mint, token.price))
                 .collect(),
             fee_policies,
+            penalty_caps,
         })
     }
 }
@@ -321,6 +332,7 @@ mod tests {
             creation: Some(vec![1, 2, 3]),
             sell_balance: Some(500),
             protocol_fees: Vec::new(),
+            penalty_cap_native: None,
         }
     }
 
@@ -395,6 +407,21 @@ mod tests {
                 protocol_fee::FeePolicy::Volume { factor: 0.002 },
                 protocol_fee::FeePolicy::Volume { factor: 0.003 },
             ]
+        );
+    }
+
+    #[test]
+    fn penalty_caps_reach_the_domain_keyed_by_order() {
+        let mut request =
+            serde_json::to_value(request_with_policies(serde_json::json!([]))).unwrap();
+        let uncapped: SolveRequest = serde_json::from_value(request.clone()).unwrap();
+        assert!(uncapped.into_domain().unwrap().penalty_caps.is_empty());
+
+        request["orders"][0]["penaltyCapNative"] = "18446744073709551615".into();
+        let capped: SolveRequest = serde_json::from_value(request).unwrap();
+        assert_eq!(
+            capped.into_domain().unwrap().penalty_caps,
+            HashMap::from([(OrderUid([0x11; 32]), u64::MAX)])
         );
     }
 

@@ -117,6 +117,12 @@ pub struct Order {
     /// number and engines stop having to know the rent math.
     #[serde(default)]
     pub missing_buy_token_account: bool,
+    /// The most the solver can be penalized for winning the order but
+    /// failing to execute it (CIP-87), in lamports. Decimal string on the
+    /// wire. Absent when penalty caps are not configured.
+    #[serde(default)]
+    #[serde_as(as = "Option<serde_with::DisplayFromStr>")]
+    pub penalty_cap_native: Option<u64>,
 }
 
 impl Order {
@@ -159,6 +165,7 @@ mod tests {
                 "fullBuyAmount": "2000",
                 "side": "sell",
                 "partiallyFillable": false,
+                "penaltyCapNative": "7",
             }],
             "deadline": "2026-01-01T00:00:00Z",
             "tokens": {
