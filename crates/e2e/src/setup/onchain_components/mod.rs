@@ -12,9 +12,10 @@ use {
     },
     app_data::Hook,
     contracts::{
+        ERC20,
         ERC20Mintable,
         GPv2AllowListAuthentication::GPv2AllowListAuthentication,
-        test::CowProtocolToken,
+        test::{CowProtocolToken, FiatTokenV2_2},
     },
     ethrpc::alloy::{CallBuilderExt, EvmProviderExt, ProviderSignerExt},
     hex_literal::hex,
@@ -190,15 +191,20 @@ pub struct OnchainComponents {
     accounts: AccountGenerator,
 }
 
+/// The price of WETH in the USDC that [`OnchainComponents::deploy`] makes.
+pub const USD_PER_WETH: u64 = 2000;
+
 impl OnchainComponents {
     pub async fn deploy(web3: Web3) -> Self {
         let contracts = Contracts::deploy(&web3).await;
 
-        Self {
+        let onchain = Self {
             web3,
             contracts,
             accounts: Default::default(),
-        }
+        };
+        onchain.deploy_usdc().await;
+        onchain
     }
 
     pub async fn deployed(web3: Web3) -> Self {
@@ -557,53 +563,115 @@ impl OnchainComponents {
         weth_amount: U256,
     ) -> CowToken {
         let cow = self.deploy_cow_token(cow_supply).await;
+        self.seed_weth_uni_v2_pool(*cow.address(), cow.holder, cow_amount, weth_amount)
+            .await;
+        cow
+    }
 
+    /// Makes the `token`-WETH Uniswap V2 pool with the liquidity of `holder`,
+    /// who must have `token_amount`.
+    async fn seed_weth_uni_v2_pool(
+        &self,
+        token: Address,
+        holder: Address,
+        token_amount: U256,
+        weth_amount: U256,
+    ) {
         self.contracts
             .weth
             .deposit()
             .value(weth_amount)
-            .from(cow.holder)
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
 
         self.contracts
             .uniswap_v2_factory
-            .createPair(*cow.address(), *self.contracts.weth.address())
-            .from(cow.holder)
+            .createPair(token, *self.contracts.weth.address())
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
-        cow.approve(*self.contracts.uniswap_v2_router.address(), cow_amount)
-            .from(cow.holder)
+        ERC20::Instance::new(token, self.web3.provider.clone())
+            .approve(*self.contracts.uniswap_v2_router.address(), token_amount)
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
         self.contracts
             .weth
             .approve(*self.contracts.uniswap_v2_router.address(), weth_amount)
-            .from(cow.holder)
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
         self.contracts
             .uniswap_v2_router
             .addLiquidity(
-                *cow.address(),
+                token,
                 *self.contracts.weth.address(),
-                cow_amount,
+                token_amount,
                 weth_amount,
                 U256::ZERO,
                 U256::ZERO,
-                cow.holder,
+                holder,
                 U256::MAX,
             )
-            .from(cow.holder)
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
+    }
 
-        cow
+    /// Puts USDC at its mainnet address, with a WETH pool at
+    /// [`USD_PER_WETH`]. The code is the mainnet implementation without its
+    /// proxy.
+    async fn deploy_usdc(&self) {
+        let provider = &self.web3.provider;
+        let holder = provider
+            .get_accounts()
+            .await
+            .expect("getting accounts failed")[0];
+        let usdc = FiatTokenV2_2::Instance::new(self.contracts.usdc(), provider.clone());
+        // A deployment cannot give the mainnet address, and the code has no
+        // constructor: `initialize` sets the state.
+        provider
+            .anvil_set_code(
+                *usdc.address(),
+                FiatTokenV2_2::FiatTokenV2_2::DEPLOYED_BYTECODE.clone(),
+            )
+            .await
+            .unwrap();
+        usdc.initialize(
+            "USD Coin".to_owned(),
+            "USDC".to_owned(),
+            "USD".to_owned(),
+            6,
+            holder,
+            holder,
+            holder,
+            holder,
+        )
+        .from(holder)
+        .send_and_watch()
+        .await
+        .unwrap();
+
+        let weth_amount = 1_000u64;
+        let usdc_amount = (weth_amount * USD_PER_WETH).matom();
+        usdc.configureMinter(holder, usdc_amount)
+            .from(holder)
+            .send_and_watch()
+            .await
+            .unwrap();
+        usdc.mint(holder, usdc_amount)
+            .from(holder)
+            .send_and_watch()
+            .await
+            .unwrap();
+        self.seed_weth_uni_v2_pool(*usdc.address(), holder, usdc_amount, weth_amount.eth())
+            .await;
     }
 
     pub async fn send_wei(&self, to: Address, amount: U256) {

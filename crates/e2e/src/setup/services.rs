@@ -166,11 +166,11 @@ impl<'a> Services<'a> {
         }
     }
 
-    /// `fee_engine` with the WETH of the test chain as the USD reference
+    /// `fee_engine` with the USDC of the test chain as the USD reference
     /// token if it names the zero address of `FeeEngineConfig::test_default`.
     fn fee_engine_config(&self, mut fee_engine: FeeEngineConfig) -> FeeEngineConfig {
         if fee_engine.usd_reference_token.is_zero() {
-            fee_engine.usd_reference_token = *self.contracts.weth.address();
+            fee_engine.usd_reference_token = self.contracts.usdc();
         }
         fee_engine
     }

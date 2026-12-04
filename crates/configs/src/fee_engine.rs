@@ -21,7 +21,7 @@ pub struct FeeEngineConfig {
 #[cfg(any(test, feature = "test-util"))]
 impl crate::test_util::TestDefault for FeeEngineConfig {
     /// No rules and the zero address as the USD reference token. The e2e
-    /// setup puts the WETH of the test chain in place of the zero address.
+    /// setup puts the USDC of the test chain in place of the zero address.
     fn test_default() -> Self {
         Self {
             usd_reference_token: Address::ZERO,

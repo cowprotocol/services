@@ -90,7 +90,7 @@ async fn combined_protocol_fees(web3: Web3) {
     // In-market orders pay 30% of the price improvement, the others 30% of
     // the surplus, at most 90% of the volume. Partner fees take 2% at most.
     let fee_engine = fee_engine_config(
-        *onchain.contracts().weth.address(),
+        onchain.contracts().usdc(),
         r#"
 [partner-fees]
 max-volume-bps = 200
@@ -556,7 +556,7 @@ async fn surplus_partner_fee(web3: Web3) {
             Configuration {
                 drivers: vec![Solver::test("test_solver", solver.address())],
                 fee_engine: fee_engine_config(
-                    *onchain.contracts().weth.address(),
+                    onchain.contracts().usdc(),
                     &format!(
                         "[partner-fees]\nmax-volume-bps = {}\n",
                         MAX_PARTNER_VOLUME_FEE * 10_000.
@@ -743,7 +743,7 @@ async fn volume_fee_buy_order_test(web3: Web3) {
     // applies; the outdated 2 bps one before that.
     let mut onchain = OnchainComponents::deploy(web3.clone()).await;
     let fee_engine = time_switched_volume_fees(
-        *onchain.contracts().weth.address(),
+        onchain.contracts().usdc(),
         chrono::Utc::now() - chrono::Duration::minutes(10),
         1000,
         2,
@@ -885,7 +885,7 @@ async fn volume_fee_buy_order_upcoming_future_test(web3: Web3) {
     // one, charged twice, does.
     let mut onchain = OnchainComponents::deploy(web3.clone()).await;
     let fee_engine = time_switched_volume_fees(
-        *onchain.contracts().weth.address(),
+        onchain.contracts().usdc(),
         chrono::Utc::now() + chrono::Duration::days(1),
         2,
         1000,
@@ -1101,7 +1101,7 @@ async fn volume_fee_overrides(web3: Web3) {
     // - Stablecoins: USDC, DAI, USDT have 0% fee (checked second)
     // - Default volume fee: 1%
     let fee_engine = fee_engine_config(
-        *onchain.contracts().weth.address(),
+        onchain.contracts().usdc(),
         &format!(
             r#"
 [lists]
@@ -1293,18 +1293,15 @@ fee = "volume(100)"
     } else {
         format!("{same_token_rule}{default_rule}")
     };
-    let weth = *onchain.contracts().weth.address();
-    start_protocol_with_rules(onchain, solver, trader, weth, &rules).await
+    start_protocol_with_rules(onchain, solver, trader, &rules).await
 }
 
 /// Wraps 50 ETH for `trader` (approved to the vault relayer) and starts the
-/// protocol with `rules` and `usd_reference_token` in both services and
-/// `SameTokensPolicy::Allow`.
+/// protocol with `rules` in both services and `SameTokensPolicy::Allow`.
 async fn start_protocol_with_rules<'a>(
     onchain: &'a OnchainComponents,
     solver: TestAccount,
     trader: &TestAccount,
-    usd_reference_token: Address,
     rules: &str,
 ) -> Services<'a> {
     onchain
@@ -1325,7 +1322,7 @@ async fn start_protocol_with_rules<'a>(
         .await
         .unwrap();
 
-    let fee_engine = fee_engine_config(usd_reference_token, rules);
+    let fee_engine = fee_engine_config(onchain.contracts().usdc(), rules);
 
     let autopilot = Configuration {
         drivers: vec![Solver::test("test_solver", solver.address())],
@@ -1454,8 +1451,8 @@ async fn volume_fee_dropped_on_same_token(web3: Web3) {
 }
 
 /// A rule reads the volume of an order in USD. A large order pays 0.1%, a
-/// small one 1%, on the quote and on the settled trade. The USD reference
-/// token trades at 2000 per WETH and the bought token at 100 per WETH, so a
+/// small one 1%, on the quote and on the settled trade. USDC trades at
+/// `USD_PER_WETH` (2000) and the bought token at 100 per WETH, so a
 /// service that reads the price of another token computes another volume.
 /// The orders are 200 USD and 2,000 USD. The threshold of 1,000 USD is far
 /// from both, so the price estimates do not change the result. The orders are
@@ -1466,10 +1463,6 @@ async fn volume_fee_by_order_volume(web3: Web3) {
     let tokens_per_weth = U256::from(100);
     let [token] = onchain
         .deploy_tokens_with_weth_uni_v2_pools(100_000u64.eth(), 1_000u64.eth())
-        .await;
-    // The reference token must have `decimals()`, which `token` does not.
-    let usd = onchain
-        .deploy_cow_weth_pool(2_000_000u64.eth(), 2_000_000u64.eth(), 1_000u64.eth())
         .await;
     let weth = *onchain.contracts().weth.address();
     let rules = r#"
@@ -1483,8 +1476,7 @@ name = "Default"
 when = "true"
 fee = "volume(100)"
 "#;
-    let services =
-        start_protocol_with_rules(&onchain, solver, &trader, *usd.address(), rules).await;
+    let services = start_protocol_with_rules(&onchain, solver, &trader, rules).await;
 
     let valid_to = model::time::now_in_epoch_seconds() + 300;
     let (small, large) = (0.1.eth(), 1u64.eth());

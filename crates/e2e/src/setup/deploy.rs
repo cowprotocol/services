@@ -1,6 +1,6 @@
 use {
     alloy::{
-        primitives::{Address, B256, U256, keccak256},
+        primitives::{Address, B256, U256, address, keccak256},
         providers::Provider,
         sol_types::SolCall,
     },
@@ -267,6 +267,16 @@ impl Contracts {
             hooks,
             // Current helper contract only works in forked tests
             flashloan_router: Some(flashloan_router),
+        }
+    }
+
+    /// USDC, the USD reference token of the fee engine. A local chain has a
+    /// token with a WETH pool at the mainnet address, see
+    /// `OnchainComponents::deploy`.
+    pub fn usdc(&self) -> Address {
+        match self.chain_id {
+            100 => address!("ddafbb505ad214d7b80b1f830fccc89b60fb7a83"),
+            _ => address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
         }
     }
 

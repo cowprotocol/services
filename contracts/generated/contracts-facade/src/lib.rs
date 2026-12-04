@@ -82,6 +82,7 @@ pub mod test {
     pub use {
         cow_contract_counter as Counter,
         cow_contract_cowprotocoltoken as CowProtocolToken,
+        cow_contract_fiattokenv2_2 as FiatTokenV2_2,
         cow_contract_gashog as GasHog,
         cow_contract_mockerc4626wrapper as MockERC4626Wrapper,
         cow_contract_nonstandarderc20balances as NonStandardERC20Balances,
