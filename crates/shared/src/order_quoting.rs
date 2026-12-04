@@ -242,7 +242,7 @@ pub struct QuoteData {
     /// quote stored before the database kept it.
     pub buy_token_price: Option<f64>,
     /// The native price of the USD reference token. `None` when the quoter
-    /// has no such token or no price for it.
+    /// had no price for it or the quote was stored before the database kept it.
     pub usd_token_price: Option<f64>,
     pub kind: OrderKind,
     pub expiration: DateTime<Utc>,
@@ -310,7 +310,7 @@ pub struct QuoteCompetitionMetadata {
     pub buy_token_price: f64,
     pub sell_token_price: f64,
     /// The native price of the USD reference token. `None` when the quoter
-    /// has no such token or no price for it.
+    /// had no price for it.
     pub usd_token_price: Option<f64>,
 }
 
