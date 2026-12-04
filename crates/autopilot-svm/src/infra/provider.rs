@@ -404,10 +404,8 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
         self.track_filtered_orders(OrderFilterReason::UnsettleableMint, unsettleable);
         self.track_filtered_orders(OrderFilterReason::UnreceivableBuyTokenAccount, unreceivable);
         self.track_filtered_orders(OrderFilterReason::UnfundedSellTokenAccount, unfunded);
-        // Looked up apart from the orders' tokens: the auction lookup fails
-        // as a whole, and an unpriced reference token must not skip the cut.
-        // It also runs before the empty check, so the USD bound and its
-        // staleness metric do not age while the market is idle.
+        // Priced before the empty check, so the USD bound and its staleness
+        // metric stay fresh while no order is open.
         let usd_reference_token = self.refresh_usd_price().await;
         if orders.is_empty() {
             return NextAuction::Empty;
