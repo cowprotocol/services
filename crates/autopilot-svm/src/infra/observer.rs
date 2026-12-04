@@ -151,6 +151,11 @@ impl SettlementObserver<crate::domain::cycle::SolanaCycle> for CompetitionObserv
                 .collect(),
             price_tokens,
             price_values,
+            penalty_caps_native: auction
+                .orders
+                .iter()
+                .map(|order| order.penalty_cap.map(BigDecimal::from))
+                .collect(),
             solutions,
             reference_scores: ranking
                 .reference_scores
