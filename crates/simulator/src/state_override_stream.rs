@@ -54,6 +54,8 @@ enum Unit {
 
 impl Unit {
     const ALL: [Unit; 2] = [Unit::Seconds, Unit::Millis];
+    /// 12s mainnet slot minus 1s, so `stamp - 12` (parent block) stays stale.
+    const MILLIS_LOOKBACK_SECS: u64 = 11;
 
     /// Width in bytes of a field holding this unit.
     const fn width(self) -> usize {
@@ -65,19 +67,19 @@ impl Unit {
 
     /// Whether `field` (exactly `width()` bytes, big-endian) holds `stamp`.
     ///
-    /// Makers stamp milliseconds with sub-second precision, and reference
-    /// feeds (e.g. Metric's Pyth oracle) carry the wall-clock publish time
-    /// within the slot rather than the upcoming block's timestamp, so any
-    /// millisecond timestamp after the parent block up to `stamp` is matched.
+    /// Makers and reference feeds (e.g. Pyth) stamp milliseconds anywhere
+    /// within the current slot rather than at `stamp` itself.
     fn holds(self, field: &[u8], stamp: u32) -> bool {
         // u64::from_be_bytes() but with &[u8] instead of [u8; 8]
         let value = field
             .iter()
             .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
+        let stamp = u64::from(stamp);
         match self {
-            Unit::Seconds => value == u64::from(stamp),
-            Unit::Millis => (u64::from(stamp).saturating_sub(11)..=u64::from(stamp))
-                .contains(&(value / 1000)),
+            Unit::Seconds => value == stamp,
+            Unit::Millis => {
+                (stamp.saturating_sub(Self::MILLIS_LOOKBACK_SECS)..=stamp).contains(&(value / 1000))
+            }
         }
     }
 
@@ -1042,6 +1044,11 @@ mod tests {
         let mut word = B256::from([0xab; 32]);
         word[..4].copy_from_slice(&(QUOTED_AT - 1).to_be_bytes());
         word[MILLIS_STAMP].copy_from_slice(&((u64::from(QUOTED_AT) + 1) * 1000).to_be_bytes()[2..]);
+        assert!(!carries_stamp(&word, QUOTED_AT));
+
+        // A parent-block millisecond timestamp (12s earlier) stays stale.
+        word[MILLIS_STAMP]
+            .copy_from_slice(&(u64::from(simulated_at) * 1000 + 999).to_be_bytes()[2..]);
         assert!(!carries_stamp(&word, QUOTED_AT));
     }
 
