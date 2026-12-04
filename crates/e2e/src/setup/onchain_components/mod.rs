@@ -563,14 +563,14 @@ impl OnchainComponents {
         weth_amount: U256,
     ) -> CowToken {
         let cow = self.deploy_cow_token(cow_supply).await;
-        self.seed_weth_uni_v2_pool(*cow.address(), cow.holder, cow_amount, weth_amount)
+        self.add_weth_uni_v2_liquidity(*cow.address(), cow.holder, cow_amount, weth_amount)
             .await;
         cow
     }
 
     /// Makes the `token`-WETH Uniswap V2 pool with the liquidity of `holder`,
     /// who must have `token_amount`.
-    async fn seed_weth_uni_v2_pool(
+    async fn add_weth_uni_v2_liquidity(
         &self,
         token: Address,
         holder: Address,
@@ -670,7 +670,7 @@ impl OnchainComponents {
             .send_and_watch()
             .await
             .unwrap();
-        self.seed_weth_uni_v2_pool(*usdc.address(), holder, usdc_amount, weth_amount.eth())
+        self.add_weth_uni_v2_liquidity(*usdc.address(), holder, usdc_amount, weth_amount.eth())
             .await;
     }
 
