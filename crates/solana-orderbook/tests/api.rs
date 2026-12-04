@@ -4982,6 +4982,25 @@ async fn quote_decision(pool: &PgPool, uid: [u8; 32]) -> Option<i64> {
         .map(|id: Option<i64>| id.expect("a linked quote keeps its id"))
 }
 
+/// The `orderbook_orders` count of orders created as `kind`, read until it
+/// reaches `expected` or a second passes, since the count lags the stored
+/// decision.
+async fn orders_created(kind: &str, expected: u64) -> Option<u64> {
+    let series = format!(r#"orderbook_orders{{kind="{kind}",operation="created"}}"#);
+    let read = || {
+        observe::metrics::encode(observe::metrics::get_registry())
+            .lines()
+            .find_map(|line| line.strip_prefix(series.as_str())?.trim().parse().ok())
+    };
+    for _ in 0..50 {
+        if read() == Some(expected) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    read()
+}
+
 /// An order created on chain is linked to the best stored quote of its pair,
 /// side and amount, by an orderbook without sponsoring too.
 #[tokio::test]
@@ -5088,6 +5107,7 @@ async fn solana_db_on_chain_order_links_a_fresh_quote() {
     assert_eq!(linked, Some(stored.0));
     assert_eq!(stored.1, "3461207");
     assert_eq!(stored.2, solver.to_bytes().to_vec());
+    assert_eq!(orders_created("market", 1).await, Some(1));
 }
 
 /// An order created on chain that no driver routes is decided without a
@@ -5103,6 +5123,7 @@ async fn solana_db_on_chain_order_without_a_route_is_decided_unquoted() {
     spawn_on_chain_quoting_server(pool.clone(), routeless_quoter().await).await;
 
     assert_eq!(quote_decision(&pool, uid).await, None);
+    assert_eq!(orders_created("limit", 1).await, Some(1));
 }
 
 /// An order created on chain whose quote fails is decided without a quote

@@ -937,7 +937,8 @@ impl MarketPosition {
 
 #[derive(prometheus_metric_storage::MetricStorage)]
 struct Metrics {
-    /// Placed orders by market position, `market` or `limit`, and operation.
+    /// Orders by market position, `market` or `limit`, and operation. An
+    /// order created on chain counts once its quote is decided.
     #[metric(name = "orderbook_orders", labels("kind", "operation"))]
     orders: prometheus::IntCounterVec,
     /// Quote decisions for orders created on chain, by outcome: `linked`,

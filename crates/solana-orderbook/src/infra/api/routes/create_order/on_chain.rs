@@ -4,7 +4,7 @@
 //! sponsored order's.
 
 use {
-    super::{find_or_create_quote, metrics},
+    super::{MarketPosition, find_or_create_quote, metrics},
     crate::infra::{api::State, db},
     database::byte_array::ByteArray,
     futures::{StreamExt, stream::FuturesUnordered},
@@ -151,6 +151,18 @@ async fn decide(state: &State, pending: db::PendingOrder) {
             Outcome::WriteFailed
         }
     };
+    // Counted under the quote stored for the order: none when the autopilot
+    // stopped waiting first. A failed write counts on the retry.
+    if !matches!(outcome, Outcome::WriteFailed) {
+        let stored = quote
+            .as_ref()
+            .filter(|_| matches!(outcome, Outcome::Linked));
+        let position = MarketPosition::of(order.kind, order.sell_amount, order.buy_amount, stored);
+        metrics()
+            .orders
+            .with_label_values(&[position.as_str(), "created"])
+            .inc();
+    }
     tracing::debug!(
         %uid,
         ?outcome,
