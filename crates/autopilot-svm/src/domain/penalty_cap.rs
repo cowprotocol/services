@@ -143,6 +143,7 @@ mod tests {
     use {
         super::*,
         chain_types::solana::{AppData, IntentHash, NATIVE_SOL},
+        proptest::prelude::*,
     };
 
     const WSOL: Pubkey = Pubkey([0xff; 32]);
@@ -353,6 +354,45 @@ mod tests {
             calculator().calculate(&bonk_sell(SOL), &HashMap::new()),
             BOUND
         );
+    }
+
+    // The cap never goes above the USD bound or above the volume times the
+    // factor, whatever the amounts, prices and configuration.
+    proptest! {
+        #[test]
+        fn cap_never_exceeds_the_bound_or_the_factored_volume(
+            amount in any::<u64>(),
+            price in any::<u64>(),
+            sell_side in proptest::bool::ANY,
+            // Scaled by 10^6: a [`PenaltyFactor`] must be a multiple of it.
+            factor in 0..1_000_000u64,
+            absolute_cap_usd in 0.0..1_000_000.0f64,
+            usd_price in any::<u64>(),
+        ) {
+            let calculator = calculator_from(&config::PenaltyCap {
+                default_factor: (factor as f64 / 1_000_000.).try_into().unwrap(),
+                absolute_cap_usd,
+                ..config()
+            });
+            calculator.set_usd_price(usd_price);
+            let (kind, sell, buy) = if sell_side {
+                (OrderKind::Sell, (BONK, amount), (USDC, 1))
+            } else {
+                (OrderKind::Buy, (USDC, 1), (BONK, amount))
+            };
+            let cap = calculator.calculate(&order(kind, sell, buy), &bonk_at(price));
+
+            prop_assert!(cap <= calculator.absolute_cap());
+            // The volume the cap is a fraction of, computed exactly rather
+            // than with the implementation's arithmetic.
+            let volume = u128::from(amount) * u128::from(price)
+                / u128::from(Solana::NATIVE_PRICE_DENOMINATOR);
+            // Only when the volume fits: an overflowing one falls back to the
+            // bound, already checked above.
+            if let Ok(volume) = u64::try_from(volume) {
+                prop_assert!(u128::from(cap) <= u128::from(volume) * u128::from(factor) / 1_000_000);
+            }
+        }
     }
 
     #[test]
