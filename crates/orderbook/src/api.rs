@@ -80,6 +80,8 @@ pub struct AppState {
     pub canonical_batch_interval: Option<CanonicalBatchInterval>,
     /// How long an order must stay valid after it can first trade.
     pub min_order_validity_period: Duration,
+    /// Extra time added to the `validTo` suggested for wait-for-CoW orders.
+    pub canonical_batch_valid_to_margin: Duration,
 }
 
 impl AppState {
@@ -177,6 +179,7 @@ pub fn handle_all_routes(
     hide_competition_before_deadline: bool,
     canonical_batch_interval: Option<CanonicalBatchInterval>,
     min_order_validity_period: Duration,
+    canonical_batch_valid_to_margin: Duration,
 ) -> Router {
     let app_data_size_limit = app_data.size_limit();
 
@@ -192,6 +195,7 @@ pub fn handle_all_routes(
         hide_competition_before_deadline,
         canonical_batch_interval,
         min_order_validity_period,
+        canonical_batch_valid_to_margin,
     });
 
     let routes = [

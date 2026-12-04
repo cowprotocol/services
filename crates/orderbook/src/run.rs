@@ -505,6 +505,7 @@ pub async fn run(config: Configuration) {
         config.hide_competition_before_deadline,
         config.order_validation.canonical_batch_interval,
         config.order_validation.min_order_validity_period,
+        config.order_validation.canonical_batch_valid_to_margin,
     );
 
     let mut metrics_address = config.bind_address;
@@ -554,6 +555,7 @@ fn serve_api(
     hide_competition_before_deadline: bool,
     canonical_batch_interval: Option<CanonicalBatchInterval>,
     min_order_validity_period: Duration,
+    canonical_batch_valid_to_margin: Duration,
 ) -> JoinHandle<()> {
     let app = api::handle_all_routes(
         database,
@@ -567,6 +569,7 @@ fn serve_api(
         hide_competition_before_deadline,
         canonical_batch_interval,
         min_order_validity_period,
+        canonical_batch_valid_to_margin,
     );
     tracing::info!(%address, "serving order book");
 

@@ -36,17 +36,19 @@ impl CanonicalBatchSchedule {
     fn new(
         interval: CanonicalBatchInterval,
         min_order_validity_period: Duration,
+        valid_to_margin: Duration,
         now: u32,
     ) -> Self {
         let next_batch = interval.next_batch(now);
-        let min_validity = u32::try_from(min_order_validity_period.as_secs()).unwrap_or(u32::MAX);
+        let validity = min_order_validity_period.saturating_add(valid_to_margin);
+        let validity = u32::try_from(validity.as_secs()).unwrap_or(u32::MAX);
         Self {
             interval_seconds: interval.seconds(),
             next_batch,
             seconds_until_next_batch: next_batch - now,
             next_batch_valid_to: next_batch
                 .saturating_add(interval.seconds())
-                .saturating_add(min_validity),
+                .saturating_add(validity),
         }
     }
 }
@@ -62,6 +64,7 @@ pub async fn get_canonical_batch_schedule_handler(State(state): State<Arc<AppSta
     Json(CanonicalBatchSchedule::new(
         interval,
         state.min_order_validity_period,
+        state.canonical_batch_valid_to_margin,
         now_in_epoch_seconds(),
     ))
     .into_response()
@@ -72,6 +75,7 @@ mod tests {
     use super::*;
 
     const MIN_VALIDITY: Duration = Duration::from_secs(90);
+    const MARGIN: Duration = Duration::from_secs(30);
 
     fn interval() -> CanonicalBatchInterval {
         Duration::from_secs(60).try_into().unwrap()
@@ -80,29 +84,43 @@ mod tests {
     #[test]
     fn reports_the_next_batch() {
         assert_eq!(
-            CanonicalBatchSchedule::new(interval(), MIN_VALIDITY, 125),
+            CanonicalBatchSchedule::new(interval(), MIN_VALIDITY, MARGIN, 125),
             CanonicalBatchSchedule {
                 interval_seconds: 60,
                 next_batch: 180,
                 seconds_until_next_batch: 55,
-                next_batch_valid_to: 330,
+                next_batch_valid_to: 360,
             }
         );
         assert_eq!(
-            CanonicalBatchSchedule::new(interval(), MIN_VALIDITY, 180),
+            CanonicalBatchSchedule::new(interval(), MIN_VALIDITY, MARGIN, 180),
             CanonicalBatchSchedule {
                 interval_seconds: 60,
                 next_batch: 180,
                 seconds_until_next_batch: 0,
-                next_batch_valid_to: 330,
+                next_batch_valid_to: 360,
             }
+        );
+    }
+
+    #[test]
+    fn next_batch_valid_to_without_margin_is_the_bare_minimum() {
+        assert_eq!(
+            CanonicalBatchSchedule::new(interval(), MIN_VALIDITY, Duration::ZERO, 125)
+                .next_batch_valid_to,
+            330
         );
     }
 
     #[test]
     fn saturates_next_batch_valid_to() {
         assert_eq!(
-            CanonicalBatchSchedule::new(interval(), Duration::MAX, 125).next_batch_valid_to,
+            CanonicalBatchSchedule::new(interval(), Duration::MAX, MARGIN, 125).next_batch_valid_to,
+            u32::MAX
+        );
+        assert_eq!(
+            CanonicalBatchSchedule::new(interval(), MIN_VALIDITY, Duration::MAX, 125)
+                .next_batch_valid_to,
             u32::MAX
         );
     }
@@ -110,13 +128,18 @@ mod tests {
     #[test]
     fn serializes_camel_case() {
         assert_eq!(
-            serde_json::to_value(CanonicalBatchSchedule::new(interval(), MIN_VALIDITY, 125))
-                .unwrap(),
+            serde_json::to_value(CanonicalBatchSchedule::new(
+                interval(),
+                MIN_VALIDITY,
+                MARGIN,
+                125
+            ))
+            .unwrap(),
             serde_json::json!({
                 "intervalSeconds": 60,
                 "nextBatch": 180,
                 "secondsUntilNextBatch": 55,
-                "nextBatchValidTo": 330,
+                "nextBatchValidTo": 360,
             })
         );
     }

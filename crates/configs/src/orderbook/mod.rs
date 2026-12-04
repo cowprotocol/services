@@ -385,6 +385,7 @@ mod tests {
                 max_gas_per_order: 6_000_000,
                 same_tokens_policy: SameTokensPolicy::AllowSell,
                 canonical_batch_interval: None,
+                canonical_batch_valid_to_margin: Duration::from_secs(30),
             },
             ipfs: Some(IpfsConfig {
                 gateway: "https://gateway.pinata.cloud/ipfs/".parse().unwrap(),

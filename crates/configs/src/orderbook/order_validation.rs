@@ -26,6 +26,10 @@ const fn default_max_order_validity_period() -> Duration {
     Duration::from_secs(31_536_000) // 1y
 }
 
+const fn default_canonical_batch_valid_to_margin() -> Duration {
+    Duration::from_secs(30)
+}
+
 const fn default_max_limit_orders_per_user() -> u64 {
     10
 }
@@ -71,6 +75,17 @@ pub struct OrderValidationConfig {
     /// `run-loop.canonical-batch-interval`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_batch_interval: Option<CanonicalBatchInterval>,
+
+    /// Extra time added to the `validTo` suggested for wait-for-CoW orders.
+    /// The suggestion already covers an order that misses the next canonical
+    /// batch and joins the one after it, but only by the minimum validity
+    /// period, so any delay in the autopilot picking the order up would let
+    /// it expire before it can trade.
+    #[serde(
+        with = "humantime_serde",
+        default = "default_canonical_batch_valid_to_margin"
+    )]
+    pub canonical_batch_valid_to_margin: Duration,
 }
 
 impl Default for OrderValidationConfig {
@@ -82,6 +97,7 @@ impl Default for OrderValidationConfig {
             max_gas_per_order: default_max_gas_per_order(),
             same_tokens_policy: Default::default(),
             canonical_batch_interval: None,
+            canonical_batch_valid_to_margin: default_canonical_batch_valid_to_margin(),
         }
     }
 }
@@ -99,6 +115,10 @@ mod tests {
             Duration::from_secs(31_536_000)
         );
         assert_eq!(config.canonical_batch_interval, None);
+        assert_eq!(
+            config.canonical_batch_valid_to_margin,
+            Duration::from_secs(30)
+        );
     }
 
     #[test]
@@ -110,6 +130,7 @@ mod tests {
         max-gas-per-order = 5000000
         same-tokens-policy = "allow-sell"
         canonical-batch-interval = "5m"
+        canonical-batch-valid-to-margin = "45s"
         "#;
         let config: OrderValidationConfig = toml::from_str(toml).unwrap();
         assert_eq!(config.min_order_validity_period, Duration::from_secs(120));
@@ -126,6 +147,10 @@ mod tests {
                 .map(|interval| interval.seconds()),
             Some(300)
         );
+        assert_eq!(
+            config.canonical_batch_valid_to_margin,
+            Duration::from_secs(45)
+        );
     }
 
     #[test]
@@ -137,6 +162,7 @@ mod tests {
             max_gas_per_order: 5_000_000,
             same_tokens_policy: SameTokensPolicy::AllowSell,
             canonical_batch_interval: Some(Duration::from_secs(300).try_into().unwrap()),
+            canonical_batch_valid_to_margin: Duration::from_secs(45),
         };
 
         let serialized = toml::to_string_pretty(&config).unwrap();
@@ -159,6 +185,10 @@ mod tests {
         assert_eq!(
             config.canonical_batch_interval,
             deserialized.canonical_batch_interval
+        );
+        assert_eq!(
+            config.canonical_batch_valid_to_margin,
+            deserialized.canonical_batch_valid_to_margin
         );
     }
 }
