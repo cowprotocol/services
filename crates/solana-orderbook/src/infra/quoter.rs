@@ -1,6 +1,7 @@
 //! Client for the drivers' quote routes.
 
 use {
+    event_bus_dto::{OrderKind, PriceEstimateEvent, QueryFields, price_estimate::EstimateResult},
     futures::{StreamExt, stream::FuturesUnordered},
     reqwest::Client,
     serde::{Deserialize, Serialize},
@@ -37,6 +38,43 @@ pub struct Order {
     /// The wallet the quoted order belongs to, for the driver to build its
     /// settlement against. `None` asks for no settlement.
     pub owner: Option<Pubkey>,
+    /// The account that asked for the quote.
+    pub from: Pubkey,
+}
+
+impl Order {
+    fn query(&self) -> QueryFields {
+        QueryFields {
+            sell_token: self.sell_token.to_string(),
+            buy_token: self.buy_token.to_string(),
+            in_amount: self.amount.to_string(),
+            kind: match self.kind {
+                Kind::Sell => OrderKind::Sell,
+                Kind::Buy => OrderKind::Buy,
+            },
+        }
+    }
+
+    /// Publish one driver's answer to this order as a `priceEstimate` event.
+    fn publish_estimate(
+        &self,
+        timeout: Duration,
+        driver: &str,
+        elapsed: Duration,
+        solver: Option<Pubkey>,
+        result: EstimateResult,
+    ) {
+        observe::event_bus::publish_event(PriceEstimateEvent {
+            query: self.query(),
+            from: self.from.to_string(),
+            timeout: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            elapsed: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            estimator: driver.to_owned(),
+            solver: solver.map(|solver| solver.to_string()),
+            quote_id: None,
+            result,
+        });
+    }
 }
 
 /// Which amount the order fixes.
@@ -84,6 +122,9 @@ impl Quote {
 
 /// The `price_estimates` result of a driver without a route.
 const NO_LIQUIDITY: &str = "no_liquidity";
+
+/// The `priceEstimate` event error of a quote the verification dropped.
+const INACCURATE: &str = "inaccurate";
 
 /// Why no driver quoted.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -190,6 +231,46 @@ impl Quoter {
         Ok(quotes)
     }
 
+    /// Publish a `priceEstimate` event for each of the `quoted` answers to
+    /// `order`: the quotes `kept` after verification as they stand, and the
+    /// ones it dropped as inaccurate.
+    pub fn publish_estimates(&self, order: &Order, quoted: &[Quote], kept: &[Quote]) {
+        for quote in kept {
+            let out_amount = match order.kind {
+                Kind::Sell => quote.buy_amount,
+                Kind::Buy => quote.sell_amount,
+            };
+            let result = EstimateResult::Ok {
+                out_amount: out_amount.to_string(),
+                gas: None,
+                network_fee: Some(quote.network_fee.to_string()),
+                verified: quote.verified,
+            };
+            order.publish_estimate(
+                self.timeout,
+                &quote.driver,
+                quote.elapsed,
+                Some(quote.solver),
+                result,
+            );
+        }
+        let dropped = quoted
+            .iter()
+            .filter(|quote| !kept.iter().any(|kept| kept.driver == quote.driver));
+        for quote in dropped {
+            let result = EstimateResult::Err {
+                error: INACCURATE.to_owned(),
+            };
+            order.publish_estimate(
+                self.timeout,
+                &quote.driver,
+                quote.elapsed,
+                Some(quote.solver),
+                result,
+            );
+        }
+    }
+
     /// Quote `order` on one driver. A failure is logged, counted and returned
     /// as its `price_estimates` result: a `QuotingFailed` reply means no
     /// route, which is a routine outcome, while anything else is that driver
@@ -222,7 +303,12 @@ impl Quoter {
             ?order,
             "new price estimate"
         );
-        let quoted = quoted?;
+        let quoted = quoted.inspect_err(|failure| {
+            let result = EstimateResult::Err {
+                error: (*failure).to_owned(),
+            };
+            order.publish_estimate(self.timeout, &driver, elapsed, None, result);
+        })?;
         let transaction = quoted.transaction.as_deref().and_then(|bytes| {
             wincode::deserialize(bytes)
                 .inspect_err(|err| {
@@ -388,6 +474,7 @@ mod tests {
             amount: 1_000,
             kind: Kind::Sell,
             owner: None,
+            from: Pubkey::new_unique(),
         };
         Quoter::new(drivers, Duration::from_secs(1))
             .quotes(&order, None)

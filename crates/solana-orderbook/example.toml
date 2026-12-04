@@ -38,6 +38,13 @@ filter = "info,solana_orderbook=debug"
 # stderr-threshold = "warn"
 # use-json = false
 
+# The NATS event bus the quote events go to. Omit the section to publish none.
+# [event-bus]
+# url = "nats://localhost:4222"
+# channel = "solana-events"
+# The id in the event subjects, event.<chain-id>.<event>.
+# chain-id = 1000000001
+
 # The Solana JSON-RPC node. Required by sponsored order placement.
 # [rpc]
 # endpoint = "https://api.mainnet-beta.solana.com"

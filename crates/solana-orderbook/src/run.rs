@@ -85,6 +85,9 @@ pub async fn run(args: Args) {
     let config = config::load(&args.config).await;
 
     infra_observe::init(config.observe_config());
+    if let Some(event_bus) = &config.event_bus {
+        observe::event_bus::init(event_bus.observe_config()).await;
+    }
 
     let version = observe::version::git_version();
     // Secrets stay out of the log through the config types' redacting Debug

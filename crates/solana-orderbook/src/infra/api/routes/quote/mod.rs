@@ -21,6 +21,13 @@ use {
         token_program::TokenProgram,
     },
     database::{byte_array::ByteArray, solana::OrderKind},
+    event_bus_dto::{
+        QueryFields,
+        QuoteComputedEvent,
+        QuoteRequestedEvent,
+        WinningPriceEstimateEvent,
+        quote_requested::PriceQuality as EventPriceQuality,
+    },
     futures::TryFutureExt,
     serde::Serialize,
     serde_with::{DisplayFromStr, serde_as},
@@ -124,12 +131,14 @@ pub async fn quote(
             })?,
         _ => None,
     };
-    super::app_data::resolve(
+    let document = super::app_data::resolve(
         &request.app_data,
         stored.as_deref(),
         None,
         state.app_data_size_limit(),
     )?;
+    let app_code = ::app_data::app_code(document.as_bytes());
+    publish_requested(&request, app_code.clone());
     let quoted = compute(&state, &request, now).await?;
     // An order placed on the quote buys the quoted amount, so a native payout
     // its wallet cannot take is refused. The competition is worth having for
@@ -195,7 +204,47 @@ pub async fn quote(
         funder: state.sponsoring().map(|sponsoring| sponsoring.funder),
     };
     quoted.log(id);
+    observe::event_bus::publish_event(QuoteComputedEvent {
+        quote_id: id,
+        app_code,
+        verified: response.verified,
+    });
     Ok(Json(response))
+}
+
+/// Publish the `quoteRequested` event of a quote request about to compete.
+fn publish_requested(request: &dto::Request, app_code: Option<String>) {
+    let (kind, amount) = request.side.kind_and_amount();
+    observe::event_bus::publish_event(QuoteRequestedEvent {
+        query: query_fields(request.sell_token, request.buy_token, kind, amount),
+        from: request.from.to_string(),
+        app_code,
+        sell_token_symbol: None,
+        buy_token_symbol: None,
+        price_quality: match request.price_quality {
+            dto::PriceQuality::Fast => EventPriceQuality::Fast,
+            dto::PriceQuality::Optimal => EventPriceQuality::Optimal,
+            dto::PriceQuality::Verified => EventPriceQuality::Verified,
+        },
+    });
+}
+
+/// The token query of the quote events.
+fn query_fields(
+    sell_token: Pubkey,
+    buy_token: Pubkey,
+    kind: dto::Kind,
+    amount: u64,
+) -> QueryFields {
+    QueryFields {
+        sell_token: sell_token.to_string(),
+        buy_token: buy_token.to_string(),
+        in_amount: amount.to_string(),
+        kind: match kind {
+            dto::Kind::Sell => event_bus_dto::OrderKind::Sell,
+            dto::Kind::Buy => event_bus_dto::OrderKind::Buy,
+        },
+    }
 }
 
 /// The winner of a quote competition, cut by its costs, with the competition
@@ -245,10 +294,22 @@ impl Quoted {
         self.costs.network_fees + self.costs.buy_token_ata_costs
     }
 
-    /// Log the competition under the id the store gave the quote, `None` for
-    /// one not stored.
+    /// Log the competition and publish its winner under the id the store gave
+    /// the quote, `None` for one not stored.
     pub(super) fn log(mut self, id: Option<i64>) {
         self.competition.metadata.quote_id = id;
+        let request = &self.competition.request;
+        observe::event_bus::publish_event(WinningPriceEstimateEvent {
+            query: query_fields(
+                request.sell_token,
+                request.buy_token,
+                request.kind,
+                request.amount,
+            ),
+            estimator: self.route.driver.clone(),
+            solver: Some(self.route.solver.to_string()),
+            quote_id: id,
+        });
         log_competition(&self.competition);
     }
 }
@@ -284,6 +345,7 @@ pub(super) async fn compute(
             dto::Kind::Buy => quoter::Kind::Buy,
         },
         owner,
+        from: request.from,
     };
     let quotes = async {
         let no_route = "no route found";
@@ -302,10 +364,12 @@ pub(super) async fn compute(
                     quoter::Error::NoLiquidity => Error::NoLiquidity(no_route.to_owned()),
                     quoter::Error::DriverFailed => unavailable(no_route),
                 })?;
-        let quotes = match (verifier, owner) {
-            (Some(verifier), Some(owner)) => verifier.verify(&order, owner, quotes).await,
-            _ => quotes,
+        let kept = match (verifier, owner) {
+            (Some(verifier), Some(owner)) => verifier.verify(&order, owner, quotes.clone()).await,
+            _ => quotes.clone(),
         };
+        state.quoter().publish_estimates(&order, &quotes, &kept);
+        let quotes = kept;
         // The verification dropped every quote.
         if quotes.is_empty() {
             return Err(unavailable(no_route));

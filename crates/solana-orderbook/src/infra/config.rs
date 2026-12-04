@@ -6,7 +6,7 @@ use {
         database::DatabasePoolConfig,
         orderbook::VolumeFeeConfig,
         price_estimation::QuoteVerificationMode,
-        shared::LoggingConfig,
+        shared::{EventBusConfig, LoggingConfig},
     },
     serde::Deserialize,
     serde_ext::{deserialize_solana_pubkey_b58, deserialize_url_with_trailing_slash},
@@ -73,6 +73,31 @@ pub struct Config {
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// The event bus the quote events go to. Absent, none are published.
+    pub event_bus: Option<EventBus>,
+}
+
+/// Event bus configuration.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EventBus {
+    #[serde(flatten)]
+    pub connection: EventBusConfig,
+    /// The id in the subjects events are published under,
+    /// `event.<chain-id>.<event>`. Solana has no chain id, so it is whatever
+    /// the event bus stream for Solana subscribes to.
+    pub chain_id: u64,
+}
+
+impl EventBus {
+    /// The configuration `observe::event_bus::init` takes.
+    pub fn observe_config(&self) -> observe::config::EventBusConfig {
+        observe::config::EventBusConfig {
+            url: self.connection.url.clone(),
+            stream_name: self.connection.channel.clone(),
+            chain_id: self.chain_id,
+        }
+    }
 }
 
 impl Config {

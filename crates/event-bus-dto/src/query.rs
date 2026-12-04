@@ -10,9 +10,9 @@ use {schemars::JsonSchema, serde::Serialize};
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryFields {
-    /// Hex-encoded sell token address.
+    /// Sell token address: hex on EVM chains, base58 on Solana.
     pub sell_token: String,
-    /// Hex-encoded buy token address.
+    /// Buy token address: hex on EVM chains, base58 on Solana.
     pub buy_token: String,
     /// Decimal-encoded input amount (interpretation depends on `kind`).
     pub in_amount: String,

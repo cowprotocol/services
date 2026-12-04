@@ -17,7 +17,7 @@ use {
         RankedEstimates,
         StreamingPriceEstimating,
     },
-    alloy::primitives::{Address, U256},
+    alloy::primitives::U256,
     event_bus_dto::{
         price_estimate::{EstimateResult, PriceEstimateEvent},
         query::{OrderKind as DtoOrderKind, QueryFields},
@@ -346,8 +346,9 @@ fn query_fields(query: &Query) -> QueryFields {
 /// The solver behind an estimate. `None` for the trivial ETH/WETH estimates
 /// the sanitized estimator answers itself: no solver produced those, and they
 /// carry the zero address.
-fn solver_of(estimate: &Estimate) -> Option<Address> {
-    (!estimate.solver.is_zero()).then_some(estimate.solver)
+fn solver_of(estimate: &Estimate) -> Option<String> {
+    // Lowercase hex: `Display` would checksum the address.
+    (!estimate.solver.is_zero()).then(|| format!("{:#x}", estimate.solver))
 }
 
 fn emit_winning_price_estimate_event(estimator_name: &str, query: &Query, winner: &Estimate) {
@@ -379,7 +380,8 @@ fn emit_quote_event(
         result: match result {
             Ok(estimate) => EstimateResult::Ok {
                 out_amount: estimate.out_amount.to_string(),
-                gas: estimate.gas.to_string(),
+                gas: Some(estimate.gas.to_string()),
+                network_fee: None,
                 verified: estimate.verified,
             },
             Err(err) => EstimateResult::Err {
@@ -406,6 +408,18 @@ mod tests {
         model::order::OrderKind,
         number::nonzero::NonZeroU256,
     };
+
+    #[test]
+    fn solver_is_lowercase_hex() {
+        let estimate = Estimate {
+            solver: alloy::primitives::address!("0xAbCdEf0000000000000000000000000000000001"),
+            ..Default::default()
+        };
+        assert_eq!(
+            solver_of(&estimate).unwrap(),
+            "0xabcdef0000000000000000000000000000000001"
+        );
+    }
 
     fn price(out_amount: u128, gas: u64) -> PriceEstimateResult {
         Ok(Estimate {
