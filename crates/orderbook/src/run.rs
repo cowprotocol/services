@@ -374,8 +374,8 @@ pub async fn run(config: Configuration) {
             },
             config.price_estimation.quote_timeout,
             config.price_estimation.max_quote_timeout,
+            usd_reference_token.address,
         )
-        .with_usd_reference_token(Some(usd_reference_token.address))
     };
 
     let verified_quoter = Arc::new(

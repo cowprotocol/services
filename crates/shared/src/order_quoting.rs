@@ -623,10 +623,13 @@ pub struct OrderQuoter {
     default_quote_timeout: std::time::Duration,
     max_quote_timeout: std::time::Duration,
     streaming_price_estimator: Option<Arc<dyn StreamingPriceEstimating>>,
-    usd_reference_token: Option<Address>,
+    /// The token whose native price each quote keeps as the price of USD,
+    /// e.g. USDC.
+    usd_reference_token: Address,
 }
 
 impl OrderQuoter {
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         price_estimator: Arc<dyn CompetitionPriceEstimating>,
         native_price_estimator: Arc<dyn NativePriceEstimating>,
@@ -635,6 +638,7 @@ impl OrderQuoter {
         validity: Validity,
         default_quote_timeout: std::time::Duration,
         max_quote_timeout: std::time::Duration,
+        usd_reference_token: Address,
     ) -> Self {
         assert!(
             max_quote_timeout >= default_quote_timeout,
@@ -650,21 +654,14 @@ impl OrderQuoter {
             default_quote_timeout,
             max_quote_timeout,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token,
         }
     }
 
-    /// Sets the token whose native price each quote keeps as the price of
-    /// USD, e.g. USDC.
-    pub fn with_usd_reference_token(mut self, token: Option<Address>) -> Self {
-        self.usd_reference_token = token;
-        self
-    }
-
     /// The native price of the USD reference token. A quote does not fail
-    /// without it: `None` when no token is set or the estimate fails.
+    /// without it: `None` when the estimate fails.
     async fn usd_token_price(&self, timeout: std::time::Duration) -> Option<f64> {
-        let token = self.usd_reference_token?;
+        let token = self.usd_reference_token;
         self.native_price_estimator
             .estimate_native_price(token, timeout)
             .await
@@ -1345,7 +1342,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: Some(usd_token),
+            usd_reference_token: usd_token,
         };
 
         let competition = quoter.calculate_quote(parameters.clone()).await.unwrap();
@@ -1497,7 +1494,7 @@ mod tests {
                     gas_price: 2.,
                     buy_token_price: 0.2,
                     sell_token_price: 0.2,
-                    usd_token_price: None,
+                    usd_token_price: Some(0.2),
                 },
             )))
             .returning(|_| Ok(1337));
@@ -1512,7 +1509,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: parameters.sell_token,
         };
 
         let competition = quoter.calculate_quote(parameters.clone()).await.unwrap();
@@ -1535,7 +1532,7 @@ mod tests {
                         sell_token_price: 0.2,
                     },
                     buy_token_price: Some(0.2),
-                    usd_token_price: None,
+                    usd_token_price: Some(0.2),
                     kind: OrderKind::Sell,
                     expiration: now + chrono::Duration::seconds(60i64),
                     quote_kind: QuoteKind::Standard,
@@ -1659,7 +1656,7 @@ mod tests {
                     gas_price: 2.,
                     buy_token_price: 0.2,
                     sell_token_price: 0.2,
-                    usd_token_price: None,
+                    usd_token_price: Some(0.2),
                 },
             )))
             .returning(|_| Ok(1337));
@@ -1674,7 +1671,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: parameters.sell_token,
         };
 
         let competition = quoter.calculate_quote(parameters.clone()).await.unwrap();
@@ -1697,7 +1694,7 @@ mod tests {
                         sell_token_price: 0.2,
                     },
                     buy_token_price: Some(0.2),
-                    usd_token_price: None,
+                    usd_token_price: Some(0.2),
                     kind: OrderKind::Buy,
                     expiration: now + chrono::Duration::seconds(60i64),
                     quote_kind: QuoteKind::Standard,
@@ -1784,7 +1781,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: parameters.sell_token,
         };
 
         assert!(matches!(
@@ -1865,7 +1862,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: parameters.sell_token,
         };
 
         assert!(matches!(
@@ -1936,7 +1933,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert_eq!(
@@ -2013,7 +2010,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert_eq!(
@@ -2086,7 +2083,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert_eq!(
@@ -2145,7 +2142,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert!(matches!(
@@ -2178,7 +2175,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert!(matches!(
@@ -2441,7 +2438,9 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: Some(Arc::new(streaming_estimator)),
-            usd_reference_token: None,
+            // The sell token of the streaming tests: their native price mocks
+            // give its price.
+            usd_reference_token: Address::repeat_byte(1),
         }
     }
 
@@ -2637,13 +2636,13 @@ mod tests {
                 max_fee_per_gas: 1,
                 max_priority_fee_per_gas: 0,
             };
-            let quoter = make_streaming_quoter(
+            let mut quoter = make_streaming_quoter(
                 streaming_estimator,
                 native_price_estimator,
                 gas_price,
                 Utc::now(),
-            )
-            .with_usd_reference_token(Some(usd_token));
+            );
+            quoter.usd_reference_token = usd_token;
             let mut stream = quoter.calculate_quote_stream(params.clone()).await.unwrap();
             let quote = stream.next().await.unwrap().unwrap();
             quote.data.usd_token_price
@@ -2673,7 +2672,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
-            usd_reference_token: None,
+            usd_reference_token: Address::ZERO,
         };
 
         let result = quoter.calculate_quote_stream(params).await;
