@@ -3115,7 +3115,6 @@ dependencies = [
  "cow-contract-erc1271signaturevalidator",
  "cow-contract-erc20",
  "cow-contract-erc20mintable",
- "cow-contract-fiattokenv2_2",
  "cow-contract-flashloanrouter",
  "cow-contract-gashog",
  "cow-contract-gnosissafe",
@@ -3571,16 +3570,6 @@ dependencies = [
 
 [[package]]
 name = "cow-contract-erc20mintable"
-version = "0.1.0"
-dependencies = [
- "alloy-contract",
- "alloy-primitives",
- "alloy-provider",
- "alloy-sol-types",
-]
-
-[[package]]
-name = "cow-contract-fiattokenv2_2"
 version = "0.1.0"
 dependencies = [
  "alloy-contract",

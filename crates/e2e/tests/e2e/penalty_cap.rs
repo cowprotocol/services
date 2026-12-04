@@ -45,7 +45,7 @@ async fn penalty_cap(web3: Web3) {
                 penalty_cap: Some(PenaltyCapConfig {
                     default_factor: 0.0004.try_into().unwrap(),
                     absolute_cap_usd: 20.,
-                    usd_reference_token: onchain.contracts().usdc(),
+                    usd_reference_token: onchain.contracts().usdc,
                     overrides: vec![],
                 }),
                 ..Configuration::test_no_drivers()

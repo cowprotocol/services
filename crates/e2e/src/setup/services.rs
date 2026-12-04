@@ -170,7 +170,7 @@ impl<'a> Services<'a> {
     /// token if it names the zero address of `FeeEngineConfig::test_default`.
     fn fee_engine_config(&self, mut fee_engine: FeeEngineConfig) -> FeeEngineConfig {
         if fee_engine.usd_reference_token.is_zero() {
-            fee_engine.usd_reference_token = self.contracts.usdc();
+            fee_engine.usd_reference_token = self.contracts.usdc;
         }
         fee_engine
     }

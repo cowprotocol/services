@@ -1,4 +1,5 @@
 use {
+    super::onchain_components::{USD_PER_WETH, USDC_POOL_WETH},
     alloy::{
         primitives::{Address, B256, U256, address, keccak256},
         providers::Provider,
@@ -17,9 +18,11 @@ use {
         UniswapV2Router02,
         WETH9,
         support::{Balances, DeadlineCheck, Signatures},
+        test::CowProtocolToken,
     },
     ethrpc::alloy::{CallBuilderExt, ProviderExt},
     model::DomainSeparator,
+    number::units::EthUnit,
     shared::web3::Web3,
 };
 
@@ -46,6 +49,9 @@ pub struct Contracts {
     pub ethflows: Vec<CoWSwapEthFlow::Instance>,
     pub hooks: HooksTrampoline::Instance,
     pub flashloan_router: Option<FlashLoanRouter::Instance>,
+    /// The USD reference token of the fee engine. On a local chain, a
+    /// `CowProtocolToken` with a WETH pool is in the place of USDC.
+    pub usdc: Address,
 }
 
 impl Contracts {
@@ -125,6 +131,10 @@ impl Contracts {
             signatures,
             deadline_check,
             flashloan_router,
+            usdc: match network_id.as_str() {
+                "100" => address!("ddafbb505ad214d7b80b1f830fccc89b60fb7a83"),
+                _ => address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
+            },
         }
     }
 
@@ -248,6 +258,17 @@ impl Contracts {
                 .await
                 .unwrap();
 
+        // A local chain has no USDC. The USD reference token must have
+        // `decimals()`, which `CowProtocolToken` has.
+        let usdc = CowProtocolToken::Instance::deploy(
+            web3.provider.clone(),
+            admin,
+            admin,
+            (USDC_POOL_WETH * USD_PER_WETH).eth(),
+        )
+        .await
+        .unwrap();
+
         Self {
             chain_id: network_id
                 .parse()
@@ -267,16 +288,7 @@ impl Contracts {
             hooks,
             // Current helper contract only works in forked tests
             flashloan_router: Some(flashloan_router),
-        }
-    }
-
-    /// USDC, the USD reference token of the fee engine. A local chain has a
-    /// token with a WETH pool at the mainnet address, see
-    /// `OnchainComponents::deploy`.
-    pub fn usdc(&self) -> Address {
-        match self.chain_id {
-            100 => address!("ddafbb505ad214d7b80b1f830fccc89b60fb7a83"),
-            _ => address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
+            usdc: *usdc.address(),
         }
     }
 
