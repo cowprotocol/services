@@ -915,8 +915,9 @@ components:
           description: |
             Cap on the penalty the winning solver could incur for not
             executing the order in the auction this trade settled,
-            denominated in lamports. Absent when the auction computed no
-            penalty caps. Zero for an auction that ran before the caps were
+            denominated in lamports. `null` when that auction stored no
+            caps, when the order was not part of it, or when the trade has
+            no auction. Zero for an auction that ran before the caps were
             stored, although no cap was computed for it.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
