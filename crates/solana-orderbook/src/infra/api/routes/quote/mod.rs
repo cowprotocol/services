@@ -392,12 +392,16 @@ pub(super) async fn compute(
             .await
             .map_err(|err| price_error(token, err))
     };
-    let (quotes, buy_token_ata_costs, sell_price, buy_price) = futures::try_join!(
+    // The quotes run to the end so their events go out when a lookup fails.
+    let (quotes, buy_token_ata_costs, sell_price, buy_price) = futures::join!(
         quotes,
         buy_account_rent(state.sponsoring(), request, buy_program).map_err(Error::Reply),
         price(request.sell_token),
         price(request.buy_token),
-    )?;
+    );
+    let (buy_token_ata_costs, sell_price, buy_price) =
+        (buy_token_ata_costs?, sell_price?, buy_price?);
+    let quotes = quotes?;
     // The cost comes out of the side the trader does not fix, the side the
     // driver cuts at settlement.
     let (token, price) = match kind {
