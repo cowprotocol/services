@@ -151,13 +151,18 @@ async fn decide(state: &State, pending: db::PendingOrder) {
             Outcome::WriteFailed
         }
     };
-    // Counted under the quote stored for the order: none when the autopilot
-    // stopped waiting first. A failed write counts on the retry.
-    if !matches!(outcome, Outcome::WriteFailed) {
-        let stored = quote
-            .as_ref()
-            .filter(|_| matches!(outcome, Outcome::Linked));
-        let position = MarketPosition::of(order.kind, order.sell_amount, order.buy_amount, stored);
+    // Counts the decisions this orderbook stored, under the stored quote. A
+    // failed write counts once a retry stores it.
+    if matches!(
+        outcome,
+        Outcome::Linked | Outcome::NoQuote | Outcome::Failed
+    ) {
+        let position = MarketPosition::of(
+            order.kind,
+            order.sell_amount,
+            order.buy_amount,
+            quote.as_ref(),
+        );
         metrics()
             .orders
             .with_label_values(&[position.as_str(), "created"])
