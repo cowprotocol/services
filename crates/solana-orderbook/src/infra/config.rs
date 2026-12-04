@@ -6,7 +6,7 @@ use {
         database::DatabasePoolConfig,
         orderbook::VolumeFeeConfig,
         price_estimation::QuoteVerificationMode,
-        shared::LoggingConfig,
+        shared::{EventBusConfig, LoggingConfig},
     },
     serde::Deserialize,
     serde_ext::{deserialize_solana_pubkey_b58, deserialize_url_with_trailing_slash},
@@ -73,6 +73,12 @@ pub struct Config {
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// The event bus the quote events go to. Absent, none are published.
+    pub event_bus: Option<EventBusConfig>,
+    /// The id in the event bus subjects, `event.<chain-id>.<event>`. Required
+    /// with `event-bus`. Solana has no chain id, so it is the one the Solana
+    /// event bus stream subscribes to.
+    pub chain_id: Option<u64>,
 }
 
 impl Config {

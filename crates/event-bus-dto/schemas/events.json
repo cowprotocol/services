@@ -95,8 +95,18 @@
           {
             "properties": {
               "gas": {
-                "description": "Decimal-encoded gas estimate.",
-                "type": "string"
+                "description": "Decimal-encoded gas estimate. Absent on Solana.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "networkFee": {
+                "description": "Decimal-encoded network fee in lamports. Only on Solana.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "outAmount": {
                 "description": "Decimal-encoded output amount.",
@@ -108,7 +118,6 @@
             },
             "required": [
               "outAmount",
-              "gas",
               "verified"
             ],
             "type": "object"
@@ -145,14 +154,14 @@
             "type": "string"
           },
           "from": {
-            "description": "Caller address (hex-encoded, including the `0x` prefix).",
+            "description": "Caller address: hex with the `0x` prefix on EVM chains, base58 on\nSolana.",
             "type": "string"
           },
           "query": {
             "$ref": "#/$defs/QueryFields"
           },
           "quoteId": {
-            "description": "Absent when the estimator failed, and for estimates no solver produced\n(trivial ETH/WETH quotes).",
+            "description": "Absent when the estimator failed, for estimates no solver produced\n(trivial ETH/WETH quotes), and on Solana, which stores only the winner.",
             "format": "int64",
             "type": [
               "integer",
@@ -163,7 +172,7 @@
             "$ref": "#/$defs/EstimateResult"
           },
           "solver": {
-            "description": "Settlement address of the solver behind `estimator`.\nAbsent when the estimator failed, and for estimates no solver produced\n(trivial ETH/WETH quotes).",
+            "description": "Settlement address of the solver behind `estimator` (base58 on\nSolana). Absent when the estimator failed, and for estimates no solver\nproduced (trivial ETH/WETH quotes).",
             "type": [
               "string",
               "null"
@@ -189,7 +198,7 @@
       "QueryFields": {
         "properties": {
           "buyToken": {
-            "description": "Hex-encoded buy token address.",
+            "description": "Buy token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           },
           "inAmount": {
@@ -200,7 +209,7 @@
             "$ref": "#/$defs/OrderKind"
           },
           "sellToken": {
-            "description": "Hex-encoded sell token address.",
+            "description": "Sell token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           }
         },
@@ -324,7 +333,7 @@
       "QueryFields": {
         "properties": {
           "buyToken": {
-            "description": "Hex-encoded buy token address.",
+            "description": "Buy token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           },
           "inAmount": {
@@ -335,7 +344,7 @@
             "$ref": "#/$defs/OrderKind"
           },
           "sellToken": {
-            "description": "Hex-encoded sell token address.",
+            "description": "Sell token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           }
         },
@@ -365,7 +374,7 @@
             ]
           },
           "from": {
-            "description": "Caller address (hex-encoded, including the `0x` prefix).",
+            "description": "Caller address: hex with the `0x` prefix on EVM chains, base58 on\nSolana.",
             "type": "string"
           },
           "priceQuality": {
@@ -483,7 +492,7 @@
       "QueryFields": {
         "properties": {
           "buyToken": {
-            "description": "Hex-encoded buy token address.",
+            "description": "Buy token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           },
           "inAmount": {
@@ -494,7 +503,7 @@
             "$ref": "#/$defs/OrderKind"
           },
           "sellToken": {
-            "description": "Hex-encoded sell token address.",
+            "description": "Sell token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           }
         },
@@ -517,7 +526,7 @@
             "$ref": "#/$defs/QueryFields"
           },
           "quoteId": {
-            "description": "Absent for quotes no solver produced (trivial ETH/WETH quotes), which\nare stored under a freshly allocated id instead.",
+            "description": "Absent for quotes no solver produced (trivial ETH/WETH quotes), which\nare stored under a freshly allocated id instead, and for Solana quotes\nnot stored.",
             "format": "int64",
             "type": [
               "integer",
@@ -525,7 +534,7 @@
             ]
           },
           "solver": {
-            "description": "Settlement address of the solver behind `estimator`.\nAbsent for quotes no solver produced (trivial ETH/WETH quotes).",
+            "description": "Settlement address of the solver behind `estimator` (base58 on\nSolana). Absent for quotes no solver produced (trivial ETH/WETH quotes).",
             "type": [
               "string",
               "null"
