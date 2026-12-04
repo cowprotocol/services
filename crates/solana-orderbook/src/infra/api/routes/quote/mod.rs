@@ -617,8 +617,7 @@ fn amounts(
     sell_price: NonZero<u64>,
     buy_price: u64,
 ) -> Option<(Amounts, Costs)> {
-    // `costs.total` holds the sum, so it fits.
-    let execution_cost = costs.network_fees + costs.buy_token_ata_costs;
+    let execution_cost = costs.network_fees.checked_add(costs.buy_token_ata_costs)?;
     match side {
         dto::Side::Buy { .. } => Some((
             Amounts {
@@ -1313,8 +1312,11 @@ mod tests {
     fn the_sdk_recovers_the_volume_fee_from_the_amounts() {
         let lamport_an_atom = price(Solana::NATIVE_PRICE_DENOMINATOR);
         let route = quote(10_000_000, 7_777_777, 1_234);
-        for (bps, factor) in [(2_u128, 0.0002), (10, 0.001), (50, 0.005)] {
-            let factor = Some(FeeFactor::new(factor));
+        for factor in [0.0002, 0.001, 0.005] {
+            let factor = FeeFactor::new(factor);
+            // What the response sends as `protocolFeeBps`.
+            let bps: u128 = factor.to_bps_str().parse().unwrap();
+            let factor = Some(factor);
             for (side, kind) in [
                 (
                     selling(dto::SellAmount::BeforeFee { value: 10_000_000 }),

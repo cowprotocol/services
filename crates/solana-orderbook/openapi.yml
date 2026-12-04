@@ -421,7 +421,7 @@ paths:
         What one order would trade for right now. Indicative: the amounts
         are not a commitment, `verified` says whether a simulated settlement
         delivered them. The execution cost is `feeAmount` as the sell token.
-        As on EVM, the volume fee is in the amounts, at `protocolFeeBps`.
+        The volume fee is already in the amounts, at `protocolFeeBps`.
         `costs` holds both in the token the driver takes them from.
       requestBody:
         required: true
@@ -1261,9 +1261,8 @@ components:
         protocolFeeBps:
           description: >-
             The volume fee in basis points (e.g. "2" for 0.02%), already in
-            the amounts as on EVM: off `buyAmount` for a sell order, on
-            `sellAmount` for a buy order. Absent when no volume fee is
-            charged.
+            the amounts: off `buyAmount` for a sell order, on `sellAmount`
+            for a buy order. Absent when no volume fee is charged.
           type: string
           example: "2"
     Quote:
@@ -1321,10 +1320,10 @@ components:
         feeAmount:
           description: >-
             The execution cost, `costs.networkFees + costs.buyTokenAtaCosts`,
-            as the sell token, the EVM `feeAmount`: as is for a buy order,
-            converted from the buy token at the native prices and rounded up
-            for a sell order. The protocol fee is in the amounts instead. An
-            order placed on the quote sells `sellAmount + feeAmount`.
+            as the sell token: as is for a buy order, converted from the buy
+            token at the native prices and rounded up for a sell order. The
+            protocol fee is in the amounts instead. An order placed on the
+            quote sells `sellAmount + feeAmount`.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
         costs:
