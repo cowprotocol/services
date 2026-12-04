@@ -27,8 +27,10 @@ struct CanonicalBatchSchedule {
     /// Seconds until `next_batch` by the server's clock, so a countdown
     /// doesn't depend on the client's clock.
     seconds_until_next_batch: u32,
-    /// The smallest `validTo`, in Unix seconds, that a wait-for-CoW order
-    /// should use.
+    /// The recommended `validTo`, in Unix seconds, for a wait-for-CoW order:
+    /// the batch after `next_batch`, in case the order misses `next_batch`,
+    /// plus the minimum validity period, plus a margin for delays in building
+    /// that auction.
     next_batch_valid_to: u32,
 }
 

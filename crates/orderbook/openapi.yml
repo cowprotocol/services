@@ -1946,8 +1946,10 @@ components:
           type: integer
         nextBatchValidTo:
           description: >
-            The smallest `validTo`, in Unix seconds, that an order with
-            `enableWaitForCow` should use.
+            The recommended `validTo`, in Unix seconds, for an order with
+            `enableWaitForCow`: the batch after `nextBatch`, in case the order
+            misses `nextBatch`, plus the minimum validity period, plus a margin
+            for delays in building that auction.
           type: integer
       required:
         - intervalSeconds
