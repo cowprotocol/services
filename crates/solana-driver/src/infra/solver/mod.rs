@@ -18,7 +18,7 @@ use {
         },
     },
     cow_solana_signer::Signer,
-    solana_sdk::pubkey::Pubkey,
+    solana_sdk::{pubkey::Pubkey, transaction::VersionedTransaction},
     std::{collections::HashMap, num::NonZero, sync::Arc},
     thiserror::Error,
 };
@@ -36,6 +36,7 @@ pub struct Solver {
     fee_handler: FeeHandler,
     solver_fee: Option<SolverFee>,
     max_native_shortfall: Option<MaxNativeShortfall>,
+    cosign: bool,
 }
 
 impl Solver {
@@ -75,6 +76,12 @@ impl Solver {
         self.max_native_shortfall
     }
 
+    /// Whether the engine adds the signatures of a settlement's other signers
+    /// through `/cosign`.
+    pub fn cosigns(&self) -> bool {
+        self.cosign
+    }
+
     /// Build a solver client from its configuration, loading the signer the
     /// config names: a local keypair file or an AWS KMS key.
     pub async fn new(config: &config::Solver) -> Result<Self, Error> {
@@ -96,6 +103,7 @@ impl Solver {
             fee_handler: config.fee_handler,
             solver_fee: config.solver_fee_bps,
             max_native_shortfall: config.max_native_shortfall_bps,
+            cosign: config.cosign,
         })
     }
 
@@ -162,6 +170,68 @@ impl Solver {
             .into_domain(&auction_dto, self.pubkey())
             .map_err(Error::BadResponse)
     }
+
+    /// POST `transaction`, its payer slot still empty, to this engine's
+    /// `/cosign` endpoint for the signatures of its other required signers.
+    #[tracing::instrument(name = "solver_engine", skip_all, fields(solver = %self.name))]
+    pub async fn cosign(
+        &self,
+        transaction: &VersionedTransaction,
+    ) -> Result<VersionedTransaction, Error> {
+        let body = serde_json::to_string(&dto::cosign::Transaction::new(transaction))?;
+        let url = self.base_url.join("cosign").expect("valid /cosign path");
+        let response = self
+            .client
+            .post(url.as_str())
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::HttpStatus {
+                status,
+                body: response.text().await?,
+            });
+        }
+        let cosigned = response
+            .json::<dto::cosign::Transaction>()
+            .await?
+            .into_transaction()
+            .map_err(Error::Cosign)?;
+        verify_cosigned(transaction, &cosigned)?;
+        Ok(cosigned)
+    }
+}
+
+/// The co-signed transaction must be `own` with the co-signers' slots filled:
+/// the same message, the payer's slot still empty for the driver to sign, and
+/// every other signature valid.
+fn verify_cosigned(
+    own: &VersionedTransaction,
+    cosigned: &VersionedTransaction,
+) -> Result<(), Error> {
+    if cosigned.message != own.message {
+        return Err(Error::Cosign("the message changed".into()));
+    }
+    if cosigned.signatures.len() != own.signatures.len()
+        || cosigned.signatures.first() != own.signatures.first()
+    {
+        return Err(Error::Cosign(
+            "the signature slots or the payer's slot changed".into(),
+        ));
+    }
+    let bytes = cosigned.message.serialize();
+    if cosigned
+        .signatures
+        .iter()
+        .zip(cosigned.message.static_account_keys())
+        .skip(1)
+        .any(|(signature, key)| !signature.verify(key.as_ref(), &bytes))
+    {
+        return Err(Error::Cosign("a co-signature does not verify".into()));
+    }
+    Ok(())
 }
 
 /// Keeps only the origin of the error's URL, because the solver endpoint can
@@ -197,11 +267,73 @@ pub enum Error {
         #[source]
         error: cow_solana_signer::Error,
     },
+    /// The engine's co-signed transaction is unusable or missed the deadline.
+    #[error("co-signing failed: {0}")]
+    Cosign(String),
 }
 
 #[cfg(test)]
 mod tests {
-    use {super::*, solana_testlib::temp_keypair};
+    use {
+        super::*,
+        solana_sdk::{
+            hash::Hash,
+            message::{VersionedMessage, v0},
+            signature::Signature,
+            signer::{Signer as _, keypair::Keypair},
+        },
+        solana_testlib::temp_keypair,
+    };
+
+    /// A transaction paid by `payer` with both slots empty, needing
+    /// `cosigner`'s signature, and the same transaction co-signed.
+    fn unsigned_and_cosigned(
+        payer: &Pubkey,
+        cosigner: &Keypair,
+    ) -> (VersionedTransaction, VersionedTransaction) {
+        let instruction = solana_system_interface::instruction::transfer(
+            &cosigner.pubkey(),
+            &Pubkey::new_unique(),
+            1,
+        );
+        let message = VersionedMessage::V0(
+            v0::Message::try_compile(payer, &[instruction], &[], Hash::new_unique()).unwrap(),
+        );
+        let bytes = message.serialize();
+        let own = VersionedTransaction {
+            signatures: vec![Signature::default(); 2],
+            message,
+        };
+        let mut cosigned = own.clone();
+        cosigned.signatures[1] = cosigner.sign_message(&bytes);
+        (own, cosigned)
+    }
+
+    #[test]
+    fn rejects_a_changed_message() {
+        let (payer, cosigner) = (Pubkey::new_unique(), Keypair::new());
+        let (own, _) = unsigned_and_cosigned(&payer, &cosigner);
+        let (_, other) = unsigned_and_cosigned(&payer, &cosigner);
+        assert!(verify_cosigned(&own, &other).is_err());
+    }
+
+    /// The payer signs after the co-sign, so a filled payer slot is refused.
+    #[test]
+    fn rejects_a_filled_payer_slot() {
+        let payer = Keypair::new();
+        let (own, mut cosigned) = unsigned_and_cosigned(&payer.pubkey(), &Keypair::new());
+        cosigned.signatures[0] = payer.sign_message(&cosigned.message.serialize());
+        assert!(verify_cosigned(&own, &cosigned).is_err());
+    }
+
+    /// Verification pairs signatures with keys up to the shorter list, so a
+    /// dropped slot would otherwise verify.
+    #[test]
+    fn rejects_a_dropped_signature() {
+        let (own, mut cosigned) = unsigned_and_cosigned(&Pubkey::new_unique(), &Keypair::new());
+        cosigned.signatures.pop();
+        assert!(verify_cosigned(&own, &cosigned).is_err());
+    }
 
     #[tokio::test]
     async fn solve_with_past_deadline_returns_empty() {
@@ -218,6 +350,7 @@ mod tests {
             fee_handler: FeeHandler::default(),
             solver_fee_bps: None,
             max_native_shortfall_bps: None,
+            cosign: false,
         })
         .await
         .expect("solver construction should succeed");

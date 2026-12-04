@@ -13,7 +13,7 @@ use {
         program_error::ProgramError,
         protocol_fee,
         quote,
-        settlement::{self, ResolveError, writable_accounts},
+        settlement::{self, ResolveError, required_signatures, writable_accounts},
         slot::Slot,
         solution::{Solution, Trade},
     },
@@ -41,6 +41,8 @@ use {
 };
 
 const SOLUTION_CACHE_TTL: Duration = Duration::from_secs(60);
+/// The pause before a co-sign the engine failed transiently is retried.
+const COSIGN_RETRY_PAUSE: Duration = Duration::from_millis(500);
 /// The runtime's per-transaction account lock limit, counting static keys and
 /// lookup-table loaded addresses. The SDK's `MAX_TX_ACCOUNT_LOCKS` (128)
 /// applies only under the `increase_tx_account_lock_limit` feature, inactive
@@ -534,6 +536,28 @@ impl Competition {
             );
         }
 
+        // A solution needing signers the engine can't provide would win and
+        // fail to settle, or quote a price the driver can't deliver.
+        let solutions: Vec<Solution> = solutions
+            .into_iter()
+            .filter(|solution| {
+                let signers = required_signatures(self.solver.pubkey(), &solution.interactions);
+                if signers > 1 && !self.solver.cosigns() {
+                    tracing::warn!(
+                        solver = %self.solver.name(),
+                        solution_id = solution.id,
+                        signers,
+                        "dropping solution, it needs a signer the engine doesn't provide"
+                    );
+                    if buy_token_accounts.is_some() {
+                        self.count_solution("needs_cosigner");
+                    }
+                    return false;
+                }
+                true
+            })
+            .collect();
+
         let Charge::Driver { fee: Some(fee), .. } = &charge else {
             return Ok(solutions);
         };
@@ -576,14 +600,14 @@ impl Competition {
     /// route against the budget.
     fn network_fee_reserve(&self, fees: &[RpcPrioritizationFee]) -> u64 {
         self.priority_fee.estimate(fees, None).map_or_else(
-            |_| self.priority_fee.max_network_fee(),
-            |estimate| estimate.network_fee(),
+            |_| self.priority_fee.max_network_fee(1),
+            |estimate| estimate.network_fee(1),
         )
     }
 
-    /// The network fee of settling `solution`, in lamports: the signature fee
-    /// plus the priority fee over the accounts its interactions write, at its
-    /// compute unit estimate, or else the policy's default.
+    /// The network fee of settling `solution`, in lamports: a signature fee
+    /// per signer plus the priority fee over the accounts its interactions
+    /// write, at its compute unit estimate, or else the policy's default.
     pub async fn network_fee(&self, solution: &Solution) -> Result<u64, Error> {
         let fees = self.prioritization_fees(solution).await?;
         Ok(self.network_fee_at(&fees, solution)?)
@@ -612,7 +636,8 @@ impl Competition {
         solution: &Solution,
     ) -> Result<u64, priority_fee::OverBudget> {
         let estimate = self.priority_fee.estimate(fees, solution.cu_estimate)?;
-        let network_fee = estimate.network_fee();
+        let signers = required_signatures(self.solver.pubkey(), &solution.interactions);
+        let network_fee = estimate.network_fee(signers);
         tracing::debug!(
             solution_id = solution.id,
             compute_unit_price = estimate.compute_unit_price,
@@ -793,9 +818,7 @@ impl Competition {
                     .map_err(Error::Rpc)
             },
         )?;
-        let transaction = resolved
-            .encode(self.solver.signer(), blockhash, estimate)
-            .await?;
+        let mut transaction = resolved.transaction(blockhash, estimate)?;
         observe_transaction(&transaction, compute_unit_limit);
         check_size(&transaction)?;
 
@@ -807,6 +830,26 @@ impl Competition {
         if self.blockchain.slot().await.map_err(Error::Rpc)? >= submission_deadline_slot {
             return Err(Error::DeadlineExceeded);
         }
+
+        // The other signers sign first, so a co-sign that fails leaves them
+        // nothing they could send. Nothing has been sent when this fails, also
+        // at the deadline, so the autopilot can re-auction the orders.
+        if transaction.message.header().num_required_signatures > 1 {
+            transaction = self
+                .blockchain
+                .until_slot(submission_deadline_slot, self.cosign(&transaction))
+                .await
+                .ok_or_else(|| {
+                    Error::Cosign(crate::infra::solver::Error::Cosign(
+                        "not co-signed by the submission deadline".into(),
+                    ))
+                })??;
+        }
+        self.solver
+            .signer()
+            .sign(&mut transaction)
+            .await
+            .map_err(|err| Error::Settlement(err.into()))?;
 
         // Consume the entry only now, when the transaction is about to reach
         // the network. One atomic removal takes the chosen solution. A
@@ -858,6 +901,26 @@ impl Competition {
         }
 
         Ok(signature)
+    }
+
+    /// Co-sign `transaction` through the engine, retrying while it answers
+    /// 429 or 502: its upstream rate limited it or failed. The caller bounds
+    /// the retries by the deadline, which fails the co-sign.
+    async fn cosign(
+        &self,
+        transaction: &VersionedTransaction,
+    ) -> Result<VersionedTransaction, Error> {
+        loop {
+            match self.solver.cosign(transaction).await {
+                Err(crate::infra::solver::Error::HttpStatus { status, .. })
+                    if matches!(status.as_u16(), 429 | 502) =>
+                {
+                    tracing::warn!(%status, "co-sign failed transiently, retrying");
+                    tokio::time::sleep(COSIGN_RETRY_PAUSE).await;
+                }
+                result => return result.map_err(Error::Cosign),
+            }
+        }
     }
 
     /// Land the sponsored creation transactions before the node reaches
@@ -1074,6 +1137,9 @@ fn orders_with_trades(orders: Vec<Order>, solution: &Solution) -> Vec<Order> {
 pub(crate) enum Error {
     #[error("solver engine failed: {0}")]
     Solver(#[from] crate::infra::solver::Error),
+    /// The engine failed to co-sign the settlement; nothing was sent.
+    #[error("co-signing failed: {0}")]
+    Cosign(#[source] crate::infra::solver::Error),
     /// Never solved, or already settled.
     #[error("solution not available")]
     SolutionNotAvailable,
@@ -1266,6 +1332,7 @@ fn outcome_label(result: &Result<Signature, Error>) -> &'static str {
 fn error_label(error: &Error) -> &'static str {
     match error {
         Error::Solver(_) => "solver_failed",
+        Error::Cosign(_) => "cosign_failed",
         Error::SolutionNotAvailable => "solution_unavailable",
         Error::DeadlineExceeded => "deadline_exceeded",
         Error::TooManyPendingSettlements => "throttled",

@@ -10885,6 +10885,7 @@ dependencies = [
  "sha2 0.10.9",
  "solana-compute-budget-interface",
  "solana-sdk",
+ "solana-testlib",
  "spl-associated-token-account-interface",
  "spl-token-2022-interface 2.1.0",
  "thiserror 1.0.69",
@@ -10893,6 +10894,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "url",
+ "wincode",
 ]
 
 [[package]]

@@ -19,7 +19,7 @@ pub(crate) const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 /// The base fee of one signature, in lamports: the cluster's
 /// `lamports_per_signature`, 5000 on every cluster. Precompile signature
 /// verifications count as signatures too, and the settlement has none, so
-/// it pays for the solver keypair's signature only.
+/// it pays one per signer: the solver's and any co-signer's.
 const LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
 /// The slots `getRecentPrioritizationFees` serves.
@@ -85,10 +85,12 @@ pub(crate) struct Estimate {
 }
 
 impl Estimate {
-    /// The network fee of the transaction paying this priority fee, in
-    /// lamports: the signature fee plus the priority fee.
-    pub(crate) fn network_fee(&self) -> u64 {
-        self.lamports.saturating_add(LAMPORTS_PER_SIGNATURE)
+    /// The network fee of a transaction with `signatures` signatures paying
+    /// this priority fee, in lamports: the signature fees plus the priority
+    /// fee.
+    pub(crate) fn network_fee(&self, signatures: usize) -> u64 {
+        self.lamports
+            .saturating_add(LAMPORTS_PER_SIGNATURE.saturating_mul(signatures as u64))
     }
 }
 
@@ -128,11 +130,11 @@ impl PriorityFeePolicy {
         }
     }
 
-    /// The most a transaction's network fee comes to under this policy: the
-    /// budget plus the signature fee.
-    pub(crate) fn max_network_fee(&self) -> u64 {
+    /// The most the network fee of a transaction with `signatures` signatures
+    /// comes to under this policy: the budget plus the signature fees.
+    pub(crate) fn max_network_fee(&self, signatures: usize) -> u64 {
         self.max_priority_fee_lamports
-            .saturating_add(LAMPORTS_PER_SIGNATURE)
+            .saturating_add(LAMPORTS_PER_SIGNATURE.saturating_mul(signatures as u64))
     }
 
     /// The compute unit limit for a settlement that consumed `units` in
