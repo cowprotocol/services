@@ -303,6 +303,7 @@ mod tests {
             sell_balance: Some(500),
             quote: None,
             protocol_fees: Vec::new(),
+            penalty_cap: None,
         }
     }
 

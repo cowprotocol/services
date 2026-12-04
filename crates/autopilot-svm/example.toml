@@ -47,6 +47,23 @@ submission-deadline-slots = 25
 kind.volume = { factor = 0.001 }
 order-class = "any"
 
+# Per-order penalty caps (CIP-87), read like the EVM autopilot's
+# [penalty-cap] with mints for tokens. A cap is a fraction of the order's
+# volume, bounded by a USD amount converted at the reference token's native
+# price. Without the section no order carries a cap.
+# [penalty-cap]
+# default-factor = 0.0004
+# absolute-cap-usd = 20
+# usd-reference-token = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+#
+# Orders trading within a bucket (e.g. correlated tokens) use its factor.
+# [[penalty-cap.overrides]]
+# factor = 0.00001
+# tokens = [
+#     "So11111111111111111111111111111111111111112",
+#     "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn",
+# ]
+
 # Periodic deletion of expired quotes and of order events older than
 # cleanup-threshold. The defaults:
 # [db-cleanup]

@@ -2,7 +2,11 @@
 
 use {
     crate::{
-        domain::{arbitrator::SolanaArbitrator, fee::ProtocolFees},
+        domain::{
+            arbitrator::SolanaArbitrator,
+            fee::ProtocolFees,
+            penalty_cap::PenaltyCapCalculator,
+        },
         infra::{
             api,
             cleanup,
@@ -27,6 +31,7 @@ use {
     cow_solana_rpc::{CommitmentConfig, SolanaRPC},
     leader_lock::LeaderPgLock,
     observe::metrics::LivenessChecking,
+    spl_token_2022_interface::{extension::StateWithExtensions, state::Mint},
     sqlx::postgres::PgPoolOptions,
     std::{
         net::SocketAddr,
@@ -168,6 +173,12 @@ async fn run(config: Config) {
         config.contracts.wrapped_native_mint,
     );
     let forward_prices = !matches!(prices, NativePrices::Denominated);
+    let penalty_caps = match &config.penalty_cap {
+        Some(penalty_cap) => Some(Arc::new(
+            penalty_cap_calculator(penalty_cap, &config, &prices).await,
+        )),
+        None => None,
+    };
     let api = api::serve(
         tokio::net::TcpListener::bind(config.api_address)
             .await
@@ -195,6 +206,7 @@ async fn run(config: Config) {
             config.contracts.state_pda(),
             ProtocolFees::new(config.fee_policies.clone()),
             Arc::new(banned_users::Users::new(config.banned_users.clone())),
+            penalty_caps,
         )),
         Box::new(DriverCompetition::new(
             drivers.clone(),
@@ -239,6 +251,46 @@ async fn run(config: Config) {
         result = api => panic!("HTTP API server stopped: {result:?}"),
         _ = listen => panic!("settlement listen session stopped"),
     }
+}
+
+/// Builds the penalty cap calculator from the USD reference token's decimals
+/// and first native price. Panics when either cannot be fetched: every cap
+/// would be bounded by a wrong amount.
+async fn penalty_cap_calculator(
+    penalty_cap: &config::PenaltyCap,
+    config: &Config,
+    prices: &NativePrices,
+) -> PenaltyCapCalculator {
+    let token = penalty_cap.usd_reference_token;
+    let rpc = SolanaRPC::new_with_timeout_and_commitment(
+        &config.rpc.endpoint,
+        config.rpc.request_timeout,
+        CommitmentConfig::confirmed(),
+        "penalty_cap",
+    );
+    let accounts = rpc
+        .multiple_accounts([token])
+        .await
+        .expect("fetch the penalty cap USD reference token mint");
+    let account = accounts
+        .get(&token)
+        .expect("the penalty cap USD reference token mint exists");
+    let decimals = StateWithExtensions::<Mint>::unpack(&account.data)
+        .expect("the penalty cap USD reference token is a mint")
+        .base
+        .decimals;
+    let price = prices
+        .price(token)
+        .await
+        .ok()
+        .flatten()
+        .expect("fetch the native price of the penalty cap USD reference token");
+    PenaltyCapCalculator::new(
+        penalty_cap,
+        Pubkey(config.contracts.wrapped_native_mint.to_bytes()),
+        decimals,
+        price,
+    )
 }
 
 #[cfg(test)]

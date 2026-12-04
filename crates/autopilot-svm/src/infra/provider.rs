@@ -2,7 +2,12 @@
 
 use {
     crate::{
-        domain::{auction::Order, cycle::SolanaCycle, fee::ProtocolFees},
+        domain::{
+            auction::Order,
+            cycle::SolanaCycle,
+            fee::ProtocolFees,
+            penalty_cap::PenaltyCapCalculator,
+        },
         infra::{db, order_events, prices::NativePrices},
         run_loop::{AuctionProvider, NextAuction},
     },
@@ -40,6 +45,8 @@ pub struct DbAuctionProvider {
     state_pda: Pubkey,
     /// The protocol fee policies each cut attaches to its orders.
     protocol_fees: ProtocolFees,
+    /// Caps the penalty of each cut order. `None` leaves orders uncapped.
+    penalty_caps: Option<Arc<PenaltyCapCalculator>>,
     /// The verdicts on the mints the cuts read so far.
     mints: MintVerdicts,
     /// The accounts whose orders stay out of every auction.
@@ -64,6 +71,7 @@ impl DbAuctionProvider {
         state_pda: Pubkey,
         protocol_fees: ProtocolFees,
         banned_users: Arc<BannedUsers>,
+        penalty_caps: Option<Arc<PenaltyCapCalculator>>,
     ) -> Self {
         Self {
             pool,
@@ -72,12 +80,23 @@ impl DbAuctionProvider {
             prices,
             state_pda,
             protocol_fees,
+            penalty_caps,
             mints: MintVerdicts::default(),
             banned_users,
             last_block_height: Mutex::default(),
             quote_link_grace_period,
             filtered_orders: Mutex::default(),
         }
+    }
+
+    /// Refreshes the USD bound and returns the reference token once it is
+    /// priced. A failed lookup leaves the bound at its last price.
+    async fn refresh_usd_price(&self) -> Option<Pubkey> {
+        let calculator = self.penalty_caps.as_ref()?;
+        let token = Pubkey::new_from_array(calculator.usd_reference_token().0);
+        let price = self.prices.price(token).await.ok()??;
+        calculator.set_usd_price(price);
+        Some(token)
     }
 
     /// The chain's block height, falling back to the last one read when the
@@ -385,6 +404,9 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
         self.track_filtered_orders(OrderFilterReason::UnsettleableMint, unsettleable);
         self.track_filtered_orders(OrderFilterReason::UnreceivableBuyTokenAccount, unreceivable);
         self.track_filtered_orders(OrderFilterReason::UnfundedSellTokenAccount, unfunded);
+        // Priced before the empty check, so the USD bound and its staleness
+        // metric stay fresh while no order is open.
+        let usd_reference_token = self.refresh_usd_price().await;
         if orders.is_empty() {
             return NextAuction::Empty;
         }
@@ -395,6 +417,7 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
             .iter()
             .flat_map(|order| [order.sell_token, order.buy_token])
             .map(|token| Pubkey::new_from_array(token.0))
+            .chain(usd_reference_token)
             .collect();
         let prices = match self.prices.prices(tokens).await {
             Ok(prices) => prices,
@@ -408,21 +431,26 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
         if orders.is_empty() {
             return NextAuction::Empty;
         }
+        let native_prices: HashMap<_, _> = prices
+            .into_iter()
+            .map(|(token, price)| (ChainPubkey(token.to_bytes()), price))
+            .collect();
         let cut_time = chrono::Utc::now();
         let orders = orders
             .into_iter()
             .map(|mut order| {
                 order.protocol_fees = self.protocol_fees.apply(&order, cut_time);
+                order.penalty_cap = self
+                    .penalty_caps
+                    .as_ref()
+                    .map(|calculator| calculator.calculate(&order, &native_prices));
                 order
             })
             .collect();
         let mut auction = crate::domain::auction::Auction {
             id: 0,
             orders,
-            native_prices: prices
-                .into_iter()
-                .map(|(token, price)| (ChainPubkey(token.to_bytes()), price))
-                .collect(),
+            native_prices,
         };
         // The id must be durable before anything references it: windows and
         // the competition snapshot key on it, so a failed write skips the
@@ -752,6 +780,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
+            penalty_cap: None,
         }
     }
 
@@ -767,6 +796,7 @@ mod tests {
             Pubkey::new_from_array(crate::tests::STATE_PDA),
             ProtocolFees::default(),
             Arc::new(BannedUsers::none()),
+            None,
         )
     }
 
