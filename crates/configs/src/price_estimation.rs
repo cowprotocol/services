@@ -8,16 +8,21 @@ use {
     url::Url,
 };
 
-/// Controls which level of quote verification gets applied.
+/// Controls how verified quotes are ranked against unverified ones.
+///
+/// Verification itself (simulating the quoted settlement) runs whenever a
+/// trade verifier is configured, regardless of this setting; the mode only
+/// decides whether a verified quote outranks an unverified one.
 #[derive(Copy, Clone, Debug, Default, serde::Deserialize)]
 #[cfg_attr(any(test, feature = "test-util"), derive(serde::Serialize))]
 #[serde(rename_all = "kebab-case")]
 pub enum QuoteVerificationMode {
-    /// Quotes do not get verified.
-    #[default]
+    /// Quotes are ranked purely by price, regardless of verification
+    /// status.
     Unverified,
-    /// Quotes get verified whenever possible and verified
-    /// quotes are preferred over unverified ones.
+    /// Verified quotes are preferred over unverified ones when ranking,
+    /// even if their price is worse.
+    #[default]
     Prefer,
 }
 
@@ -57,7 +62,9 @@ pub struct PriceEstimation {
     #[serde(default = "default_quote_inaccuracy_limit")]
     pub quote_inaccuracy_limit: BigDecimal,
 
-    /// How strict quote verification should be.
+    /// How verified quotes should be ranked against unverified ones.
+    /// Defaults to `prefer`: verified quotes win over unverified ones
+    /// regardless of price. Set to `unverified` to rank purely by price.
     #[serde(default)]
     pub quote_verification: QuoteVerificationMode,
 
@@ -318,7 +325,7 @@ mod tests {
         assert_eq!(config.quote_inaccuracy_limit, BigDecimal::from(1));
         assert!(matches!(
             config.quote_verification,
-            QuoteVerificationMode::Unverified
+            QuoteVerificationMode::Prefer
         ));
         assert_eq!(config.quote_timeout, Duration::from_secs(5));
         assert_eq!(config.balance_overrides.probing_depth, 60);
@@ -326,6 +333,18 @@ mod tests {
         assert!(config.tokens_without_verification.is_empty());
         assert_eq!(config.min_gas_amount_for_unverified_quotes, 0);
         assert_eq!(config.max_gas_amount_for_unverified_quotes, u32::MAX);
+    }
+
+    #[test]
+    fn deserialize_explicit_unverified_opt_out() {
+        // The `unverified` opt-out must keep working so deployments that
+        // rely on price-only ranking can pin it explicitly.
+        let config: PriceEstimation =
+            toml::from_str("quote-verification = \"unverified\"").unwrap();
+        assert!(matches!(
+            config.quote_verification,
+            QuoteVerificationMode::Unverified
+        ));
     }
 
     #[test]
