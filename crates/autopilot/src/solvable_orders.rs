@@ -29,15 +29,7 @@ use {
         time::now_in_epoch_seconds,
     },
     price_estimation::{native::to_normalized_price, native_price_cache::NativePriceUpdater},
-    prometheus::{
-        Histogram,
-        HistogramTimer,
-        HistogramVec,
-        IntCounter,
-        IntCounterVec,
-        IntGauge,
-        IntGaugeVec,
-    },
+    prometheus::{Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec},
     shared::{fee_engine::auction_native_price, remaining_amounts},
     std::{
         collections::{BTreeMap, HashMap, HashSet},
@@ -85,15 +77,6 @@ pub struct Metrics {
 impl Metrics {
     fn get() -> &'static Self {
         Metrics::instance(observe::metrics::get_storage_registry()).unwrap()
-    }
-
-    /// Starts the timer of an auction update stage. The stage ends when the
-    /// timer drops.
-    fn stage_timer(stage: &str) -> HistogramTimer {
-        Metrics::get()
-            .auction_update_stage_time
-            .with_label_values(&[stage])
-            .start_timer()
     }
 
     #[instrument(skip_all)]
@@ -212,19 +195,19 @@ impl SolvableOrdersCache {
         let mut invalid_order_uids = HashMap::new();
         let mut filtered_order_events: Vec<(OrderUid, OrderFilterReason)> = Vec::new();
 
-        let balance_filter_exempt_orders: HashSet<_> = {
-            let _timer = Metrics::stage_timer("balance_filter_exemptions");
-            orders
-                .iter()
-                .filter(|order| {
-                    self.wrapper_cache.has_wrappers(
-                        &order.data.app_data,
-                        order.metadata.full_app_data.as_deref(),
-                    )
-                })
-                .map(|order| order.metadata.uid)
-                .collect()
-        };
+        let balance_filter_exempt_orders: HashSet<_> =
+            self.timed("balance_filter_exemptions", || {
+                orders
+                    .iter()
+                    .filter(|order| {
+                        self.wrapper_cache.has_wrappers(
+                            &order.data.app_data,
+                            order.metadata.full_app_data.as_deref(),
+                        )
+                    })
+                    .map(|order| order.metadata.uid)
+                    .collect()
+            });
 
         let (balances, orders, in_flight) = {
             let queries = orders
@@ -238,8 +221,7 @@ impl SolvableOrdersCache {
             )
         };
 
-        let orders = {
-            let _timer = Metrics::stage_timer("order_filtering");
+        let orders = self.timed("order_filtering", || {
             // Remove in-flight orders - already won a previous auction, being
             // settled on-chain.
             let (orders, removed) = filter_out_in_flight_orders(orders, &in_flight);
@@ -269,7 +251,7 @@ impl SolvableOrdersCache {
 
                 orders
             }
-        };
+        });
 
         // create auction
         let (orders, removed, mut prices) = self
@@ -304,9 +286,10 @@ impl SolvableOrdersCache {
         Metrics::track_orders_in_final_auction(&orders);
 
         if store_events {
-            let _timer = Metrics::stage_timer("store_events");
-            self.store_events_by_reason(invalid_order_uids, OrderEventLabel::Invalid);
-            self.store_events_by_reason(filtered_order_events, OrderEventLabel::Filtered);
+            self.timed("store_events", || {
+                self.store_events_by_reason(invalid_order_uids, OrderEventLabel::Invalid);
+                self.store_events_by_reason(filtered_order_events, OrderEventLabel::Filtered);
+            });
         }
 
         // Exclude any owner that already has an order in-flight (i.e. won a
@@ -333,46 +316,48 @@ impl SolvableOrdersCache {
             .map(|price| usd_reference_token.usd_native_price(price));
         let (orders, skipped): (Vec<_>, Vec<_>) =
             tracing::info_span!("assemble_orders").in_scope(|| {
-                let _timer = Metrics::stage_timer("assemble_orders");
-                // TODO: evaluate the fees of the orders in parallel; the fee
-                // engine takes about 4 µs per order on one thread.
-                orders
-                    .into_iter()
-                    .map(|order| {
-                        let quote = db_solvable_orders
-                            .quotes
-                            .get(&order.metadata.uid.into())
-                            .map(|quote| quote.as_ref().clone());
-                        let penalty_cap_native = self
-                            .penalty_cap_calculator
-                            .as_ref()
-                            .map(|calculator| calculator.calculate(order, &prices));
-                        let native_prices = NativePrices {
-                            sell_token: prices
-                                .get(&order.data.sell_token)
-                                .map(auction_native_price),
-                            buy_token: prices.get(&order.data.buy_token).map(auction_native_price),
-                            usd: usd_native_price,
-                        };
-                        let (protocol_fees, skipped) = self.protocol_fees.auction_fees(
-                            order,
-                            quote.as_ref(),
-                            native_prices,
-                            now,
-                        );
-                        let order = boundary::order::to_domain(
-                            order,
-                            protocol_fees,
-                            quote,
-                            penalty_cap_native,
-                        );
-                        (order, skipped)
-                    })
-                    .unzip()
+                self.timed("assemble_orders", || {
+                    // TODO: evaluate the fees of the orders in parallel; the
+                    // fee engine takes about 4 µs per order on one thread.
+                    orders
+                        .into_iter()
+                        .map(|order| {
+                            let quote = db_solvable_orders
+                                .quotes
+                                .get(&order.metadata.uid.into())
+                                .map(|quote| quote.as_ref().clone());
+                            let penalty_cap_native = self
+                                .penalty_cap_calculator
+                                .as_ref()
+                                .map(|calculator| calculator.calculate(order, &prices));
+                            let native_prices = NativePrices {
+                                sell_token: prices
+                                    .get(&order.data.sell_token)
+                                    .map(auction_native_price),
+                                buy_token: prices
+                                    .get(&order.data.buy_token)
+                                    .map(auction_native_price),
+                                usd: usd_native_price,
+                            };
+                            let (protocol_fees, skipped) = self.protocol_fees.auction_fees(
+                                order,
+                                quote.as_ref(),
+                                native_prices,
+                                now,
+                            );
+                            let order = boundary::order::to_domain(
+                                order,
+                                protocol_fees,
+                                quote,
+                                penalty_cap_native,
+                            );
+                            (order, skipped)
+                        })
+                        .unzip()
+                })
             });
         warn_skipped_rules(skipped.into_iter().flatten());
-        {
-            let _timer = Metrics::stage_timer("update_cache");
+        self.timed_future("update_cache", async {
             let auction = domain::RawAuctionData {
                 block,
                 orders,
@@ -389,7 +374,9 @@ impl SolvableOrdersCache {
                 auction,
                 solvable_orders: db_solvable_orders,
             });
-        }
+            anyhow::Ok(())
+        })
+        .await?;
 
         tracing::debug!(%block, "updated current auction cache");
         Metrics::get()
@@ -553,6 +540,15 @@ impl SolvableOrdersCache {
             .with_label_values(&[label])
             .start_timer();
         fut.await
+    }
+
+    /// Runs the closure and collects runtime metrics.
+    fn timed<T>(&self, label: &str, f: impl FnOnce() -> T) -> T {
+        let _timer = Metrics::get()
+            .auction_update_stage_time
+            .with_label_values(&[label])
+            .start_timer();
+        f()
     }
 
     fn store_events_by_reason(
