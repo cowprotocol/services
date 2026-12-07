@@ -326,32 +326,29 @@ async fn save_trade_executions(
     Ok(())
 }
 
+/// Postgres caps the bind parameters of a single statement at `u16::MAX` and
+/// each `proposed_jit_orders` row binds 8 of them.
+const JIT_ORDERS_PER_STATEMENT: usize = u16::MAX as usize / 8;
+
 #[instrument(skip_all)]
 async fn save_jit_orders(
     ex: &mut PgTransaction<'_>,
     auction_id: AuctionId,
     solutions: &[Solution],
 ) -> Result<(), sqlx::Error> {
-    if solutions.iter().all(|solution| solution.orders.is_empty()) {
-        return Ok(());
-    }
+    let mut orders = jit_order_candidates(solutions).peekable();
 
     // Order data is saved to `proposed_jit_orders` table only if the
     // order is not already in the `orders` table.
-    let mut builder = QueryBuilder::new(
-        r#"INSERT INTO proposed_jit_orders
-        (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
-        SELECT * FROM ("#,
-    );
+    while orders.peek().is_some() {
+        let chunk = orders.by_ref().take(JIT_ORDERS_PER_STATEMENT);
+        let mut builder = QueryBuilder::new(
+            r#"INSERT INTO proposed_jit_orders
+            (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
+            SELECT * FROM ("#,
+        );
 
-    builder.push_values(
-        solutions.iter().flat_map(|solution| {
-            solution
-                .orders
-                .iter()
-                .map(move |order| (solution.uid, order))
-        }),
-        |mut b, (solution_uid, order)| {
+        builder.push_values(chunk, |mut b, (solution_uid, order)| {
             b.push_bind(auction_id)
                 .push_bind(solution_uid)
                 .push_bind(order.uid)
@@ -360,16 +357,22 @@ async fn save_jit_orders(
                 .push_bind(&order.limit_sell)
                 .push_bind(&order.limit_buy)
                 .push_bind(order.side);
-        },
-    );
+        });
 
-    builder.push(
-        r#") AS v (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
-        WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.uid = v.order_uid)
-        ON CONFLICT (auction_id, solution_uid, order_uid) DO NOTHING;"#,
-    );
-    builder.build().execute(ex.deref_mut()).await?;
+        builder.push(
+            r#") AS v (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
+            WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.uid = v.order_uid)
+            ON CONFLICT (auction_id, solution_uid, order_uid) DO NOTHING;"#,
+        );
+        builder.build().execute(ex.deref_mut()).await?;
+    }
     Ok(())
+}
+
+fn jit_order_candidates(solutions: &[Solution]) -> impl Iterator<Item = (i64, &Order)> + Send {
+    solutions
+        .iter()
+        .flat_map(|solution| std::iter::repeat(solution.uid).zip(&solution.orders))
 }
 
 #[derive(sqlx::FromRow)]
@@ -586,6 +589,36 @@ mod tests {
         },
         sqlx::{Connection, Row},
     };
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_save_jit_orders_exceeding_bind_limit() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        let num_orders = JIT_ORDERS_PER_STATEMENT + 1;
+        let solution = Solution {
+            orders: (0..num_orders as u64)
+                .map(|i| {
+                    let mut uid = [0u8; 56];
+                    uid[..8].copy_from_slice(&i.to_be_bytes());
+                    Order {
+                        uid: ByteArray(uid),
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        };
+        save_jit_orders(&mut db, 0, &[solution]).await.unwrap();
+
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proposed_jit_orders")
+            .fetch_one(db.deref_mut())
+            .await
+            .unwrap();
+        assert_eq!(stored, i64::try_from(num_orders).unwrap());
+    }
 
     #[tokio::test]
     #[ignore]
