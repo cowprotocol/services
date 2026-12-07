@@ -97,6 +97,8 @@ pub struct Order {
     /// The autopilot owns `valid_from` once this is `true`: it sets it to the
     /// canonical batch the order joins.
     pub wait_for_cow: bool,
+    /// The value of the `X-Integrator` header of the order creation request.
+    pub integrator: Option<String>,
 }
 
 #[instrument(skip_all)]
@@ -147,7 +149,8 @@ INSERT INTO orders (
     true_valid_to,
     valid_from,
     fast_path,
-    wait_for_cow
+    wait_for_cow,
+    integrator
 )
 VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
@@ -162,7 +165,8 @@ VALUES (
     END,
     $21,
     $22,
-    $23
+    $23,
+    $24
 )
     "#;
 
@@ -209,6 +213,7 @@ async fn insert_order_execute_sqlx(
         .bind(order.valid_from)
         .bind(order.fast_path)
         .bind(order.wait_for_cow)
+        .bind(&order.integrator)
         .execute(ex)
         .await
         .map(|result| result.rows_affected() > 0)
@@ -234,7 +239,7 @@ SELECT uid, owner, creation_timestamp, sell_token, buy_token,
     sell_amount, buy_amount, valid_to, app_data, fee_amount, kind,
     partially_fillable, signature, signing_scheme, settlement_contract,
     sell_token_balance, buy_token_balance, cancellation_timestamp,
-    valid_from, fast_path, wait_for_cow
+    valid_from, fast_path, wait_for_cow, integrator
 FROM orders
 WHERE uid = $1
     "#;
@@ -589,6 +594,8 @@ pub struct FullOrder {
     /// Whether the caller asked for the wait-for-CoW execution mode. See
     /// `Order::wait_for_cow` for the write path.
     pub wait_for_cow: bool,
+    /// The integrator that placed the order. See `Order::integrator`.
+    pub integrator: Option<String>,
     pub app_data: AppId,
     pub fee_amount: BigDecimal,
     pub kind: OrderKind,
@@ -709,7 +716,7 @@ impl FullOrderWithQuote {
 // that with the current amount of data this wouldn't be better.
 pub const SELECT: &str = r#"
 o.uid, o.owner, o.creation_timestamp, o.sell_token, o.buy_token, o.sell_amount, o.buy_amount,
-o.valid_to, o.valid_from, o.fast_path, o.wait_for_cow, o.app_data, o.fee_amount, o.kind, o.partially_fillable, o.signature,
+o.valid_to, o.valid_from, o.fast_path, o.wait_for_cow, o.integrator, o.app_data, o.fee_amount, o.kind, o.partially_fillable, o.signature,
 COALESCE(o.receiver, '\x0000000000000000000000000000000000000000'::bytea) AS receiver, o.signing_scheme, o.settlement_contract, o.sell_token_balance, o.buy_token_balance,
 FALSE AS is_liquidity_order,
 (SELECT COALESCE(SUM(t.buy_amount), 0) FROM trades t WHERE t.order_uid = o.uid) AS sum_buy,
@@ -887,6 +894,7 @@ pub fn solvable_orders(
         lo.valid_from,
         lo.fast_path,
         lo.wait_for_cow,
+        lo.integrator,
         lo.app_data,
         lo.fee_amount,
         lo.kind,
@@ -1024,6 +1032,7 @@ SELECT
     so.valid_from,
     so.fast_path,
     so.wait_for_cow,
+    so.integrator,
     so.app_data,
     so.fee_amount,
     so.kind,
@@ -2316,6 +2325,70 @@ mod tests {
                 .unwrap();
         assert_eq!(open.len(), 1);
         assert!(open[0].wait_for_cow);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_order_roundtrip_integrator() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        let integrator = Some("Acme Wallet".to_owned());
+        let order = Order {
+            kind: OrderKind::Sell,
+            sell_amount: 10.into(),
+            buy_amount: 100.into(),
+            valid_to: 10_000,
+            integrator: integrator.clone(),
+            ..Default::default()
+        };
+        insert_order(&mut db, &order).await.unwrap();
+        // An order that waits for the fast-path handler of the autopilot.
+        let fast_path_order = Order {
+            uid: ByteArray([1; 56]),
+            fast_path: true,
+            ..order.clone()
+        };
+        insert_order(&mut db, &fast_path_order).await.unwrap();
+
+        let order_ = read_order(&mut db, &order.uid).await.unwrap().unwrap();
+        assert_eq!(order, order_);
+
+        let full_order = single_full_order_with_quote(&mut db, &order.uid)
+            .await
+            .unwrap()
+            .unwrap()
+            .full_order;
+        assert_eq!(full_order.integrator, integrator);
+
+        let solvable: Vec<_> = solvable_orders(&mut db, 0, 0).try_collect().await.unwrap();
+        assert_eq!(solvable.len(), 1);
+        assert_eq!(solvable[0].integrator, integrator);
+
+        let open: Vec<_> =
+            open_orders_by_time_or_uids(&mut db, &[order.uid], DateTime::<Utc>::MAX_UTC, 0)
+                .try_collect()
+                .await
+                .unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].integrator, integrator);
+
+        let pending = crate::fast_path::pending_fast_path_order(&mut db, &fast_path_order.uid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.integrator, integrator);
+
+        // An order that was placed without the header has no integrator.
+        let without = Order {
+            uid: ByteArray([2; 56]),
+            integrator: None,
+            ..order
+        };
+        insert_order(&mut db, &without).await.unwrap();
+        let without_ = read_order(&mut db, &without.uid).await.unwrap().unwrap();
+        assert_eq!(without_.integrator, None);
     }
 
     #[tokio::test]

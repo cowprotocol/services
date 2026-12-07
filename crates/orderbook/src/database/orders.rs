@@ -185,6 +185,7 @@ async fn insert_order(
         valid_from: order.metadata.valid_from.map(i64::from),
         fast_path: order.metadata.fast_path,
         wait_for_cow: order.metadata.wait_for_cow,
+        integrator: order.metadata.integrator.clone(),
     };
 
     database::orders::insert_order(ex, &db_order)
@@ -654,6 +655,7 @@ fn full_order_with_quote_into_model_order(
             .context("valid_from is not u32")?,
         fast_path: order.fast_path,
         wait_for_cow: order.wait_for_cow,
+        integrator: order.integrator,
         quote: quote.map(order_quote_into_model).transpose()?,
     };
     let data = OrderData {
@@ -740,6 +742,7 @@ mod tests {
             valid_from: None,
             fast_path: false,
             wait_for_cow: false,
+            integrator: None,
             app_data: ByteArray([0; 32]),
             fee_amount: BigDecimal::default(),
             kind: DbOrderKind::Sell,
@@ -1005,6 +1008,30 @@ mod tests {
             old_order_cancellation.unwrap().timestamp_millis(),
             new_order.metadata.creation_date.timestamp_millis(),
         );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_order_keeps_its_integrator() {
+        let db = Postgres::try_new("postgresql://", Default::default()).unwrap();
+        database::clear_DANGER(&db.pool).await.unwrap();
+
+        let order = Order {
+            data: OrderData {
+                valid_to: u32::MAX,
+                ..Default::default()
+            },
+            metadata: OrderMetadata {
+                uid: OrderUid([1; 56]),
+                integrator: Some("Acme Wallet".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db.insert_order(&order, None).await.unwrap();
+
+        let stored = db.single_order(&order.metadata.uid).await.unwrap().unwrap();
+        assert_eq!(stored.metadata.integrator, order.metadata.integrator);
     }
 
     #[tokio::test]

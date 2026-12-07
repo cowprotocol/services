@@ -686,6 +686,10 @@ pub struct OrderMetadata {
     /// `enableWaitForCow` app-data flag was set).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_cow: bool,
+    /// The integrator that placed the order: the value of the `X-Integrator`
+    /// header of the order creation request. The API does not return it.
+    #[serde(skip)]
+    pub integrator: Option<String>,
     /// If the order was created with a quote, then this field contains that
     /// quote data for reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -260,6 +260,7 @@ Column                    | Type                         | Nullable | Details
  true_valid_to | bigint                       | not null | UNIX timestamp at which order is no longer executable. For regular orders it is the same value as valid_to. Some orders may have multiple valid_to values, such as ethflow: which is initially signed with u32::MAX. Their true validity comes from the Settlement contract's events which is used for liveness checks.
  valid\_from              | bigint                       | nullable | earliest UNIX timestamp (in seconds) at which the order may enter a batch auction. Taken from the order's app-data (`validFrom`). NULL means no lower bound, i.e. the order is eligible immediately (the default for all existing orders).
  wait\_for\_cow           | bool                         | not null | whether the order asked for the wait-for-CoW execution mode. Taken from the order's app-data (`enableWaitForCow`), which is mutually exclusive with `enableFastPath` and `validFrom`. The autopilot sets `valid_from` of these orders to the canonical batch they join, and they don't enter auctions until it does. Defaults to false.
+ integrator               | text                         | nullable | integrator that placed the order: the value of the `X-Integrator` header of the order creation request. NULL for an order placed without the header, which includes every onchain order.
 
 Indexes:
 - PRIMARY KEY: btree(`uid`)

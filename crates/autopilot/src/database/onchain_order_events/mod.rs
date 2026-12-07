@@ -666,6 +666,8 @@ fn convert_onchain_order_placement(
         // fetched.
         fast_path: false,
         wait_for_cow: false,
+        // An onchain order is not placed through the API, so it has none.
+        integrator: None,
     };
     let onchain_order_placement_event = OnchainOrderPlacement {
         order_uid: ByteArray(order_uid.0),
@@ -1135,6 +1137,7 @@ mod test {
             valid_from: None,
             fast_path: false,
             wait_for_cow: false,
+            integrator: None,
         };
         assert_eq!(onchain_order_placement, expected_onchain_order_placement);
         assert_eq!(order, expected_order);
@@ -1250,6 +1253,7 @@ mod test {
             valid_from: None,
             fast_path: false,
             wait_for_cow: false,
+            integrator: None,
         };
         assert_eq!(onchain_order_placement, expected_onchain_order_placement);
         assert_eq!(order, expected_order);

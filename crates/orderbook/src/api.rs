@@ -357,6 +357,7 @@ pub fn handle_all_routes(
             // Must be lower case due to the HTTP-2 spec
             axum::http::HeaderName::from_static("x-auth-token"),
             axum::http::HeaderName::from_static("x-appid"),
+            axum::http::HeaderName::from_static("x-integrator"),
         ]);
 
     api_router

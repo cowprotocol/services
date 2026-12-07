@@ -268,12 +268,16 @@ pub trait OrderValidating: Send + Sync {
     /// `full_app_data_override` is used as the full app data and the contract
     /// app data hash is not validated against it (the hash doesn't have to
     /// match). The full app data is still otherwise validated.
+    ///
+    /// `integrator` is the integrator that places the order. It is stored
+    /// with the order.
     async fn validate_and_construct_order(
         &self,
         order: OrderCreation,
         domain_separator: &DomainSeparator,
         settlement_contract: Address,
         full_app_data_override: Option<String>,
+        integrator: Option<String>,
     ) -> Result<(Order, Option<Quote>), ValidationError>;
 }
 
@@ -953,6 +957,7 @@ impl OrderValidating for OrderValidator {
         domain_separator: &DomainSeparator,
         settlement_contract: Address,
         full_app_data_override: Option<String>,
+        integrator: Option<String>,
     ) -> Result<(Order, Option<Quote>), ValidationError> {
         // Happens before signature verification because a miscalculated app
         // data hash by the API user would lead to being unable to
@@ -1193,6 +1198,7 @@ impl OrderValidating for OrderValidator {
                 valid_from,
                 fast_path,
                 wait_for_cow,
+                integrator,
                 ..Default::default()
             },
             signature: order.signature.clone(),
@@ -1974,6 +1980,7 @@ mod tests {
                     &Default::default(),
                     Default::default(),
                     None,
+                    None,
                 )
                 .await
         };
@@ -2079,6 +2086,7 @@ mod tests {
                     &Default::default(),
                     Default::default(),
                     None,
+                    None,
                 )
                 .await,
             Err(ValidationError::AppData(
@@ -2139,6 +2147,7 @@ mod tests {
                     &Default::default(),
                     Default::default(),
                     None,
+                    None,
                 )
                 .await
         };
@@ -2161,6 +2170,7 @@ mod tests {
                     presign,
                     &Default::default(),
                     Default::default(),
+                    None,
                     None
                 )
                 .await,
@@ -2256,6 +2266,7 @@ mod tests {
                 &Default::default(),
                 Default::default(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2329,6 +2340,7 @@ mod tests {
                     creation.clone(),
                     &domain_separator,
                     Default::default(),
+                    None,
                     None
                 )
                 .await
@@ -2359,6 +2371,7 @@ mod tests {
                     creation.clone(),
                     &domain_separator,
                     Default::default(),
+                    None,
                     None
                 )
                 .await
@@ -2370,7 +2383,13 @@ mod tests {
             ..creation.clone()
         };
         let (order, _) = validator
-            .validate_and_construct_order(creation_, &domain_separator, Default::default(), None)
+            .validate_and_construct_order(
+                creation_,
+                &domain_separator,
+                Default::default(),
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert!(order.metadata.quote.is_some());
@@ -2384,10 +2403,17 @@ mod tests {
             ..creation
         };
         let (order, _) = validator
-            .validate_and_construct_order(creation_, &domain_separator, Default::default(), None)
+            .validate_and_construct_order(
+                creation_,
+                &domain_separator,
+                Default::default(),
+                None,
+                Some("Acme Wallet".to_owned()),
+            )
             .await
             .unwrap();
         assert!(order.metadata.quote.is_some());
+        assert_eq!(order.metadata.integrator.as_deref(), Some("Acme Wallet"));
     }
 
     #[tokio::test]
@@ -2467,6 +2493,7 @@ mod tests {
                 &Default::default(),
                 Default::default(),
                 None,
+                None,
             )
             .await;
         assert!(
@@ -2543,6 +2570,7 @@ mod tests {
                     &Default::default(),
                     Default::default(),
                     None,
+                    None,
                 )
                 .await
                 .is_ok()
@@ -2600,7 +2628,13 @@ mod tests {
             ..Default::default()
         };
         let result = validator
-            .validate_and_construct_order(order, &Default::default(), Default::default(), None)
+            .validate_and_construct_order(
+                order,
+                &Default::default(),
+                Default::default(),
+                None,
+                None,
+            )
             .await;
         assert!(matches!(result, Err(ValidationError::ZeroAmount)));
     }
@@ -2658,7 +2692,13 @@ mod tests {
             ..Default::default()
         };
         let result = validator
-            .validate_and_construct_order(order, &Default::default(), Default::default(), None)
+            .validate_and_construct_order(
+                order,
+                &Default::default(),
+                Default::default(),
+                None,
+                None,
+            )
             .await;
         assert!(matches!(result, Err(ValidationError::WrongOwner(_))));
     }
@@ -2717,7 +2757,13 @@ mod tests {
             ..Default::default()
         };
         let result = validator
-            .validate_and_construct_order(order, &Default::default(), Default::default(), None)
+            .validate_and_construct_order(
+                order,
+                &Default::default(),
+                Default::default(),
+                None,
+                None,
+            )
             .await;
         dbg!(&result);
         assert!(matches!(
@@ -2783,7 +2829,13 @@ mod tests {
             ..Default::default()
         };
         let result = validator
-            .validate_and_construct_order(order, &Default::default(), Default::default(), None)
+            .validate_and_construct_order(
+                order,
+                &Default::default(),
+                Default::default(),
+                None,
+                None,
+            )
             .await;
         dbg!(&result);
         assert!(matches!(result, Err(ValidationError::InsufficientBalance)));
@@ -2850,7 +2902,13 @@ mod tests {
             ..Default::default()
         };
         validator
-            .validate_and_construct_order(order, &Default::default(), Default::default(), None)
+            .validate_and_construct_order(
+                order,
+                &Default::default(),
+                Default::default(),
+                None,
+                None,
+            )
             .await
             .unwrap();
     }
@@ -2915,7 +2973,7 @@ mod tests {
 
         assert!(matches!(
             validator
-                .validate_and_construct_order(creation.clone(), &domain, Default::default(), None)
+                .validate_and_construct_order(creation.clone(), &domain, Default::default(), None, None)
                 .await
                 .unwrap_err(),
             ValidationError::InvalidEip1271Signature(hash)
@@ -2995,6 +3053,7 @@ mod tests {
                         &Default::default(),
                         Default::default(),
                         None,
+                        None,
                     )
                     .now_or_never()
                     .unwrap()
@@ -3008,7 +3067,13 @@ mod tests {
                 ..order
             };
             validator
-                .validate_and_construct_order(order, &Default::default(), Default::default(), None)
+                .validate_and_construct_order(
+                    order,
+                    &Default::default(),
+                    Default::default(),
+                    None,
+                    None,
+                )
                 .now_or_never()
                 .unwrap()
                 .unwrap();
@@ -3099,6 +3164,7 @@ mod tests {
                 &Default::default(),
                 Default::default(),
                 None,
+                None,
             )
             .now_or_never()
             .unwrap()
@@ -3137,6 +3203,7 @@ mod tests {
                 &Default::default(),
                 Default::default(),
                 None,
+                None,
             )
             .now_or_never()
             .unwrap();
@@ -3174,6 +3241,7 @@ mod tests {
                 order_with_wrong_token_flashloan,
                 &Default::default(),
                 Default::default(),
+                None,
                 None,
             )
             .now_or_never()
@@ -3506,6 +3574,7 @@ mod tests {
                 &Default::default(),
                 Default::default(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3658,6 +3727,7 @@ mod tests {
                     &DomainSeparator::default(),
                     Default::default(),
                     None,
+                    None,
                 )
                 .await;
             match expected {
@@ -3687,6 +3757,7 @@ mod tests {
                 &DomainSeparator::default(),
                 Default::default(),
                 None,
+                None,
             )
             .await;
         assert!(result.is_ok(), "expected Ok, got {result:?}");
@@ -3715,6 +3786,7 @@ mod tests {
                 make_1271_order_creation(),
                 &DomainSeparator::default(),
                 Default::default(),
+                None,
                 None,
             )
             .await;
@@ -3754,6 +3826,7 @@ mod tests {
                 &DomainSeparator::default(),
                 Default::default(),
                 None,
+                None,
             )
             .await;
         // `sim.expect_simulate().times(1)` asserts on drop.
@@ -3771,6 +3844,7 @@ mod tests {
                 make_1271_order_creation(),
                 &DomainSeparator::default(),
                 Default::default(),
+                None,
                 None,
             )
             .await
@@ -3873,6 +3947,7 @@ mod tests {
                 make_flashloan_1271_order_creation(),
                 &DomainSeparator::default(),
                 Default::default(),
+                None,
                 None,
             )
             .await;
@@ -3992,6 +4067,7 @@ mod tests {
                     order,
                     &DomainSeparator::default(),
                     Default::default(),
+                    None,
                     None,
                 )
                 .await;

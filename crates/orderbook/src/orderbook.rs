@@ -287,10 +287,13 @@ impl Orderbook {
     /// 3. Validates and constructs an order.
     /// 4. If the new order is to replace an old one, replaces it; otherwise,
     ///    the new order is simply inserted in the database
+    ///
+    /// `integrator` is the integrator that places the order, if it gave one.
     #[instrument(skip_all)]
     pub async fn add_order(
         &self,
         payload: OrderCreation,
+        integrator: Option<String>,
     ) -> Result<(OrderUid, Option<QuoteMetadata>), AddOrderError> {
         let full_app_data_override = match payload.app_data {
             OrderCreationAppData::Hash { hash } => self.app_data.find(&hash).await?,
@@ -308,6 +311,7 @@ impl Orderbook {
                 &self.domain_separator,
                 self.settlement_contract,
                 full_app_data_override,
+                integrator,
             )
             .await?;
 
@@ -874,7 +878,7 @@ mod tests {
         let mut order_validator = MockOrderValidating::new();
         order_validator
             .expect_validate_and_construct_order()
-            .returning(move |creation, _, _, _| {
+            .returning(move |creation, _, _, _, _| {
                 Ok((
                     Order {
                         metadata: OrderMetadata {
@@ -926,7 +930,7 @@ mod tests {
                         )
                     },
                     ..Default::default()
-                },)
+                }, None)
                 .await,
             Err(AddOrderError::InvalidReplacement(
                 OrderReplacementError::WrongOwner
@@ -946,7 +950,7 @@ mod tests {
                         )
                     },
                     ..Default::default()
-                },)
+                }, None)
                 .await,
             Err(AddOrderError::OrderNotFound(
                 OrderCancellationError::OrderNotFound
@@ -966,7 +970,7 @@ mod tests {
                         )
                     },
                     ..Default::default()
-                },)
+                }, None)
                 .await,
             Err(AddOrderError::InvalidReplacement(
                 OrderReplacementError::InvalidSignature
@@ -985,7 +989,7 @@ mod tests {
                     ),
                 },
                 ..Default::default()
-            })
+            }, None)
             .await
             .unwrap();
         assert_eq!(order_id, new_order_uid,);

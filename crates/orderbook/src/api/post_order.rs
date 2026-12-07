@@ -6,7 +6,7 @@ use {
     axum::{
         Json,
         extract::State,
-        http::StatusCode,
+        http::{HeaderMap, StatusCode},
         response::{IntoResponse, Response},
     },
     model::{
@@ -22,24 +22,59 @@ use {
     std::sync::Arc,
 };
 
+/// The header that names the integrator that places the order.
+const INTEGRATOR_HEADER: &str = "x-integrator";
+
+/// The longest integrator that the API accepts, in characters.
+const MAX_INTEGRATOR_LENGTH: usize = 64;
+
 pub async fn post_order_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(order): Json<OrderCreation>,
 ) -> Response {
+    let integrator = match integrator(&headers) {
+        Ok(integrator) => integrator,
+        Err(description) => {
+            tracing::debug!(?order, description, "error creating order");
+            return (
+                StatusCode::BAD_REQUEST,
+                error("InvalidIntegrator", description),
+            )
+                .into_response();
+        }
+    };
     state
         .orderbook
-        .add_order(order.clone())
+        .add_order(order.clone(), integrator.clone())
         .await
         .map(|(order_uid, quote_metadata)| {
             let quote_id = quote_metadata.as_ref().and_then(|q| q.id);
             let quote_solver = quote_metadata.as_ref().map(|q| q.solver);
-            tracing::debug!(%order_uid, ?quote_id, ?quote_solver, "order created");
+            tracing::debug!(%order_uid, ?quote_id, ?quote_solver, ?integrator, "order created");
             (StatusCode::CREATED, Json(order_uid))
         })
         .inspect_err(|err| {
             tracing::debug!(?order, ?err, "error creating order");
         })
         .into_response()
+}
+
+/// The integrator of an order creation request: the value of its
+/// `X-Integrator` header without the surrounding whitespace. `None` when the
+/// request has no header or a blank one.
+fn integrator(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
+    let Some(value) = headers.get(INTEGRATOR_HEADER) else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| "the X-Integrator header is not printable ASCII")?
+        .trim();
+    if value.len() > MAX_INTEGRATOR_LENGTH {
+        return Err("the X-Integrator header is longer than 64 characters");
+    }
+    Ok((!value.is_empty()).then(|| value.to_owned()))
 }
 
 pub struct PartialValidationErrorWrapper(pub PartialValidationError);
@@ -419,5 +454,31 @@ mod tests {
         let expected_error =
             json!({"errorType": "DuplicatedOrder", "description": "order already exists"});
         assert_eq!(body, expected_error);
+    }
+
+    #[test]
+    fn integrator_is_the_trimmed_header_value() {
+        let integrator = |value: &[u8]| {
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Integrator", value.try_into().unwrap());
+            integrator(&headers)
+        };
+        assert_eq!(integrator(b"Acme Wallet"), Ok(Some("Acme Wallet".into())));
+        assert_eq!(integrator(b"  acme\t"), Ok(Some("acme".into())));
+
+        // A request without the header, or with a blank one, has no integrator.
+        assert_eq!(super::integrator(&HeaderMap::new()), Ok(None));
+        assert_eq!(integrator(b""), Ok(None));
+        assert_eq!(integrator(b"  "), Ok(None));
+
+        // The limit counts the trimmed value.
+        let longest = "a".repeat(MAX_INTEGRATOR_LENGTH);
+        assert_eq!(
+            integrator(format!(" {longest} ").as_bytes()),
+            Ok(Some(longest.clone()))
+        );
+        assert!(integrator(format!("{longest}a").as_bytes()).is_err());
+
+        assert!(integrator("caf\u{e9}".as_bytes()).is_err());
     }
 }

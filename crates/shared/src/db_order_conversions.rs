@@ -111,6 +111,7 @@ pub fn full_order_into_model_order(order: database::orders::FullOrder) -> Result
             .context("valid_from is not u32")?,
         fast_path: order.fast_path,
         wait_for_cow: order.wait_for_cow,
+        integrator: order.integrator,
         quote: None,
     };
     let data = OrderData {
@@ -152,6 +153,7 @@ pub fn fast_path_order_into_model(order: &PendingFastPathOrderDb) -> Result<Orde
         owner: Address::new(order.owner.0),
         uid: OrderUid(order.uid.0),
         full_app_data,
+        integrator: order.integrator.clone(),
         ..Default::default()
     };
     let data = OrderData {

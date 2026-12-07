@@ -87,6 +87,8 @@ pub struct PendingFastPathOrder {
     /// Contents of the order's `app_data` document (from the `app_data`
     /// table). `None` when the full document was never uploaded.
     pub full_app_data: Option<Vec<u8>>,
+    /// The integrator that placed the order. See `Order::integrator`.
+    pub integrator: Option<String>,
     /// `quote_competitions.quote_id` — the staging row the handler must
     /// promote and then delete. `None` for orders without a staged
     /// competition (ethflow, missing quote).
@@ -117,7 +119,7 @@ pub async fn pending_fast_path_order(
         "o.partially_fillable, o.signature, ",
         "COALESCE(o.receiver, '\\x0000000000000000000000000000000000000000'::bytea) AS receiver, ",
         "o.signing_scheme, ",
-        "o.sell_token_balance, o.buy_token_balance, ",
+        "o.sell_token_balance, o.buy_token_balance, o.integrator, ",
         "array(SELECT (p.target, p.value, p.data) FROM interactions p",
         " WHERE p.order_uid = o.uid AND p.execution = 'pre' ORDER BY p.index) AS pre_interactions, ",
         "array(SELECT (p.target, p.value, p.data) FROM interactions p",

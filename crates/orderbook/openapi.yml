@@ -68,6 +68,17 @@ paths:
 
         This may be useful for replacing orders when on-chain prices move
         outside of the original order's limit price.
+      parameters:
+        - name: X-Integrator
+          in: header
+          required: false
+          description: >-
+            The integrator that places the order. The value is stored with the
+            order. At most 64 printable ASCII characters; surrounding
+            whitespace is removed, and a blank value is the same as no header.
+          schema:
+            type: string
+            maxLength: 64
       responses:
         "201":
           description: Order has been accepted.
@@ -1922,6 +1933,7 @@ components:
             - WaitForCowDisabled
             - InsufficientValidToForCanonicalBatch
             - WaitForCowPreSignUnsupported
+            - InvalidIntegrator
         description:
           type: string
       required:
