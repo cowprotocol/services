@@ -18,7 +18,14 @@ use {
     ethrpc::alloy::CallBuilderExt,
     model::{
         fee_policy::FeePolicy as TradeFeePolicy,
-        order::{BUY_ETH_ADDRESS, OrderCreation, OrderCreationAppData, OrderKind, OrderStatus},
+        order::{
+            BUY_ETH_ADDRESS,
+            OnchainOrderPlacementError,
+            OrderCreation,
+            OrderCreationAppData,
+            OrderKind,
+            OrderStatus,
+        },
         quote::{
             OrderQuoteRequest,
             OrderQuoteSide,
@@ -2015,7 +2022,7 @@ async fn fast_path_ethflow_settle(web3: Web3) {
 }
 
 /// An ethflow order whose app data opts into the fast path, but whose document
-/// the orderbook never received, settles in a regular auction.
+/// the orderbook never received, is indexed as invalid.
 async fn fast_path_ethflow_unknown_app_data(web3: Web3) {
     let mut onchain = OnchainComponents::deploy(web3.clone()).await;
 
@@ -2075,24 +2082,14 @@ async fn fast_path_ethflow_unknown_app_data(web3: Web3) {
 
     wait_for_condition(TIMEOUT, || async {
         onchain.mint_block().await;
-        services
-            .get_order(&order_uid)
-            .await
-            .is_ok_and(|order| order.metadata.status == OrderStatus::Fulfilled)
+        services.get_order(&order_uid).await.is_ok()
     })
     .await
     .unwrap();
-
-    let trade = services
-        .get_trades(&order_uid)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-    let tx_hash = trade.tx_hash.expect("settled trade has a transaction");
-    assert!(
-        !settled_competition(&services, tx_hash).await.fast_path,
-        "expected a regular auction"
+    let order = services.get_order(&order_uid).await.unwrap();
+    assert_eq!(
+        order.metadata.onchain_order_data.unwrap().placement_error,
+        Some(OnchainOrderPlacementError::InvalidOrderData),
     );
 }
 

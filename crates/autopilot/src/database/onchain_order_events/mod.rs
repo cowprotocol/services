@@ -715,9 +715,9 @@ fn extract_order_data_from_onchain_order_placement_event(
 
 /// Populates all app-data-derived order fields before the orders are
 /// persisted. Must run before the orders
-/// are inserted (it mutates them). Orders whose app-data is unknown are
-/// left unchanged. Orders whose app-data is unparseable or names a wrapper
-/// that can't be trusted to settle the order are marked invalid.
+/// are inserted (it mutates them). Orders whose app-data is unknown,
+/// unparseable or names a wrapper that can't be trusted to settle the order
+/// are marked invalid.
 ///
 /// In more detail:
 ///
@@ -744,7 +744,19 @@ async fn handle_app_data(
             .await
             .context("failed to fetch appdata")?;
         let Some(appdata_json) = appdata_json else {
-            tracing::debug!(order = ?order.uid, "appdata for order is unknown");
+            // The zero hash stands for empty app-data. Any other unknown
+            // app-data can't be applied, and an on-chain order can't be
+            // rejected at placement, so mark it invalid.
+            if order.app_data.0 != [0; 32] {
+                tracing::debug!(order = ?order.uid, "marking order invalid: unknown appdata");
+                database::onchain_broadcasted_orders::set_placement_error(
+                    db,
+                    &order.uid,
+                    OnchainOrderPlacementError::InvalidOrderData,
+                )
+                .await
+                .context("failed to mark order invalid")?;
+            }
             continue;
         };
         let Ok(parsed) = app_data::parse(&appdata_json) else {
