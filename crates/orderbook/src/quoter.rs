@@ -38,7 +38,7 @@ use {
     thiserror::Error,
     token_info::TokenInfoFetching,
     tokio::join,
-    tracing::instrument,
+    tracing::{Instrument, instrument},
 };
 
 /// Adjusted quote amounts after applying volume fee.
@@ -139,34 +139,29 @@ impl QuoteHandler {
         // available on the response.
         let app_code = ::app_data::app_code(params.verification.app_data.as_bytes());
 
-        let compute_quote = async {
-            Ok::<_, OrderQuoteError>(match request.price_quality {
-                PriceQuality::Optimal | PriceQuality::Verified => {
-                    let quoter = match request.price_quality {
-                        PriceQuality::Verified => &self.verified_quoter,
-                        _ => &self.optimal_quoter,
-                    };
-                    let competition = quoter.calculate_quote(params.clone()).await?;
-                    let id = quoter
-                        .store_quote(competition.clone())
-                        .await
-                        .map_err(CalculateQuoteError::Other)?;
-                    let mut quote = competition.to_final_quote(&params);
-                    quote.id = Some(id);
-                    quote
-                }
-                PriceQuality::Fast => {
-                    let mut competition = self.fast_quoter.calculate_quote(params.clone()).await?;
-                    // Fast quotes always have an expiry of zero because they're
-                    // not very accurate and can be considered to expire
-                    // immediately.
-                    competition.metadata.expiration = Utc.timestamp_millis_opt(0).unwrap();
-                    competition.to_final_quote(&params)
-                }
-            })
+        let quote = match request.price_quality {
+            PriceQuality::Optimal | PriceQuality::Verified => {
+                let quoter = match request.price_quality {
+                    PriceQuality::Verified => &self.verified_quoter,
+                    _ => &self.optimal_quoter,
+                };
+                let competition = quoter.calculate_quote(params.clone()).await?;
+                let id = quoter
+                    .store_quote(competition.clone())
+                    .await
+                    .map_err(CalculateQuoteError::Other)?;
+                let mut quote = competition.to_final_quote(&params);
+                quote.id = Some(id);
+                quote
+            }
+            PriceQuality::Fast => {
+                let mut competition = self.fast_quoter.calculate_quote(params.clone()).await?;
+                // Fast quotes always have an expiry of zero because they're not
+                // very accurate and can be considered to expire immediately.
+                competition.metadata.expiration = Utc.timestamp_millis_opt(0).unwrap();
+                competition.to_final_quote(&params)
+            }
         };
-        let (quote, ()) = join!(compute_quote, self.store_app_data(request, &app_data));
-        let quote = quote?;
 
         let volume_fee = self.volume_fees.quote_volume_fee(
             &quote_order(request, &quote, valid_to, &app_data),
@@ -214,11 +209,7 @@ impl QuoteHandler {
         // available on the response.
         let app_code = ::app_data::app_code(params.verification.app_data.as_bytes());
 
-        let (inner, ()) = join!(
-            streaming.calculate_quote_stream(params),
-            self.store_app_data(request, &app_data),
-        );
-        let inner = inner?;
+        let inner = streaming.calculate_quote_stream(params).await?;
 
         let request = request.clone();
         let volume_fees = self.volume_fees.clone();
@@ -275,24 +266,6 @@ impl QuoteHandler {
         Ok(stream.boxed())
     }
 
-    /// Stores the request's full app data, so an EthFlow order, which only
-    /// carries the hash on-chain, can use it. Callers run it alongside the
-    /// quote computation to keep the database write off the critical path.
-    async fn store_app_data(&self, request: &OrderQuoteRequest, app_data: &ValidatedAppData) {
-        let (OrderCreationAppData::Full { full } | OrderCreationAppData::Both { full, .. }) =
-            &request.app_data
-        else {
-            return;
-        };
-        if let Err(err) = self
-            .app_data
-            .register(Some(app_data.hash), full.as_bytes())
-            .await
-        {
-            tracing::warn!(?err, "failed to store quote app data");
-        }
-    }
-
     async fn build_quote_params(
         &self,
         request: &OrderQuoteRequest,
@@ -324,6 +297,23 @@ impl QuoteHandler {
         // returned in the response (and, for streaming, shared by all events).
         let valid_to = order.valid_to;
         self.order_validator.partial_validate(order).await?;
+
+        // EthFlow orders only carry the app-data hash on-chain, so keep the
+        // document for when the order gets indexed. Detached, because the user
+        // still has to sign and mine the order after getting the quote.
+        if let OrderCreationAppData::Full { full } | OrderCreationAppData::Both { full, .. } =
+            &request.app_data
+        {
+            let (registry, hash, full) = (self.app_data.clone(), app_data.inner.hash, full.clone());
+            tokio::spawn(
+                async move {
+                    if let Err(err) = registry.register(Some(hash), full.as_bytes()).await {
+                        tracing::warn!(?err, "failed to store quote app data");
+                    }
+                }
+                .in_current_span(),
+            );
+        }
 
         // Emit only after validation succeeds so we don't announce requests
         // that never reach the estimator (invalid app-data / order data return

@@ -204,13 +204,15 @@ async fn app_data(web3: Web3) {
         })
         .await
         .unwrap();
-    assert_eq!(
+    let quoted_app_data_hash = AppDataHash(hash_full_app_data(quoted_app_data.as_bytes()));
+    wait_for_condition(TIMEOUT, || async {
         services
-            .get_app_data(AppDataHash(hash_full_app_data(quoted_app_data.as_bytes())))
+            .get_app_data(quoted_app_data_hash)
             .await
-            .unwrap(),
-        quoted_app_data
-    );
+            .is_ok_and(|app_data| app_data == quoted_app_data)
+    })
+    .await
+    .expect("quoted app data is stored");
 }
 
 /// Tests that orders can be placed with an app data JSON containing
