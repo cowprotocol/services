@@ -1040,10 +1040,6 @@ pub const fn deployment_info(chain_id: u64) -> Option<(Address, Option<u64>)> {
             ::alloy_primitives::address!("0x177778F19E89dD1012BdBe603F144088A95C4B53"),
             None,
         )),
-        59144u64 => Some((
-            ::alloy_primitives::address!("0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"),
-            None,
-        )),
         _ => None,
     }
 }

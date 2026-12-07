@@ -20,7 +20,6 @@ pub enum Chain {
     Avalanche = 43114,
     Optimism = 10,
     Polygon = 137,
-    Linea = 59144,
     Plasma = 9745,
     Ink = 57073,
     Robinhood = 4663,
@@ -47,7 +46,6 @@ impl Chain {
             Self::Avalanche => "Avalanche",
             Self::Optimism => "Optimism",
             Self::Polygon => "Polygon",
-            Self::Linea => "Linea",
             Self::Plasma => "Plasma",
             Self::Ink => "Ink",
             Self::Robinhood => "Robinhood Chain",
@@ -68,7 +66,6 @@ impl Chain {
             Self::Avalanche => "avalanche",
             Self::Optimism => "optimism",
             Self::Polygon => "polygon",
-            Self::Linea => "linea",
             Self::Plasma => "plasma",
             Self::Ink => "ink",
             Self::Robinhood => "robinhood",
@@ -83,7 +80,6 @@ impl Chain {
             | Self::ArbitrumOne
             | Self::Base
             | Self::Bnb
-            | Self::Linea
             | Self::Optimism
             | Self::Ink
             | Self::Robinhood => U256::from(10u128.pow(17)),
@@ -108,7 +104,6 @@ impl Chain {
             Self::Avalanche => Duration::from_millis(2_000),
             Self::Optimism => Duration::from_millis(2_000),
             Self::Polygon => Duration::from_millis(2_000),
-            Self::Linea => Duration::from_millis(2_000),
             Self::Plasma => Duration::from_millis(1_000),
             Self::Ink => Duration::from_millis(1_000),
             Self::Robinhood => Duration::from_millis(100),
@@ -139,7 +134,6 @@ impl TryFrom<u64> for Chain {
             x if x == Self::Avalanche as u64 => Self::Avalanche,
             x if x == Self::Optimism as u64 => Self::Optimism,
             x if x == Self::Polygon as u64 => Self::Polygon,
-            x if x == Self::Linea as u64 => Self::Linea,
             x if x == Self::Plasma as u64 => Self::Plasma,
             x if x == Self::Ink as u64 => Self::Ink,
             x if x == Self::Robinhood as u64 => Self::Robinhood,
@@ -213,7 +207,7 @@ mod test {
     #[test]
     fn reads_the_name_it_gives() {
         let ids = [
-            1, 100, 11155111, 42161, 8453, 31337, 56, 43114, 10, 137, 59144, 9745, 57073, 4663,
+            1, 100, 11155111, 42161, 8453, 31337, 56, 43114, 10, 137, 9745, 57073, 4663,
         ];
         for chain in ids.map(|id| Chain::try_from(id).unwrap()) {
             assert_eq!(chain.as_str().parse::<Chain>().unwrap(), chain);
