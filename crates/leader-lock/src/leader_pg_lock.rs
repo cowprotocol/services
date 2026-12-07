@@ -5,6 +5,9 @@
 //! that runs no query for 10 s, which frees the lock, so a frozen leader
 //! loses it. The leader stops acting 8 s after its last ping, before Postgres
 //! can free the lock, and at once when a ping fails.
+//! A failed connection stays open one more heartbeat, because its close frees
+//! the lock at once. Thus another instance leads no earlier than 2 s after
+//! this one stopped, unless Postgres ends the session on its own.
 
 use {
     crate::LeaderLock,
@@ -38,10 +41,16 @@ pub struct LeaderPgLock {
 
 #[derive(Default)]
 struct State {
-    /// Until when this instance may act as the leader.
-    leader_until: Mutex<Option<Instant>>,
+    /// Until when, and in which term, this instance may act as the leader.
+    lease: Mutex<Option<Lease>>,
     /// Errors not yet returned by [`LeaderPgLock::take_errors`].
     errors: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct Lease {
+    until: Instant,
+    term: u64,
 }
 
 impl LeaderPgLock {
@@ -57,8 +66,8 @@ impl LeaderPgLock {
             async move {
                 loop {
                     let held_lock = session.holds_lock;
-                    let (leader_until, wait) = match session.beat().await {
-                        Ok(Some(leader_until)) => (Some(leader_until), session.heartbeat()),
+                    let (lease, wait) = match session.beat().await {
+                        Ok(Some(lease)) => (Some(lease), session.heartbeat()),
                         Ok(None) => (None, session.follower_poll()),
                         Err(err) => {
                             tracing::error!(?err, held_lock, "leader lock heartbeat failed");
@@ -66,7 +75,7 @@ impl LeaderPgLock {
                             (None, session.heartbeat())
                         }
                     };
-                    *state.leader_until.lock().unwrap() = leader_until;
+                    *state.lease.lock().unwrap() = lease;
                     tokio::time::sleep(wait).await;
                 }
             }
@@ -74,14 +83,21 @@ impl LeaderPgLock {
         Self { state, heartbeat }
     }
 
+    /// The term in which this instance may act as the leader right now, or
+    /// `None`. A new term starts each time this instance takes the lock.
+    pub fn leader_term(&self) -> Option<u64> {
+        self.state
+            .lease
+            .lock()
+            .unwrap()
+            .filter(|lease| Instant::now() < lease.until)
+            .map(|lease| lease.term)
+    }
+
     /// Whether this instance may act as the leader right now. The lock can
     /// be lost at any time, so check it right before every leader-only action.
     pub fn is_leader(&self) -> bool {
-        self.state
-            .leader_until
-            .lock()
-            .unwrap()
-            .is_some_and(|end| Instant::now() < end)
+        self.leader_term().is_some()
     }
 
     /// Returns how many heartbeats failed since the last call, and resets the
@@ -99,8 +115,8 @@ impl LeaderPgLock {
 
 #[async_trait::async_trait]
 impl LeaderLock for LeaderPgLock {
-    fn is_leader(&self) -> bool {
-        LeaderPgLock::is_leader(self)
+    fn leader_term(&self) -> Option<u64> {
+        LeaderPgLock::leader_term(self)
     }
 
     fn take_errors(&self) -> u64 {
@@ -126,7 +142,12 @@ struct Session {
     key: String,
     idle_timeout: Duration,
     conn: Option<PgConnection>,
+    /// The connection of the last failed query. Its close frees the lock at
+    /// once, so it stays open until the next beat, one heartbeat later.
+    failed: Option<PgConnection>,
     holds_lock: bool,
+    /// How many times this session took the lock.
+    term: u64,
 }
 
 impl Session {
@@ -141,7 +162,9 @@ impl Session {
             key,
             idle_timeout,
             conn: None,
+            failed: None,
             holds_lock: false,
+            term: 0,
         }
     }
 
@@ -171,35 +194,45 @@ impl Session {
     }
 
     /// Pings the session while it holds the lock, and tries to take the lock
-    /// otherwise. Returns until when this instance may act as the leader.
-    async fn beat(&mut self) -> Result<Option<Instant>, sqlx::Error> {
+    /// otherwise. Returns until when, and in which term, this instance may
+    /// act as the leader.
+    async fn beat(&mut self) -> Result<Option<Lease>, sqlx::Error> {
+        self.failed = None;
         let sent = Instant::now();
         let result = tokio::time::timeout(self.query_timeout(), self.query())
             .await
             .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()));
-        if result.is_err() {
-            // a failed or timed-out query drops its connection and the lock
+        if let Err(err) = result {
+            // the session can be broken, so this instance does not use it again
+            self.failed = self.conn.take();
             self.holds_lock = false;
+            return Err(err);
         }
-        result?;
-        Ok(self.holds_lock.then(|| sent + self.leader_for()))
+        Ok(self.holds_lock.then(|| Lease {
+            until: sent + self.leader_for(),
+            term: self.term,
+        }))
     }
 
     async fn query(&mut self) -> Result<(), sqlx::Error> {
-        let mut conn = match self.conn.take() {
+        let conn = match self.conn.take() {
             Some(conn) => conn,
             None => PgConnection::connect_with(&self.options).await?,
         };
+        // The connection stays in `self`, so a timeout does not close it.
+        let conn = self.conn.insert(conn);
         if self.holds_lock {
-            sqlx::query("SELECT 1").execute(&mut conn).await?;
+            sqlx::query("SELECT 1").execute(conn).await?;
         } else {
             self.holds_lock =
                 sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
                     .bind(&self.key)
-                    .fetch_one(&mut conn)
+                    .fetch_one(conn)
                     .await?;
+            if self.holds_lock {
+                self.term += 1;
+            }
         }
-        self.conn = Some(conn);
         Ok(())
     }
 }
@@ -222,11 +255,11 @@ mod tests {
         let mut follower = Session::new(&pool, key, IDLE_TIMEOUT);
 
         // Heartbeats keep the lock with the leader for longer than the timeout.
-        let mut leader_until = None;
+        let mut lease = None;
         for _ in 0..10 {
-            leader_until = leader.beat().await.unwrap();
-            assert!(leader_until.is_some());
-            assert_eq!(follower.beat().await.unwrap(), None);
+            lease = leader.beat().await.unwrap();
+            assert!(lease.is_some());
+            assert!(follower.beat().await.unwrap().is_none());
             tokio::time::sleep(leader.heartbeat()).await;
         }
 
@@ -241,10 +274,38 @@ mod tests {
             );
             tokio::time::sleep(follower.follower_poll()).await;
         };
-        assert!(leader_until.unwrap() < took_over);
+        assert!(lease.unwrap().until < took_over);
 
         // The old leader finds its session closed.
         assert!(leader.beat().await.is_err());
+    }
+
+    /// A session that takes the lock again starts a new term. The connection
+    /// of the failed ping stays open until the next beat.
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_retaken_lock_starts_a_new_term() {
+        let pool = PgPool::connect("postgresql://").await.unwrap();
+        let key = "postgres_retaken_lock_starts_a_new_term".to_string();
+        let mut leader = Session::new(&pool, key, IDLE_TIMEOUT);
+        let first = leader.beat().await.unwrap().unwrap();
+
+        // Postgres ends the session, so the next ping fails.
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(leader.conn.as_mut().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_terminate_backend($1, 5000)")
+            .bind(pid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(leader.beat().await.is_err());
+        assert!(leader.failed.is_some());
+
+        let second = leader.beat().await.unwrap().unwrap();
+        assert!(leader.failed.is_none());
+        assert_eq!(second.term, first.term + 1);
     }
 
     /// A released lock passes to the follower at its next heartbeat.

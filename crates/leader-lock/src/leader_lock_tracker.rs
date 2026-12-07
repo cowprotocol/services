@@ -11,9 +11,9 @@ pub enum LeaderLockTracker {
     /// The autopilot followers (not holding the lock) will keep their caches
     /// warm. It facilitates zero downtime deployments.
     Enabled {
-        /// Whether the instance was the leader at the last call to
-        /// `update()`
-        was_leader: bool,
+        /// The term in which the instance led at the last call to
+        /// `update()`, or `None` if it did not lead.
+        last_term: Option<u64>,
         leader_lock: Box<dyn LeaderLock>,
     },
 }
@@ -25,7 +25,7 @@ impl LeaderLockTracker {
                 // followers export 0, so a missing leader shows up
                 Metrics::leader_step_down();
                 Self::Enabled {
-                    was_leader: false,
+                    last_term: None,
                     leader_lock: Box::new(leader_lock),
                 }
             }
@@ -34,11 +34,11 @@ impl LeaderLockTracker {
     }
 
     /// Logs and records leadership changes since the last call, and returns
-    /// whether this instance leads. Called once per iteration, right before
-    /// the leader-only work.
+    /// whether this instance leads. If the lock was lost and taken back since
+    /// the last call, returns false once, so the caller drops its old state.
     pub fn update(&mut self) -> bool {
         let Self::Enabled {
-            was_leader,
+            last_term,
             leader_lock,
         } = self
         else {
@@ -46,28 +46,41 @@ impl LeaderLockTracker {
         };
 
         Metrics::leader_lock_errors(leader_lock.take_errors());
-        let is_leader = leader_lock.is_leader();
-        match (*was_leader, is_leader) {
-            (false, true) => {
+        let term = leader_lock.leader_term();
+        match (*last_term, term) {
+            (None, Some(_)) => {
                 tracing::info!("Stepped up as a leader");
                 Metrics::leader_step_up();
             }
-            (true, false) => {
+            (Some(_), None) => {
                 tracing::warn!("Lost the leader lock, stepping down");
                 Metrics::leader_step_down();
             }
+            (Some(last), Some(current)) if last != current => {
+                // Another instance can have led between the two calls, so
+                // this call ends the old term and the next call starts the
+                // new one.
+                tracing::warn!("Lost the leader lock and took it back, stepping down");
+                Metrics::leader_step_down();
+                *last_term = None;
+                return false;
+            }
             _ => {}
         }
-        *was_leader = is_leader;
-        is_leader
+        *last_term = term;
+        term.is_some()
     }
 
     /// Releases the leader lock
     /// Should be called after breaking out of run loop (for example: due to
     /// shutdown)
     pub async fn release(self) {
-        if let Self::Enabled { leader_lock, .. } = self {
-            if leader_lock.is_leader() {
+        if let Self::Enabled {
+            last_term,
+            leader_lock,
+        } = self
+        {
+            if last_term.is_some() || leader_lock.is_leader() {
                 tracing::info!("Shutdown received, stepping down as the leader");
                 Metrics::leader_step_down();
             }
@@ -112,5 +125,45 @@ impl Metrics {
 
     fn leader_lock_errors(count: u64) {
         Self::get().leader_lock_error.inc_by(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        std::sync::{Arc, Mutex},
+    };
+
+    struct TermLock(Arc<Mutex<Option<u64>>>);
+
+    #[async_trait::async_trait]
+    impl LeaderLock for TermLock {
+        fn leader_term(&self) -> Option<u64> {
+            *self.0.lock().unwrap()
+        }
+
+        fn take_errors(&self) -> u64 {
+            0
+        }
+
+        async fn release(self: Box<Self>) {}
+    }
+
+    /// A lock lost and taken back between two calls ends the old term,
+    /// although both calls see this instance lead.
+    #[test]
+    fn retaken_lock_ends_the_old_term() {
+        let term = Arc::new(Mutex::new(Some(1)));
+        let mut tracker = LeaderLockTracker::new(Some(TermLock(term.clone())));
+        assert!(tracker.update());
+        assert!(tracker.update());
+
+        *term.lock().unwrap() = Some(2);
+        assert!(!tracker.update());
+        assert!(tracker.update());
+
+        *term.lock().unwrap() = None;
+        assert!(!tracker.update());
     }
 }
