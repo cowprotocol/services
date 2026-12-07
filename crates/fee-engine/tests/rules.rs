@@ -187,3 +187,39 @@ fn no_matching_rule_means_no_fee() {
             .is_empty()
     );
 }
+
+#[test]
+fn rule_matches_the_integrator_of_the_order() {
+    let rules = RuleSet::new(RuleSetDefinition {
+        rules: vec![
+            rule(
+                "Acme",
+                r#"has(order.integrator) && order.integrator == "Acme""#,
+                "volume(1)",
+            ),
+            rule("Default", "true", "volume(2)"),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    rules.validate_on_sample_order().unwrap();
+    let evaluator = rules.evaluator(Utc::now());
+    let evaluate = |integrator: Option<&str>| {
+        let mut order = Order::default();
+        order.metadata.integrator = integrator.map(str::to_owned);
+        let evaluation = evaluator.evaluate(OrderView {
+            order: &order,
+            app_data: &AppData::default(),
+            partner_fees: &[],
+            in_market: false,
+            canonical_batches: false,
+            native_prices: Default::default(),
+        });
+        // An order without an integrator does not make the rule fail.
+        assert!(evaluation.skipped.is_empty());
+        matched(evaluation).0
+    };
+    assert_eq!(evaluate(Some("Acme")), ["Acme", "Default"]);
+    assert_eq!(evaluate(Some("Other")), ["Default"]);
+    assert_eq!(evaluate(None), ["Default"]);
+}

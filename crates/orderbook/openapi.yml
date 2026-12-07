@@ -74,8 +74,9 @@ paths:
           required: false
           description: >-
             The integrator that places the order. The value is stored with the
-            order. At most 64 printable ASCII characters; surrounding
-            whitespace is removed, and a blank value is the same as no header.
+            order and the protocol fee rules can read it. At most 64 printable
+            ASCII characters; surrounding whitespace is removed, and a blank
+            value is the same as no header.
           schema:
             type: string
             maxLength: 64

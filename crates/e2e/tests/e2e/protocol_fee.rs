@@ -14,7 +14,7 @@ use {
     ethrpc::alloy::CallBuilderExt,
     model::{
         fee_policy::FeePolicy,
-        order::{BUY_ETH_ADDRESS, Order, OrderCreation, OrderCreationAppData, OrderKind},
+        order::{BUY_ETH_ADDRESS, Order, OrderCreation, OrderCreationAppData, OrderKind, OrderUid},
         quote::{
             OrderQuote,
             OrderQuoteRequest,
@@ -77,6 +77,12 @@ async fn local_node_volume_fee_charged_on_same_token_when_enabled() {
 #[ignore]
 async fn local_node_volume_fee_by_order_volume() {
     run_test(volume_fee_by_order_volume).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_node_volume_fee_by_integrator() {
+    run_test(volume_fee_by_integrator).await;
 }
 
 #[tokio::test]
@@ -1540,6 +1546,114 @@ fee = "volume(100)"
         0.001,
         large * tokens_per_weth,
     );
+}
+
+/// A rule reads the integrator of an order. An order that was created with the
+/// `X-Integrator` header that the rule names pays 0.1% on the settled trade.
+/// An order without the header pays 1%. A quote request has no integrator, so
+/// each quote shows 1%. The orders are small against the pool of 1000 WETH, so
+/// the fee of each order is within the tolerance of `assert_volume_fee`,
+/// whichever order settles first.
+async fn volume_fee_by_integrator(web3: Web3) {
+    let (onchain, solver, trader) = deploy_with_solver_and_trader(web3).await;
+    let tokens_per_weth = U256::from(100);
+    let [token] = onchain
+        .deploy_tokens_with_weth_uni_v2_pools(100_000u64.eth(), 1_000u64.eth())
+        .await;
+    let weth = *onchain.contracts().weth.address();
+    let rules = r#"
+[[rule]]
+name = "Acme"
+when = 'has(order.integrator) && order.integrator == "Acme"'
+fee = "volume(10)"
+
+[[rule]]
+name = "Default"
+when = "true"
+fee = "volume(100)"
+"#;
+    let services = start_protocol_with_rules(&onchain, solver, &trader, rules).await;
+
+    let valid_to = model::time::now_in_epoch_seconds() + 300;
+    let (without, with) = (0.1.eth(), 1u64.eth());
+
+    let mut uids = Vec::new();
+    for (sell_amount, integrator) in [(without, None), (with, Some("Acme"))] {
+        let quote = get_quote(
+            &services,
+            weth,
+            *token.address(),
+            OrderKind::Sell,
+            sell_amount,
+            valid_to,
+        )
+        .await
+        .unwrap();
+        assert_eq!(quote.protocol_fee_bps.as_deref(), Some("100"));
+        let order = OrderCreation {
+            sell_amount,
+            buy_amount: quote.quote.buy_amount * U256::from(9) / U256::from(10),
+            ..sell_order_from_quote(&quote)
+        }
+        .sign(
+            EcdsaSigningScheme::Eip712,
+            &onchain.contracts().domain_separator,
+            &trader.signer,
+        );
+        let mut request = services
+            .client()
+            .post(format!("{API_HOST}{ORDERS_ENDPOINT}"))
+            .json(&order);
+        if let Some(integrator) = integrator {
+            request = request.header("X-Integrator", integrator);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        uids.push(response.json::<OrderUid>().await.unwrap());
+    }
+
+    // `executed_fee` is the network fee (non-zero), not the volume fee; waiting
+    // on it ensures the order_execution row with the protocol fees we
+    // assert on is written.
+    tracing::info!("Waiting for both orders to settle.");
+    wait_for_condition(TIMEOUT, || async {
+        onchain.mint_block().await;
+        futures::future::join_all(uids.iter().map(|uid| async {
+            services
+                .get_order(uid)
+                .await
+                .is_ok_and(|order| !order.metadata.executed_fee.is_zero())
+        }))
+        .await
+        .into_iter()
+        .all(std::convert::identity)
+    })
+    .await
+    .expect("Timeout waiting for the orders to settle");
+
+    // The fee is in the buy token: about 100 tokens for each WETH sold.
+    let trade_without = &services.get_trades(&uids[0]).await.unwrap()[0];
+    assert_volume_fee(
+        trade_without,
+        *token.address(),
+        0.01,
+        without * tokens_per_weth,
+    );
+    let trade_with = &services.get_trades(&uids[1]).await.unwrap()[0];
+    assert_volume_fee(trade_with, *token.address(), 0.001, with * tokens_per_weth);
+
+    // An integrator that the API cannot store refuses the order.
+    let response = services
+        .client()
+        .post(format!("{API_HOST}{ORDERS_ENDPOINT}"))
+        .header("X-Integrator", "a".repeat(65))
+        .json(&OrderCreation::default())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["errorType"], "InvalidIntegrator");
 }
 
 /// Counterpart to [`volume_fee_dropped_on_same_token`]: without the rule that

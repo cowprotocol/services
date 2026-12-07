@@ -257,6 +257,7 @@ lowercase. An order with every field set looks like this (hashes shortened):
   },
   "fastPath": false,
   "waitForCow": true,
+  "integrator": "Acme Wallet",
   "inMarket": true,
   "volume": 2500.0,
   "ethflowData": {
@@ -297,6 +298,19 @@ when quoted and another in the auction, as with `inMarket`.
 ```
 when: order.?volume.orValue(0.0) >= 100000.0
 fee:  volume(1)
+```
+
+`integrator` is the value of the `X-Integrator` header of the request that
+created the order, which the orderbook stores with the order. The API does
+not return it. It is absent when the request had no header, and on every
+onchain order: read it with `.?` or guard it with `has`. Any client can send
+any value, so a rule must not give a lower fee on this field alone. A quote
+request has no integrator, so a rule that reads it does not show in the quote.
+It is free text, as `appCode` is: compare it through `lowerAscii()` when the
+case can vary.
+
+```
+when: has(order.integrator) && order.integrator.lowerAscii() == "acme wallet"
 ```
 
 `fastPath` and `waitForCow` are the execution modes the order asks for with

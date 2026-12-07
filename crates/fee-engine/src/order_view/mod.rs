@@ -89,6 +89,7 @@ pub(crate) fn order_view(
             "waitForCow",
             serialized(meta.wait_for_cow && canonical_batches),
         ),
+        ("integrator", meta.integrator.clone().and_then(text)),
         ("inMarket", serialized(in_market)),
         ("volume", volume(data, native_prices).map(double)),
         (
@@ -266,6 +267,7 @@ mod tests {
         assert_eq!(view["signingScheme"], "eip712");
         assert_eq!(view["fastPath"], false);
         assert_eq!(view["waitForCow"], false);
+        assert!(view.get("integrator").is_none());
         assert!(view.get("quote").is_none());
     }
 
@@ -323,6 +325,7 @@ mod tests {
                 valid_from: Some(4),
                 fast_path: true,
                 wait_for_cow: true,
+                integrator: Some("Acme Wallet".to_owned()),
                 ..Default::default()
             },
             data: OrderData {
@@ -355,9 +358,9 @@ mod tests {
     }
 
     /// Every view field is the API field of the same name, so a rule author
-    /// can read the API docs. The API lacks `inMarket` and `volume`, its
-    /// `appData` is the hash, not the document, and its `waitForCow` ignores
-    /// canonical batches.
+    /// can read the API docs. The API lacks `inMarket`, `volume` and
+    /// `integrator`, its `appData` is the hash, not the document, and its
+    /// `waitForCow` ignores canonical batches.
     #[test]
     fn view_matches_the_api_json() {
         let order = fully_set_order();
@@ -373,6 +376,7 @@ mod tests {
         fields.remove("inMarket");
         fields.remove("appData");
         fields.remove("volume");
+        fields.remove("integrator");
         assert_matches_api(&view, &serde_json::to_value(&order).unwrap(), "");
     }
 
@@ -430,12 +434,14 @@ mod tests {
                 "appData",
                 "fastPath",
                 "waitForCow",
+                "integrator",
                 "inMarket",
                 "volume",
                 "ethflowData",
             ])
         );
         assert_eq!(view["waitForCow"], true);
+        assert_eq!(view["integrator"], "Acme Wallet");
         assert_eq!(view["ethflowData"], json!({ "userValidTo": 5 }));
         assert_eq!(view["validFrom"], 4);
     }

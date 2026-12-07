@@ -459,6 +459,7 @@ pub(crate) fn full_sample_order(now: DateTime<Utc>) -> Order {
         valid_from: Some(now.timestamp() as u32),
         fast_path: true,
         wait_for_cow: true,
+        integrator: Some("integrator".to_owned()),
         ..order.metadata
     };
     order
@@ -702,6 +703,11 @@ mod tests {
             rule(
                 "Valid from",
                 "order.?validFrom.orValue(0u) + 1u > 0u",
+                "no_fee()",
+            ),
+            rule(
+                "Integrator",
+                "has(order.integrator) && order.integrator == 'sample'",
                 "no_fee()",
             ),
             rule("Default", "true", "[surplus(50, 100), volume(0.3)]"),
