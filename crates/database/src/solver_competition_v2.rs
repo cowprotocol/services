@@ -332,31 +332,43 @@ async fn save_jit_orders(
     auction_id: AuctionId,
     solutions: &[Solution],
 ) -> Result<(), sqlx::Error> {
-    for solution in solutions {
-        for order in &solution.orders {
-            // Order data is saved to `proposed_jit_orders` table only if the
-            // order is not already in the `orders` table.
-            const QUERY_JIT: &str = r#"
-                INSERT INTO proposed_jit_orders
-                (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
-                SELECT $1, $2, $3, $4, $5, $6, $7, $8
-                    WHERE NOT EXISTS (SELECT 1 FROM orders WHERE uid = $3)
-                ON CONFLICT (auction_id, solution_uid, order_uid) DO NOTHING
-            "#;
-
-            sqlx::query(QUERY_JIT)
-                .bind(auction_id)
-                .bind(solution.uid)
-                .bind(order.uid)
-                .bind(order.sell_token)
-                .bind(order.buy_token)
-                .bind(order.limit_sell.clone())
-                .bind(order.limit_buy.clone())
-                .bind(order.side)
-                .execute(ex.deref_mut())
-                .await?;
-        }
+    if solutions.iter().all(|solution| solution.orders.is_empty()) {
+        return Ok(());
     }
+
+    // Order data is saved to `proposed_jit_orders` table only if the
+    // order is not already in the `orders` table.
+    let mut builder = QueryBuilder::new(
+        r#"INSERT INTO proposed_jit_orders
+        (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
+        SELECT * FROM ("#,
+    );
+
+    builder.push_values(
+        solutions.iter().flat_map(|solution| {
+            solution
+                .orders
+                .iter()
+                .map(move |order| (solution.uid, order))
+        }),
+        |mut b, (solution_uid, order)| {
+            b.push_bind(auction_id)
+                .push_bind(solution_uid)
+                .push_bind(order.uid)
+                .push_bind(order.sell_token)
+                .push_bind(order.buy_token)
+                .push_bind(&order.limit_sell)
+                .push_bind(&order.limit_buy)
+                .push_bind(order.side);
+        },
+    );
+
+    builder.push(
+        r#") AS v (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
+        WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.uid = v.order_uid)
+        ON CONFLICT (auction_id, solution_uid, order_uid) DO NOTHING;"#,
+    );
+    builder.build().execute(ex.deref_mut()).await?;
     Ok(())
 }
 
