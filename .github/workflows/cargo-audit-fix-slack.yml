@@ -44,4 +44,4 @@ jobs:
           payload: |
             channel: ${{ env.SLACK_CHANNEL }}
             timestamp: "${{ steps.message.outputs.ts }}"
-            name: ${{ github.event.pull_request.merged && 'white_check_mark' || 'wastebasket' }}
+            name: ${{ github.event.pull_request.merged && 'git-merged' || 'pr-closed' }}
