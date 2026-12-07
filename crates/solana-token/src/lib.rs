@@ -287,6 +287,15 @@ pub fn sellable_token_account(
         .then_some(state)
 }
 
+/// What `delegate` may pull out of the token account `state`.
+pub fn allowance(state: &TokenAccount, delegate: &Pubkey) -> u64 {
+    if Option::from(state.delegate) == Some(*delegate) {
+        state.delegated_amount
+    } else {
+        0
+    }
+}
+
 /// Whether the settlement's payout of `mint` lands in the token account at
 /// `account`, read from the chain as `found`: the account receives the mint,
 /// or the settlement creates it, which it does only at `owner`'s associated
@@ -352,6 +361,7 @@ mod tests {
             BaseStateWithExtensionsMut,
             StateWithExtensionsMut,
             confidential_transfer::ConfidentialTransferMint,
+            immutable_owner::ImmutableOwner,
             memo_transfer::MemoTransfer,
             mint_close_authority::MintCloseAuthority,
             permanent_delegate::PermanentDelegate,
@@ -731,6 +741,39 @@ mod tests {
         assert!(!receivable_token_account(&with_memos(true), &mint));
         assert!(receivable_token_account(&with_confidential(true), &mint));
         assert!(!receivable_token_account(&with_confidential(false), &mint));
+    }
+
+    /// A classic account and Token-2022 accounts with and without extensions,
+    /// all belonging to the default key, are sellable by it and by no other
+    /// wallet.
+    #[test]
+    fn sellable_under_either_token_program() {
+        let mint = Pubkey::new_unique();
+        let mut data = vec![0; TokenAccount::LEN];
+        TokenAccount {
+            mint,
+            state: AccountState::Initialized,
+            ..TokenAccount::default()
+        }
+        .pack_into_slice(&mut data);
+        let classic = Account {
+            owner: TokenProgram::SplToken.address(),
+            data,
+            ..Account::default()
+        };
+        // Every Token-2022 associated token account carries `ImmutableOwner`.
+        let immutable_owner =
+            token_2022_account(&mint, &[ExtensionType::ImmutableOwner], |account| {
+                account.init_extension::<ImmutableOwner>(true).unwrap();
+            });
+        for account in [
+            classic,
+            token_2022_account(&mint, &[], |_| {}),
+            immutable_owner,
+        ] {
+            assert!(sellable_token_account(&account, &mint, &Pubkey::default()).is_some());
+            assert!(sellable_token_account(&account, &mint, &Pubkey::new_unique()).is_none());
+        }
     }
 
     /// The payout lands in an account receiving the mint wherever it sits,

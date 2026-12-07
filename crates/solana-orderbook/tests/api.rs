@@ -2015,7 +2015,8 @@ fn classic_lookup(
 
 /// `lookup`, answering the order account lookup up to the buy token account
 /// or wallet, followed by `intent`'s sell token account: an initialized
-/// account of its sell mint that its owner owns.
+/// account of its sell mint that its owner owns, allowing the settlement
+/// state PDA the sell amount.
 fn with_sell_account(
     mut lookup: serde_json::Value,
     intent: &cow_settlement_interface::data::intent::OrderIntent,
@@ -2023,11 +2024,37 @@ fn with_sell_account(
     lookup["value"]
         .as_array_mut()
         .unwrap()
-        .push(solana_testlib::token_account_json(
+        .push(sell_account_json(
             &intent.sell.mint,
             &intent.owner,
+            intent.sell_amount.get(),
         ));
     lookup
+}
+
+/// `owner`'s initialized SPL Token account of `mint`, allowing the settlement
+/// state PDA `allowance`.
+fn sell_account_json(
+    mint: &solana_sdk::pubkey::Pubkey,
+    owner: &solana_sdk::pubkey::Pubkey,
+    allowance: u64,
+) -> serde_json::Value {
+    let mut data = vec![0; spl_token_interface::state::Account::LEN];
+    spl_token_interface::state::Account {
+        mint: *mint,
+        owner: *owner,
+        delegate: Some(state_pda()).into(),
+        delegated_amount: allowance,
+        state: spl_token_interface::state::AccountState::Initialized,
+        ..Default::default()
+    }
+    .pack_into_slice(&mut data);
+    solana_testlib::account_json(&solana_sdk::account::Account {
+        lamports: 2_039_280,
+        owner: spl_token_interface::ID,
+        data,
+        ..Default::default()
+    })
 }
 
 /// The order intent a sponsored transaction carries. `native` sells SOL
@@ -2964,9 +2991,10 @@ async fn create_order_checks_the_buy_token_account() {
 
 /// The sell token account must be the owner's unfrozen account of the sell
 /// mint. A missing one, or a system account holding only lamports, passes
-/// only when the bundle creates it, and a plain `Create` needs it missing. The
-/// lookup answers the sell and buy mints, the Clock sysvar, the buy token
-/// account, then the sell token account.
+/// only when the bundle creates it. Unless the bundle approves it, the account
+/// must allow the settlement state PDA the sell amount. The lookup answers the
+/// sell and buy mints, the Clock sysvar, the buy token account, then the sell
+/// token account.
 #[tokio::test]
 async fn create_order_checks_the_sell_token_account() {
     const MISSING: serde_json::Value = serde_json::Value::Null;
@@ -2981,14 +3009,8 @@ async fn create_order_checks_the_sell_token_account() {
     let wrap = creation_tx(funder, &owner, &wrapped, preparations.clone(), true);
     let wrap_without_create =
         creation_tx(funder, &owner, &wrapped, preparations[1..].to_vec(), true);
-    let mut plain = preparations;
-    plain[0] = spl_associated_token_account_interface::instruction::create_associated_token_account(
-        &owner.pubkey(),
-        &owner.pubkey(),
-        &wsol,
-        &spl_token_interface::ID,
-    );
-    let plain_create = creation_tx(funder, &owner, &wrapped, plain, true);
+    let wrap_without_approve =
+        creation_tx(funder, &owner, &wrapped, preparations[..3].to_vec(), true);
     let token = sponsored_intent(owner.pubkey(), false);
     let sell = creation_tx(funder, &owner, &token, vec![], true);
     let mint = buy_mint(&token);
@@ -3069,18 +3091,11 @@ async fn create_order_checks_the_sell_token_account() {
             "InvalidSellTokenAccount",
         ),
         (
-            "missing wSOL account a plain Create creates",
-            &plain_create,
+            "missing wSOL account the wrap creates without approving it",
+            &wrap_without_approve,
             None,
             lookup(MISSING, MISSING),
-            PASSED_ACCOUNT_CHECKS,
-        ),
-        (
-            "the owner's wSOL account under a plain Create, which fails over it",
-            &plain_create,
-            None,
-            lookup(MISSING, account(&wsol, &owner.pubkey())),
-            "InvalidTransaction",
+            "InsufficientAllowance",
         ),
         (
             "token account of another owner",
@@ -3111,10 +3126,23 @@ async fn create_order_checks_the_sell_token_account() {
             "InvalidSellTokenAccount",
         ),
         (
+            "the owner's token account allowing less than the sell amount",
+            &sell,
+            None,
+            lookup(
+                MISSING,
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 999),
+            ),
+            "InsufficientAllowance",
+        ),
+        (
             "the owner's token account",
             &sell,
             None,
-            lookup(MISSING, account(&token.sell.mint, &owner.pubkey())),
+            lookup(
+                MISSING,
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000),
+            ),
             PASSED_ACCOUNT_CHECKS,
         ),
         (
@@ -3123,7 +3151,7 @@ async fn create_order_checks_the_sell_token_account() {
             Some(receiver.to_string()),
             lookup(
                 account(&mint, &receiver),
-                account(&token.sell.mint, &owner.pubkey()),
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000),
             ),
             PASSED_ACCOUNT_CHECKS,
         ),
@@ -3148,7 +3176,7 @@ async fn create_order_checks_the_sell_token_account() {
 }
 
 /// A bundle that creates the buy token account is rejected, whoever pays
-/// for it, whichever creation variant and token program it uses, whoever
+/// for it, whichever token program it uses, whoever
 /// owns the account, and wherever it sits in the template. Validation
 /// rejects it, so no RPC probe is consumed.
 #[tokio::test]
@@ -3197,18 +3225,6 @@ async fn create_order_rejects_creating_the_buy_token_account() {
             vec![
                 spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(
                     &owner.pubkey(),
-                    &owner.pubkey(),
-                    &mint,
-                    &spl_token_interface::ID,
-                ),
-            ],
-        ),
-        // The non-idempotent creation.
-        (
-            &owned,
-            vec![
-                spl_associated_token_account_interface::instruction::create_associated_token_account(
-                    &funder,
                     &owner.pubkey(),
                     &mint,
                     &spl_token_interface::ID,
@@ -3560,9 +3576,9 @@ async fn create_order_rejects_unsanitized_messages() {
     }
 }
 
-/// Preparation instructions outside the template, touching the funder, or
-/// out of order are rejected. All rejections come from validation, so no
-/// database or RPC probe is consumed.
+/// Preparation instructions outside the template, touching the funder, out of
+/// order, or approving less than the sell amount are rejected. All rejections
+/// come from validation, so no database or RPC probe is consumed.
 #[tokio::test]
 async fn create_order_checks_the_preparation_template() {
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
@@ -3575,14 +3591,14 @@ async fn create_order_checks_the_preparation_template() {
     let transfer = |from: solana_sdk::pubkey::Pubkey| {
         solana_system_interface::instruction::transfer(&from, &intent.sell.token_account, 1_000)
     };
-    let approve = |delegate: solana_sdk::pubkey::Pubkey| {
+    let approve = |delegate: solana_sdk::pubkey::Pubkey, amount: u64| {
         spl_token_interface::instruction::approve(
             &spl_token_interface::ID,
             &intent.sell.token_account,
             &delegate,
             &owner,
             &[],
-            1_000,
+            amount,
         )
         .unwrap()
     };
@@ -3601,8 +3617,22 @@ async fn create_order_checks_the_preparation_template() {
         (vec![transfer(funder)], "InvalidTransaction"),
         // A delegation to anyone but the settlement state PDA.
         (
-            vec![approve(solana_sdk::pubkey::Pubkey::new_unique())],
+            vec![approve(solana_sdk::pubkey::Pubkey::new_unique(), 1_000)],
             "WrongDelegate",
+        ),
+        // A delegation below the sell amount.
+        (vec![approve(state_pda(), 999)], "InsufficientAllowance"),
+        // A plain creation, which reverts once anyone creates the account.
+        (
+            vec![
+                spl_associated_token_account_interface::instruction::create_associated_token_account(
+                    &owner,
+                    &owner,
+                    &intent.sell.mint,
+                    &spl_token_interface::ID,
+                ),
+            ],
+            "InvalidTransaction",
         ),
         // An account creation for a mint the order does not trade.
         (
@@ -3618,12 +3648,12 @@ async fn create_order_checks_the_preparation_template() {
         ),
         // Steps out of template order.
         (
-            vec![approve(state_pda()), transfer(owner)],
+            vec![approve(state_pda(), 1_000), transfer(owner)],
             "InvalidTransaction",
         ),
         // A step twice.
         (
-            vec![approve(state_pda()), approve(state_pda())],
+            vec![approve(state_pda(), 1_000), approve(state_pda(), 1_000)],
             "InvalidTransaction",
         ),
     ] {

@@ -11,7 +11,13 @@ use {
     cow_solana_rpc::SolanaRPC,
     database::solana::OrderEventLabel,
     solana_sdk::{account::Account, pubkey::Pubkey, rent::Rent},
-    solana_token::{MintVerdict, MintVerdicts, receivable_or_creatable, sellable_token_account},
+    solana_token::{
+        MintVerdict,
+        MintVerdicts,
+        allowance,
+        receivable_or_creatable,
+        sellable_token_account,
+    },
     spl_token_interface::native_mint,
     sqlx::PgPool,
     std::{
@@ -607,8 +613,7 @@ fn funded_orders(
 fn funded_sell_balance(account: &Account, order: &Order, state_pda: &Pubkey) -> u64 {
     let [mint, owner] = [order.sell_token, order.owner].map(|key| Pubkey::new_from_array(key.0));
     sellable_token_account(account, &mint, &owner)
-        .filter(|state| Option::from(state.delegate) == Some(*state_pda))
-        .map_or(0, |state| state.amount.min(state.delegated_amount))
+        .map_or(0, |state| state.amount.min(allowance(&state, state_pda)))
 }
 
 /// Drop orders a prior fill left with a leg scaled down to zero: no solver

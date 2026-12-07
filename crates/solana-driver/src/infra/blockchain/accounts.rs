@@ -7,8 +7,7 @@
 use {
     cow_settlement_interface::token_program::TokenProgram,
     solana_sdk::{account::Account, pubkey::Pubkey, rent::Rent, sysvar},
-    solana_system_interface::program::ID as SYSTEM_PROGRAM_ID,
-    solana_token::ata_len,
+    solana_token::{ata_len, holds_only_lamports},
     spl_token_2022_interface::{
         extension::StateWithExtensions,
         state::{Account as TokenAccount, AccountState, Mint},
@@ -93,9 +92,7 @@ impl AccountsSnapshot {
             }
             // A pre-funded system account (lamports only, no data): the
             // idempotent create can allocate over it.
-            Some(account) if account.owner == SYSTEM_PROGRAM_ID && account.data.is_empty() => {
-                TokenAccountState::NeedsCreation
-            }
+            Some(account) if holds_only_lamports(account) => TokenAccountState::NeedsCreation,
             Some(account) => TokenAccountState::Unexpected {
                 owner: account.owner,
                 data_len: account.data.len(),
@@ -168,6 +165,7 @@ mod tests {
     use {
         super::*,
         solana_sdk::program_pack::Pack,
+        solana_system_interface::program::ID as SYSTEM_PROGRAM_ID,
         spl_token_2022_interface::extension::{
             BaseStateWithExtensionsMut,
             ExtensionType,
