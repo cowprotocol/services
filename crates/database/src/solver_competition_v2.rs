@@ -326,53 +326,54 @@ async fn save_trade_executions(
     Ok(())
 }
 
-/// Postgres caps the bind parameters of a single statement at `u16::MAX` and
-/// each `proposed_jit_orders` row binds 8 of them.
-const JIT_ORDERS_PER_STATEMENT: usize = u16::MAX as usize / 8;
-
 #[instrument(skip_all)]
 async fn save_jit_orders(
     ex: &mut PgTransaction<'_>,
     auction_id: AuctionId,
     solutions: &[Solution],
 ) -> Result<(), sqlx::Error> {
-    let mut orders = jit_order_candidates(solutions).peekable();
+    let mut solution_uids = Vec::new();
+    let mut order_uids = Vec::new();
+    let mut sell_tokens = Vec::new();
+    let mut buy_tokens = Vec::new();
+    let mut limit_sells = Vec::new();
+    let mut limit_buys = Vec::new();
+    let mut sides = Vec::new();
+    for solution in solutions {
+        for order in &solution.orders {
+            solution_uids.push(solution.uid);
+            order_uids.push(order.uid);
+            sell_tokens.push(order.sell_token);
+            buy_tokens.push(order.buy_token);
+            limit_sells.push(&order.limit_sell);
+            limit_buys.push(&order.limit_buy);
+            sides.push(order.side);
+        }
+    }
 
     // Order data is saved to `proposed_jit_orders` table only if the
     // order is not already in the `orders` table.
-    while orders.peek().is_some() {
-        let chunk = orders.by_ref().take(JIT_ORDERS_PER_STATEMENT);
-        let mut builder = QueryBuilder::new(
-            r#"INSERT INTO proposed_jit_orders
-            (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
-            SELECT * FROM ("#,
-        );
-
-        builder.push_values(chunk, |mut b, (solution_uid, order)| {
-            b.push_bind(auction_id)
-                .push_bind(solution_uid)
-                .push_bind(order.uid)
-                .push_bind(order.sell_token)
-                .push_bind(order.buy_token)
-                .push_bind(&order.limit_sell)
-                .push_bind(&order.limit_buy)
-                .push_bind(order.side);
-        });
-
-        builder.push(
-            r#") AS v (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
-            WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.uid = v.order_uid)
-            ON CONFLICT (auction_id, solution_uid, order_uid) DO NOTHING;"#,
-        );
-        builder.build().execute(ex.deref_mut()).await?;
-    }
+    const QUERY: &str = r#"
+        INSERT INTO proposed_jit_orders
+        (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
+        SELECT $1, v.*
+        FROM UNNEST($2::bigint[], $3::bytea[], $4::bytea[], $5::bytea[], $6::numeric[], $7::numeric[], $8::OrderKind[])
+            AS v (solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
+        WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.uid = v.order_uid)
+        ON CONFLICT (auction_id, solution_uid, order_uid) DO NOTHING
+    "#;
+    sqlx::query(QUERY)
+        .bind(auction_id)
+        .bind(solution_uids)
+        .bind(order_uids)
+        .bind(sell_tokens)
+        .bind(buy_tokens)
+        .bind(limit_sells)
+        .bind(limit_buys)
+        .bind(sides)
+        .execute(ex.deref_mut())
+        .await?;
     Ok(())
-}
-
-fn jit_order_candidates(solutions: &[Solution]) -> impl Iterator<Item = (i64, &Order)> + Send {
-    solutions
-        .iter()
-        .flat_map(|solution| std::iter::repeat(solution.uid).zip(&solution.orders))
 }
 
 #[derive(sqlx::FromRow)]
@@ -597,7 +598,9 @@ mod tests {
         let mut db = db.begin().await.unwrap();
         crate::clear_DANGER_(&mut db).await.unwrap();
 
-        let num_orders = JIT_ORDERS_PER_STATEMENT + 1;
+        // One more order than would fit into a single statement if each order
+        // bound its 8 values as separate parameters.
+        let num_orders = u16::MAX as usize / 8 + 1;
         let solution = Solution {
             orders: (0..num_orders as u64)
                 .map(|i| {
