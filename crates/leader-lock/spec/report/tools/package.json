@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "description": "Checks and PNG snapshots of traces.html. Run `npm install` here first.",
+  "type": "module",
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "jsdom": "^29.1.1"
+  }
+}

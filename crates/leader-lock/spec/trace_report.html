@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>/*TITLE*/</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface-1: #ffffff;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11, 11, 11, 0.10);
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --good: #0aac23;
+  --good-text: #006c10;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
+  --critical-wash: rgba(220, 60, 61, 0.12);
+  --select: rgba(37, 125, 224, 0.10);
+  --select-line: #257de0;
+  --hover: rgba(0, 0, 0, 0.035);
+  --changed: rgba(242, 166, 0, 0.22);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface-1: #191919;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255, 255, 255, 0.10);
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --series-3: #00a888;
+    --good-text: #53c556;
+    --critical-wash: rgba(220, 60, 61, 0.22);
+    --select: rgba(51, 140, 237, 0.18);
+    --select-line: #338ced;
+    --hover: rgba(255, 255, 255, 0.05);
+    --changed: rgba(210, 142, 5, 0.30);
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0b0b0b;
+  --surface-1: #191919;
+  --text-primary: #efefef;
+  --text-secondary: #9c9c9c;
+  --grid: #303030;
+  --axis: #474747;
+  --border: rgba(255, 255, 255, 0.10);
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --good-text: #53c556;
+  --critical-wash: rgba(220, 60, 61, 0.22);
+  --select: rgba(51, 140, 237, 0.18);
+  --select-line: #338ced;
+  --hover: rgba(255, 255, 255, 0.05);
+  --changed: rgba(210, 142, 5, 0.30);
+}
+html, body { margin: 0; }
+.viz-root {
+  background: var(--page);
+  color: var(--text-primary);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  min-height: 100vh;
+}
+main { max-width: 1500px; margin: 0 auto; padding: 24px 24px 64px; }
+h1 { font-size: 22px; margin: 0 0 6px; }
+h2 { font-size: 18px; margin: 0; }
+h3 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+p { margin: 6px 0; max-width: 980px; }
+.sub { color: var(--text-secondary); }
+nav { margin: 16px 0 8px; display: flex; flex-wrap: wrap; gap: 8px 16px; }
+nav a { color: var(--text-primary); }
+section.bug {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 18px 20px;
+  margin: 20px 0;
+}
+.head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 1px solid var(--border); border-radius: 999px;
+  padding: 1px 10px; font-size: 12px;
+}
+.chip .icon { font-weight: 700; }
+.chip.fixed .icon, .chip.ok .icon { color: var(--good); }
+.chip.open .icon { color: var(--critical); }
+.chip.config .icon { color: var(--serious); }
+.chart-block { margin-top: 22px; border-top: 1px solid var(--grid); padding-top: 14px; }
+.chart-block.bad h3::before { content: "✗ "; color: var(--critical); }
+.chart-block.good h3::before { content: "✓ "; color: var(--good); }
+.legend { display: flex; gap: 6px 18px; flex-wrap: wrap; color: var(--text-secondary); font-size: 12px; margin: 6px 0 8px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend svg { overflow: visible; }
+.st { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; align-items: start; }
+@media (max-width: 1250px) { .st { grid-template-columns: minmax(0, 1fr); } }
+.diagram { overflow-x: auto; }
+svg text { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; }
+svg .halo { paint-order: stroke; stroke: var(--surface-1); stroke-width: 4px; stroke-linejoin: round; }
+.row-hit { cursor: pointer; }
+.inspector {
+  position: sticky; top: 12px;
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 12px; font-size: 12px; background: var(--surface-1);
+  max-height: calc(100vh - 24px); overflow-y: auto;
+}
+.inspector .bar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.inspector .bar strong { font-size: 13px; }
+.inspector button {
+  font: inherit; border: 1px solid var(--border); background: var(--page);
+  color: var(--text-primary); border-radius: 6px; padding: 2px 9px; cursor: pointer;
+}
+.inspector .action { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.inspector table { border-collapse: collapse; width: 100%; margin: 2px 0 8px; }
+.inspector th { text-align: left; font-weight: 600; padding: 6px 0 2px; border-bottom: 1px solid var(--axis); }
+.inspector td { padding: 1px 6px 1px 0; vertical-align: top; }
+.inspector td:first-child { color: var(--text-secondary); white-space: nowrap; width: 1%; }
+.inspector td.val { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11.5px; word-break: break-word; }
+.inspector tr.changed td.val { background: var(--changed); }
+.inspector .old { color: var(--text-secondary); text-decoration: line-through; margin-right: 4px; }
+.inspector .sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.props { display: grid; grid-template-columns: 1fr 1fr; gap: 1px 10px; margin: 4px 0 6px; }
+.props .ok::before { content: "✓ "; color: var(--good); font-weight: 700; }
+.props .bad { color: var(--critical); font-weight: 600; }
+.props .bad::before { content: "✗ "; font-weight: 700; }
+.hint { color: var(--text-secondary); font-size: 11px; margin-left: auto; }
+.toggle { margin-left: auto; font: inherit; font-size: 12px; border: 1px solid var(--border);
+  background: var(--surface-1); color: var(--text-primary); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+code { font-size: 12.5px; }
+</style>
+</head>
+<body class="viz-root">
+<main>
+  <div class="head">
+    <h1 id="title"></h1>
+    <button class="toggle" id="theme" type="button">Light / dark</button>
+  </div>
+  <p class="sub" id="intro"></p>
+  <p class="sub">Each trace is a space-time diagram. There is one vertical line
+  for each instance and one for Postgres, and time goes down. Each row is one
+  step of the model, in order. A diagonal arrow is a message: it starts at the
+  step that sent it and ends at the step that received it. A message that the
+  network lost ends at a ✗. Click a row, or use the ← and → keys, to see the full
+  state after that step on the right. The values that the step changed have a
+  yellow background.</p>
+  <nav id="nav"></nav>
+  <div id="sections"></div>
+</main>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const SVGNS = "http://www.w3.org/2000/svg";
+const GUTTER = 78, LABEL_W = 230, SPAN = 250, HEAD = 40, LINE = 15, CHAR = 6.5;
+const ROW_MIN = 30, TIME_ROW = 26, BUG_H = 24, ACT_W = 10;
+
+function el(tag, attrs = {}, text) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function sv(tag, attrs = {}, text) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function wrap(text, width) {
+  const max = Math.max(8, Math.floor(width / CHAR));
+  const out = [];
+  let line = "";
+  for (const w of text.split(" ")) {
+    if (line && (line + " " + w).length > max) { out.push(line); line = w; }
+    else line = line ? line + " " + w : w;
+  }
+  if (line) out.push(line);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Space-time diagram
+// ---------------------------------------------------------------------------
+
+function laneColor(chart, who) {
+  const n = chart.instances.indexOf(who);
+  return n < 0 ? "var(--text-secondary)" : `var(--series-${n + 1})`;
+}
+
+function layout(chart) {
+  const xs = {};
+  chart.lanes.forEach((l, n) => { xs[l] = GUTTER + LABEL_W + n * SPAN; });
+  const last = chart.lanes[chart.lanes.length - 1];
+  const width = xs[last] + LABEL_W;
+  // where the labels of a lane go
+  const side = l => l === chart.lanes[0] ? "left" : l === last ? "right" : "mid";
+  const labelWidth = l => side(l) === "mid" ? SPAN - 34 : LABEL_W - 24;
+  let y = HEAD;
+  const rows = chart.rows.map(r => {
+    const lines = {};
+    for (const l of r.labels) {
+      lines[l.lane] = (lines[l.lane] || []).concat(wrap(l.text, labelWidth(l.lane)));
+    }
+    const n = Math.max(0, ...Object.values(lines).map(x => x.length));
+    const quiet = r.labels.length === 0 && r.bugs.length === 0 && r.dt > 0;
+    const h = quiet ? TIME_ROW : Math.max(ROW_MIN, n * LINE + 14) + r.bugs.length * BUG_H;
+    // a middle lane puts its notes on the side that has no arrow at this step
+    const busyRight = {};
+    for (const m of chart.messages) {
+      if (m.send !== r.k && m.recv !== r.k && m.lost !== r.k) continue;
+      for (const [a, b] of [[m.from, m.to], [m.to, m.from]]) {
+        if (chart.lanes.indexOf(b) > chart.lanes.indexOf(a)) busyRight[a] = true;
+      }
+    }
+    const row = { ...r, busyRight, y, h, mid: y + (quiet ? h / 2 : Math.min(h - r.bugs.length * BUG_H, ROW_MIN) / 2), lines, quiet };
+    y += h;
+    return row;
+  });
+  return { xs, side, width, height: y + 24, rows };
+}
+
+function drawDiagram(host, chart, ui) {
+  const L = layout(chart);
+  const { xs, rows } = L;
+  const bottom = L.height - 12;
+  const svg = sv("svg", { width: L.width, height: L.height, role: "img",
+    "aria-label": `${chart.caption}: space-time diagram. The state inspector has the same data as text.` });
+  const defs = sv("defs");
+  const marker = sv("marker", { id: `arrow-${ui.id}`, viewBox: "0 0 10 10", refX: 9, refY: 5,
+    markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" });
+  marker.appendChild(sv("path", { d: "M0,0 L10,5 L0,10 z", fill: "var(--text-secondary)" }));
+  defs.appendChild(marker);
+  svg.appendChild(defs);
+
+  const layer = () => { const g = sv("g"); svg.appendChild(g); return g; };
+  const bg = layer(), lifelines = layer(), bars = layer(), arrows = layer(), marks = layer(), text = layer(), hits = layer();
+
+  // header and lifelines
+  for (const l of chart.lanes) {
+    const x = xs[l];
+    const name = l === "PG" ? "Postgres" : `instance ${l}`;
+    if (l !== "PG") {
+      text.appendChild(sv("rect", { x: x - name.length * 3.6 - 18, y: 10, width: 12, height: 12, rx: 3,
+        fill: laneColor(chart, l) }));
+    }
+    text.appendChild(sv("text", { x: x + (l !== "PG" ? 4 : 0), y: 21, "text-anchor": "middle",
+      "font-weight": 600, fill: "var(--text-primary)" }, name));
+    lifelines.appendChild(sv("line", { x1: x, x2: x, y1: HEAD - 8, y2: bottom, stroke: "var(--axis)",
+      "stroke-width": 1 }));
+  }
+  text.appendChild(sv("text", { x: 4, y: 21, fill: "var(--text-secondary)" }, "step   t"));
+
+  const left = xs[chart.lanes[0]] - ACT_W, right = xs[chart.lanes[chart.lanes.length - 1]] + ACT_W;
+  rows.forEach((r, n) => {
+    const next = n + 1 < rows.length ? rows[n + 1].mid : bottom;
+    // two leaders at the same time
+    if (r.leaders.length > 1) {
+      bg.appendChild(sv("rect", { x: left, y: r.mid, width: right - left, height: next - r.mid,
+        fill: "var(--critical-wash)" }));
+    }
+    // a leader-only action in progress: from the check to the action
+    for (const i of r.acting) {
+      bars.appendChild(sv("rect", { x: xs[i] - ACT_W / 2 - 9, y: r.mid, width: 4, height: next - r.mid,
+        fill: "var(--text-primary)" }));
+    }
+    // leases and the lock: from this step to the next one
+    for (const i of r.leaders) {
+      bars.appendChild(sv("rect", { x: xs[i] - ACT_W / 2, y: r.mid, width: ACT_W, height: next - r.mid,
+        fill: laneColor(chart, i) }));
+    }
+    if (r.lock) {
+      bars.appendChild(sv("rect", { x: xs.PG - ACT_W / 2, y: r.mid, width: ACT_W, height: next - r.mid,
+        fill: laneColor(chart, r.lock.owner) }));
+    }
+    // gutter: step number and time
+    const prevT = n ? rows[n - 1].t : chart.start.t;
+    text.appendChild(sv("text", { x: 4, y: r.mid + 4, fill: "var(--text-secondary)" }, String(r.k)));
+    if (r.dt > 0) {
+      text.appendChild(sv("text", { x: 34, y: r.mid + 4, fill: "var(--text-primary)", "font-weight": 600 },
+        `+${r.dt} s`));
+      for (const l of chart.lanes) {   // time break on each lifeline
+        const x = xs[l];
+        marks.appendChild(sv("path", { d: `M${x - 7},${r.mid + 1} l14,-5 M${x - 7},${r.mid + 6} l14,-5`,
+          stroke: "var(--text-secondary)", "stroke-width": 1.5, fill: "none" }));
+      }
+    } else if (n === 0 || r.t !== prevT) {
+      text.appendChild(sv("text", { x: 34, y: r.mid + 4, fill: "var(--text-primary)" }, `t=${r.t}`));
+    }
+    if (r.dt > 0 && r.quiet) {
+      text.appendChild(sv("text", { x: xs[chart.lanes[0]] + 14, y: r.mid + 4, fill: "var(--text-secondary)" },
+        `${r.dt} s pass, t = ${r.t}`));
+    }
+    // labels of the events
+    for (const [lane, lines] of Object.entries(r.lines)) {
+      const x = xs[lane];
+      marks.appendChild(sv("circle", { cx: x, cy: r.mid, r: 4.5, fill: "var(--text-primary)",
+        stroke: "var(--surface-1)", "stroke-width": 2 }));
+      let side = L.side(lane);
+      if (side === "mid") side = r.busyRight[lane] ? "left" : "right";
+      const tx = side === "left" ? x - 14 : x + 14;
+      lines.forEach((line, j) => {
+        text.appendChild(sv("text", { x: tx, y: r.mid + 4 + j * LINE, class: "halo",
+          "text-anchor": side === "left" ? "end" : "start", fill: "var(--text-primary)" }, line));
+      });
+    }
+    // a step that breaks a property
+    r.bugs.forEach((b, j) => {
+      const y = r.y + r.h - (r.bugs.length - j) * BUG_H + 2;
+      bg.appendChild(sv("rect", { x: GUTTER - 4, y, width: L.width - GUTTER, height: BUG_H - 4, rx: 4,
+        fill: "var(--critical)" }));
+      text.appendChild(sv("text", { x: GUTTER + 6, y: y + 14, fill: "#ffffff", "font-weight": 600 },
+        `✗ ${b}`));
+    });
+    // click target for the whole row
+    const hit = sv("rect", { x: 0, y: r.y, width: L.width, height: r.h, fill: "transparent", class: "row-hit" });
+    hit.addEventListener("click", () => ui.select(r.k));
+    hit.addEventListener("pointerenter", () => hit.setAttribute("fill", "var(--hover)"));
+    hit.addEventListener("pointerleave", () => hit.setAttribute("fill", "transparent"));
+    hits.appendChild(hit);
+  });
+
+  // messages
+  const rowOf = k => rows[k - 1];
+  for (const m of chart.messages) {
+    const x1 = xs[m.from], y1 = rowOf(m.send).mid;
+    let x2 = xs[m.to], y2, end = "arrow";
+    if (m.recv) y2 = rowOf(m.recv).mid;
+    else if (m.lost) { y2 = rowOf(m.lost).mid; x2 = (x1 + x2) / 2; end = "lost"; }
+    else { y2 = bottom; x2 = x1 + (x2 - x1) * 0.8; end = "open"; }
+    const shrink = end === "arrow" ? ACT_W / 2 + 2 : 0;
+    const dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy);
+    const ex = x2 - dx / len * shrink, ey = y2 - dy / len * shrink;
+    const sx = x1 + dx / len * (ACT_W / 2 + 1), sy = y1 + dy / len * (ACT_W / 2 + 1);
+    const line = sv("line", { x1: sx, y1: sy, x2: ex, y2: ey, stroke: "var(--text-secondary)", "stroke-width": 1.5,
+      "stroke-dasharray": m.kind === "close" ? "5 4" : end === "open" ? "2 4" : "none" });
+    if (end === "arrow") line.setAttribute("marker-end", `url(#arrow-${ui.id})`);
+    arrows.appendChild(line);
+    if (end === "lost") {
+      marks.appendChild(sv("path", { d: `M${x2 - 6},${y2 - 6} l12,12 M${x2 + 6},${y2 - 6} l-12,12`,
+        stroke: "var(--critical)", "stroke-width": 2.5 }));
+      text.appendChild(sv("text", { x: x2 + 10, y: y2 + 4, class: "halo", fill: "var(--critical)",
+        "font-weight": 600 }, "lost"));
+    }
+    if (end === "open") {
+      text.appendChild(sv("text", { x: x2 + 6, y: y2 - 4, class: "halo", fill: "var(--text-secondary)" },
+        "not received"));
+    }
+    // the label sits on the middle of the arrow, along it
+    let angle = Math.atan2(ey - sy, ex - sx) * 180 / Math.PI;
+    if (angle > 90 || angle < -90) angle += 180;
+    const g = sv("g", { transform: `translate(${(sx + ex) / 2},${(sy + ey) / 2}) rotate(${angle})` });
+    g.appendChild(sv("text", { x: 0, y: -5, class: "halo", "font-size": 11, "text-anchor": "middle",
+      fill: "var(--text-secondary)" }, m.label));
+    text.appendChild(g);
+  }
+
+  // the selected step
+  const sel = sv("rect", { x: 0, y: 0, width: L.width, height: 0, fill: "var(--select)",
+    stroke: "var(--select-line)", "stroke-width": 1, rx: 3, "pointer-events": "none" });
+  bg.insertBefore(sel, bg.firstChild);
+  ui.highlight = k => {
+    const r = rows[k - 1];
+    if (!r) { sel.setAttribute("height", 0); return; }
+    sel.setAttribute("y", r.y + 1);
+    sel.setAttribute("height", r.h - 2);
+  };
+  ui.rowBox = k => rows[k - 1];
+  host.replaceChildren(svg);
+}
+
+// ---------------------------------------------------------------------------
+// State inspector
+// ---------------------------------------------------------------------------
+
+function drawInspector(host, chart, ui, k) {
+  const s = chart.states[k], p = chart.states[Math.max(k - 1, 0)];
+  const row = chart.rows[k - 1];
+  host.replaceChildren();
+  const bar = el("div", { class: "bar" });
+  const prev = el("button", { type: "button", "aria-label": "previous step" }, "←");
+  const next = el("button", { type: "button", "aria-label": "next step" }, "→");
+  prev.disabled = k === 0;
+  next.disabled = k === chart.states.length - 1;
+  prev.addEventListener("click", () => ui.select(k - 1));
+  next.addEventListener("click", () => ui.select(k + 1));
+  bar.append(prev, next, el("strong", {}, k === 0 ? "Initial state" : `Step ${k} of ${chart.states.length - 1}`),
+    el("span", { class: "hint" }, `t = ${s.t}`));
+  host.appendChild(bar);
+  host.appendChild(el("div", { class: "action" }, k === 0 ? "init" : row.action));
+  if (row && row.bugs.length) {
+    for (const b of row.bugs) host.appendChild(el("div", { class: "props" }, "")).appendChild(el("span", { class: "bad" }, b));
+  }
+
+  const props = el("div", { class: "props" });
+  s.props.forEach(([name, ok], n) => {
+    const was = p.props[n][1];
+    const span = el("span", { class: ok ? "ok" : "bad" }, name);
+    if (ok !== was) span.style.textDecoration = "underline";
+    props.appendChild(span);
+  });
+  host.appendChild(el("h3", { style: "margin-top:8px" }, "Properties after this step"));
+  host.appendChild(props);
+
+  s.groups.forEach((g, n) => {
+    const pg = p.groups[n];
+    const t = el("table");
+    const th = el("th", { colspan: 2 });
+    if (g.who && g.who !== "PG") {
+      const sw = el("span", { class: "sw" });
+      sw.style.background = laneColor(chart, g.who);
+      th.appendChild(sw);
+    }
+    th.append(g.name);
+    t.appendChild(el("tr")).appendChild(th);
+    const old = Object.fromEntries(pg.fields);
+    for (const [name, value] of g.fields) {
+      const changed = k > 0 && old[name] !== value;
+      const tr = el("tr", changed ? { class: "changed" } : {});
+      const td = el("td", { class: "val" });
+      if (changed) td.appendChild(el("span", { class: "old" }, old[name] === undefined ? "new" : old[name]));
+      td.append(value);
+      tr.append(el("td", {}, name), td);
+      t.appendChild(tr);
+    }
+    host.appendChild(t);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Page
+// ---------------------------------------------------------------------------
+
+function legend(chart, id) {
+  const d = el("div", { class: "legend" });
+  const item = (svgInner, label) => {
+    const s = el("span");
+    const icon = document.createElementNS(SVGNS, "svg");
+    icon.setAttribute("width", 26); icon.setAttribute("height", 14);
+    icon.innerHTML = svgInner;
+    s.append(icon, label);
+    d.appendChild(s);
+  };
+  for (const i of chart.instances) {
+    item(`<rect x="8" y="0" width="10" height="14" fill="${laneColor(chart, i)}"/>`, `${i} leads (is_leader() true)`);
+  }
+  item(`<rect x="8" y="0" width="10" height="14" fill="var(--text-secondary)"/>`, "on Postgres: the session that holds the lock, in the color of its owner");
+  item(`<rect x="11" y="0" width="4" height="14" fill="var(--text-primary)"/>`, "leader-only action in progress (from the is_leader() check to the action)");
+  item(`<line x1="0" y1="2" x2="24" y2="12" stroke="var(--text-secondary)" stroke-width="1.5"/>`, "message");
+  item(`<line x1="0" y1="2" x2="24" y2="12" stroke="var(--text-secondary)" stroke-width="1.5" stroke-dasharray="5 4"/>`, "close of a connection");
+  item(`<path d="M7,1 l12,12 M19,1 l-12,12" stroke="var(--critical)" stroke-width="2.5"/>`, "lost message");
+  item(`<path d="M6,9 l14,-5 M6,14 l14,-5" stroke="var(--text-secondary)" stroke-width="1.5" fill="none"/>`, "time passes");
+  item(`<rect x="0" y="0" width="26" height="14" fill="var(--critical-wash)"/>`, "two leaders");
+  item(`<rect x="0" y="1" width="26" height="12" rx="3" fill="var(--critical)"/>`, "property broken");
+  return d;
+}
+
+let active = null;
+document.getElementById("title").textContent = DATA.title;
+document.getElementById("intro").textContent = DATA.intro;
+const nav = document.getElementById("nav");
+const host = document.getElementById("sections");
+const CHIP = { ok: ["✓", "Correct"], fixed: ["✓", "Fixed"], open: ["✗", "Open"], config: ["!", "Config check"] };
+let chartId = 0;
+DATA.sections.forEach((s, n) => {
+  const id = `bug-${n + 1}`;
+  nav.appendChild(el("a", { href: `#${id}` }, `${n + 1}. ${s.title}`));
+  const sec = el("section", { class: "bug", id });
+  const head = el("div", { class: "head" });
+  const chip = el("span", { class: `chip ${s.status}` });
+  chip.append(el("span", { class: "icon" }, CHIP[s.status][0]), CHIP[s.status][1]);
+  head.append(el("h2", {}, `${n + 1}. ${s.title}`), chip);
+  sec.appendChild(head);
+  for (const p of s.summary) sec.appendChild(el("p", {}, p));
+  for (const c of s.charts) {
+    const ui = { id: chartId++ };
+    const block = el("div", { class: `chart-block ${c.bad ? "bad" : "good"}` });
+    block.appendChild(el("h3", {}, c.caption));
+    if (c.note) block.appendChild(el("p", { class: "sub" }, c.note));
+    block.appendChild(legend(c, ui.id));
+    const st = el("div", { class: "st" });
+    const diagram = el("div", { class: "diagram" });
+    const inspector = el("div", { class: "inspector", "aria-live": "polite" });
+    st.append(diagram, inspector);
+    block.appendChild(st);
+    sec.appendChild(block);
+    ui.select = k => {
+      k = Math.max(0, Math.min(k, c.states.length - 1));
+      ui.k = k;
+      active = ui;
+      ui.highlight(k);
+      drawInspector(inspector, c, ui, k);
+    };
+    drawDiagram(diagram, c, ui);
+    // start at the first step that breaks a property, or at the end
+    const first = c.rows.find(r => r.bugs.length);
+    ui.k = first ? first.k : c.rows.length;
+    ui.highlight(ui.k);
+    drawInspector(inspector, c, ui, ui.k);
+    block.addEventListener("pointerenter", () => { active = ui; });
+  }
+  host.appendChild(sec);
+});
+
+document.addEventListener("keydown", ev => {
+  if (!active || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  const step = { ArrowRight: 1, j: 1, ArrowLeft: -1, k: -1 }[ev.key];
+  if (!step) return;
+  ev.preventDefault();
+  active.select(active.k + step);
+});
+
+document.getElementById("theme").addEventListener("click", () => {
+  const root = document.documentElement;
+  const dark = root.dataset.theme
+    ? root.dataset.theme === "dark"
+    : window.matchMedia("(prefers-color-scheme: dark)").matches;
+  root.dataset.theme = dark ? "light" : "dark";
+});
+</script>
+</body>
+</html>

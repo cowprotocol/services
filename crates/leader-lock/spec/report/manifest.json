@@ -1,0 +1,77 @@
+{
+  "title": "Leader lock: traces of the Quint model",
+  "intro": "Each section shows a path of crates/leader-lock/spec/leader_lock.qnt. The charts marked ✗ end in a state that breaks a property. The charts marked ✓ follow the same path with the fixed lock.",
+  "sections": [
+    {
+      "title": "A correct handover",
+      "status": "ok",
+      "summary": [
+        "This is the reference. The leader a stops its pings. Its lease ends at t = 8. Postgres ends its silent session at t = 10 (idle_session_timeout), which frees the lock. b takes the lock at t = 11.",
+        "The 2 ticks between the end of the lease of a and the first lease of b are the margin for an action that a started before its lease ended."
+      ],
+      "charts": [
+        {"caption": "The silent leader loses the lock (silentLeaderLosesTheLockTest)", "trace": "traces/fixed_silentLeaderLosesTheLockTest.itf.json", "bad": false}
+      ]
+    },
+    {
+      "title": "An action after a failed ping",
+      "status": "fixed",
+      "summary": [
+        "The ping of a is lost. At t = 7, a checks is_leader() (true) and starts a leader-only action. Then the ping times out.",
+        "Before the fix, a closed the connection at once. Postgres freed the lock, and b took it, before the action of a occurred. After the fix, a keeps the failed connection open until its next beat, 2 ticks later. Thus b cannot lead until then, and the action of a occurs first."
+      ],
+      "charts": [
+        {"caption": "Before the fix (failedPingClosesTheConnectionTest)", "trace": "traces/pre_failedPingClosesTheConnectionTest.itf.json", "bad": true,
+         "note": "At t = 7, the order of the steps is: check, timeout, close, b takes the lock, the action of a."},
+        {"caption": "After the fix (failedPingKeepsTheLockForOneHeartbeatTest)", "trace": "traces/fixed_failedPingKeepsTheLockForOneHeartbeatTest.itf.json", "bad": false}
+      ]
+    },
+    {
+      "title": "A delta on a replaced auction",
+      "status": "fixed",
+      "summary": [
+        "a sends an auction, then loses the lock. b takes the lock and sends its own auction. Then b loses the lock and a takes it back, all between two update() calls of a.",
+        "Before the fix, update() saw a leader before and a leader now, so a sent a delta on its old auction. The drivers had the auction of b, so the delta was wrong. After the fix, the lease has a term. The term changed (1 to 2), so update() returns false once and a resets its delta state. The next update() sends a full auction."
+      ],
+      "charts": [
+        {"caption": "Before the fix (lockLostAndRetakenSendsAStaleDeltaTest)", "trace": "traces/pre_lockLostAndRetakenSendsAStaleDeltaTest.itf.json", "bad": true},
+        {"caption": "After the fix (lockLostAndRetakenEndsTheTermTest)", "trace": "traces/fixed_lockLostAndRetakenEndsTheTermTest.itf.json", "bad": false}
+      ]
+    },
+    {
+      "title": "The gauge after release",
+      "status": "fixed",
+      "summary": [
+        "The lease of a ends after its last update(), and then the run loop stops. Before the fix, release() set the gauge to 0 only if is_leader() was true, so the gauge stayed at 1. After the fix, release() also looks at the term of the last update()."
+      ],
+      "charts": [
+        {"caption": "Before the fix (releaseAfterLapseKeepsTheGaugeTest)", "trace": "traces/pre_releaseAfterLapseKeepsTheGaugeTest.itf.json", "bad": true},
+        {"caption": "After the fix (releaseAfterLapseClearsTheGaugeTest)", "trace": "traces/fixed_releaseAfterLapseClearsTheGaugeTest.itf.json", "bad": false}
+      ]
+    },
+    {
+      "title": "Postgres ends the session of the leader",
+      "status": "open",
+      "summary": [
+        "A restart, a failover or pg_terminate_backend ends the session of a. Postgres frees the lock at once, but a does not know it until its next ping fails. In that time, a and b both lead.",
+        "In the code this is about 2 s, and at most 8 s (LEADER_FOR). A full fix makes a new leader wait LEADER_FOR after it takes the lock, which makes each handover 8 s slower."
+      ],
+      "charts": [
+        {"caption": "Scripted (killedSessionGivesTwoLeadersTest)", "trace": "traces/fixed_killedSessionGivesTwoLeadersTest.itf.json", "bad": true,
+         "note": "The test continues after the overlap: the next ping of a fails, and a stops leading."},
+        {"caption": "Found by a random run (leader_lock_server_kills, seed 3)", "trace": "traces/random_server_kill.itf.json", "bad": true}
+      ]
+    },
+    {
+      "title": "A lease longer than the idle timeout",
+      "status": "config",
+      "summary": [
+        "This is a check of the timings, not a bug of the code. With LEADER_FOR = 11 and IDLE_TIMEOUT = 10, Postgres can end the session of a while its lease is still valid. The code uses LEADER_FOR = IDLE_TIMEOUT - HEARTBEAT (8 s of 10 s)."
+      ],
+      "charts": [
+        {"caption": "Found by a random run (leader_lock_long_lease, seed 6)", "trace": "traces/random_long_lease.itf.json", "bad": true,
+         "note": "The ping of a at t = 9 does not get to Postgres in time. Postgres ends the session at t = 14, but the lease of a is valid until t = 15."}
+      ]
+    }
+  ]
+}
