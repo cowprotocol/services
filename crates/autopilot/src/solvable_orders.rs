@@ -29,7 +29,15 @@ use {
         time::now_in_epoch_seconds,
     },
     price_estimation::{native::to_normalized_price, native_price_cache::NativePriceUpdater},
-    prometheus::{Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec},
+    prometheus::{
+        Histogram,
+        HistogramTimer,
+        HistogramVec,
+        IntCounter,
+        IntCounterVec,
+        IntGauge,
+        IntGaugeVec,
+    },
     shared::{fee_engine::auction_native_price, remaining_amounts},
     std::{
         collections::{BTreeMap, HashMap, HashSet},
@@ -57,7 +65,8 @@ pub struct Metrics {
     #[metric(
         labels("stage"),
         buckets(
-            0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0
+            0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+            3.5, 4.0, 5.0
         )
     )]
     auction_update_stage_time: HistogramVec,
@@ -76,6 +85,15 @@ pub struct Metrics {
 impl Metrics {
     fn get() -> &'static Self {
         Metrics::instance(observe::metrics::get_storage_registry()).unwrap()
+    }
+
+    /// Starts the timer of an auction update stage. The stage ends when the
+    /// timer drops.
+    fn stage_timer(stage: &str) -> HistogramTimer {
+        Metrics::get()
+            .auction_update_stage_time
+            .with_label_values(&[stage])
+            .start_timer()
     }
 
     #[instrument(skip_all)]
@@ -180,7 +198,9 @@ impl SolvableOrdersCache {
         let _timer = observe::metrics::metrics()
             .on_auction_overhead_start("autopilot", "update_solvabe_orders");
 
-        let db_solvable_orders = self.get_solvable_orders().await?;
+        let db_solvable_orders = self
+            .timed_future("get_solvable_orders", self.get_solvable_orders())
+            .await?;
         tracing::trace!("fetched solvable orders from db");
 
         let orders: Vec<&Order> = db_solvable_orders
@@ -192,16 +212,19 @@ impl SolvableOrdersCache {
         let mut invalid_order_uids = HashMap::new();
         let mut filtered_order_events: Vec<(OrderUid, OrderFilterReason)> = Vec::new();
 
-        let balance_filter_exempt_orders: HashSet<_> = orders
-            .iter()
-            .filter(|order| {
-                self.wrapper_cache.has_wrappers(
-                    &order.data.app_data,
-                    order.metadata.full_app_data.as_deref(),
-                )
-            })
-            .map(|order| order.metadata.uid)
-            .collect();
+        let balance_filter_exempt_orders: HashSet<_> = {
+            let _timer = Metrics::stage_timer("balance_filter_exemptions");
+            orders
+                .iter()
+                .filter(|order| {
+                    self.wrapper_cache.has_wrappers(
+                        &order.data.app_data,
+                        order.metadata.full_app_data.as_deref(),
+                    )
+                })
+                .map(|order| order.metadata.uid)
+                .collect()
+        };
 
         let (balances, orders, in_flight) = {
             let queries = orders
@@ -211,37 +234,41 @@ impl SolvableOrdersCache {
             tokio::join!(
                 self.fetch_balances(queries),
                 self.filter_invalid_orders(orders, &mut invalid_order_uids),
-                self.fetch_in_flight_orders(block),
+                self.timed_future("in_flight_orders", self.fetch_in_flight_orders(block)),
             )
         };
 
-        // Remove in-flight orders - already won a previous auction, being
-        // settled on-chain.
-        let (orders, removed) = filter_out_in_flight_orders(orders, &in_flight);
-        self.track_filtered_orders(InFlight, &removed);
-        filtered_order_events.extend(removed.into_iter().map(|uid| (uid, InFlight)));
-        // It's possible that some orders got marked as invalid due to missing
-        // balance or so, but the order is perfectly fine if it's
-        // in-flight
-        invalid_order_uids.retain(|uid, _| !in_flight.contains(uid));
+        let orders = {
+            let _timer = Metrics::stage_timer("order_filtering");
+            // Remove in-flight orders - already won a previous auction, being
+            // settled on-chain.
+            let (orders, removed) = filter_out_in_flight_orders(orders, &in_flight);
+            self.track_filtered_orders(InFlight, &removed);
+            filtered_order_events.extend(removed.into_iter().map(|uid| (uid, InFlight)));
+            // It's possible that some orders got marked as invalid due to
+            // missing balance or so, but the order is perfectly fine if it's
+            // in-flight
+            invalid_order_uids.retain(|uid, _| !in_flight.contains(uid));
 
-        let orders = if self.disable_order_balance_filter {
-            orders
-        } else {
-            let (orders, removed) = orders_with_balance(
-                orders,
-                &balances,
-                self.settlement_contract,
-                &balance_filter_exempt_orders,
-            );
-            self.track_filtered_orders(InsufficientBalance, &removed);
-            invalid_order_uids.extend(removed.into_iter().map(|uid| (uid, InsufficientBalance)));
+            if self.disable_order_balance_filter {
+                orders
+            } else {
+                let (orders, removed) = orders_with_balance(
+                    orders,
+                    &balances,
+                    self.settlement_contract,
+                    &balance_filter_exempt_orders,
+                );
+                self.track_filtered_orders(InsufficientBalance, &removed);
+                invalid_order_uids
+                    .extend(removed.into_iter().map(|uid| (uid, InsufficientBalance)));
 
-            let (orders, removed) = filter_dust_orders(orders, &balances);
-            self.track_filtered_orders(DustOrder, &removed);
-            filtered_order_events.extend(removed.into_iter().map(|uid| (uid, DustOrder)));
+                let (orders, removed) = filter_dust_orders(orders, &balances);
+                self.track_filtered_orders(DustOrder, &removed);
+                filtered_order_events.extend(removed.into_iter().map(|uid| (uid, DustOrder)));
 
-            orders
+                orders
+            }
         };
 
         // create auction
@@ -277,6 +304,7 @@ impl SolvableOrdersCache {
         Metrics::track_orders_in_final_auction(&orders);
 
         if store_events {
+            let _timer = Metrics::stage_timer("store_events");
             self.store_events_by_reason(invalid_order_uids, OrderEventLabel::Invalid);
             self.store_events_by_reason(filtered_order_events, OrderEventLabel::Filtered);
         }
@@ -305,6 +333,7 @@ impl SolvableOrdersCache {
             .map(|price| usd_reference_token.usd_native_price(price));
         let (orders, skipped): (Vec<_>, Vec<_>) =
             tracing::info_span!("assemble_orders").in_scope(|| {
+                let _timer = Metrics::stage_timer("assemble_orders");
                 // TODO: evaluate the fees of the orders in parallel; the fee
                 // engine takes about 4 µs per order on one thread.
                 orders
@@ -342,20 +371,25 @@ impl SolvableOrdersCache {
                     .unzip()
             });
         warn_skipped_rules(skipped.into_iter().flatten());
-        let auction = domain::RawAuctionData {
-            block,
-            orders,
-            prices: prices
-                .into_iter()
-                .map(|(key, value)| Price::try_new(value.into()).map(|price| (key.into(), price)))
-                .collect::<Result<_, _>>()?,
-            surplus_capturing_jit_order_owners,
-        };
+        {
+            let _timer = Metrics::stage_timer("update_cache");
+            let auction = domain::RawAuctionData {
+                block,
+                orders,
+                prices: prices
+                    .into_iter()
+                    .map(|(key, value)| {
+                        Price::try_new(value.into()).map(|price| (key.into(), price))
+                    })
+                    .collect::<Result<_, _>>()?,
+                surplus_capturing_jit_order_owners,
+            };
 
-        *self.cache.lock().await = Some(Inner {
-            auction,
-            solvable_orders: db_solvable_orders,
-        });
+            *self.cache.lock().await = Some(Inner {
+                auction,
+                solvable_orders: db_solvable_orders,
+            });
+        }
 
         tracing::debug!(%block, "updated current auction cache");
         Metrics::get()
