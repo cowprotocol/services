@@ -174,7 +174,7 @@ source .env.claude && PGPASSWORD="$COW_DB_PASSWORD" psql \
 ```
 but use MCP where possible.
 
-Databases: `mainnet`, `arbitrum-one`, `base`, `linea`, `polygon`, `xdai`, `sepolia`, `plasma`, `ink`, `bnb` etc.
+Databases: `mainnet`, `arbitrum-one`, `base`, `polygon`, `xdai`, `sepolia`, `plasma`, `ink`, `bnb` etc.
 
 ## RPC Node
 
