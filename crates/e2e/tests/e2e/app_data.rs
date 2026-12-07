@@ -184,6 +184,33 @@ async fn app_data(web3: Web3) {
         .await
         .unwrap_err();
     dbg!(err);
+
+    // Quoting with full app data stores it, so on-chain orders that only carry
+    // the hash can use it.
+    let quoted_app_data = r#"{"quoted":"only"}"#;
+    services
+        .submit_quote(&OrderQuoteRequest {
+            sell_token: *token_a.address(),
+            buy_token: *token_b.address(),
+            side: OrderQuoteSide::Sell {
+                sell_amount: SellAmount::AfterFee {
+                    value: 2u64.eth().try_into().unwrap(),
+                },
+            },
+            app_data: OrderCreationAppData::Full {
+                full: quoted_app_data.to_string(),
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        services
+            .get_app_data(AppDataHash(hash_full_app_data(quoted_app_data.as_bytes())))
+            .await
+            .unwrap(),
+        quoted_app_data
+    );
 }
 
 /// Tests that orders can be placed with an app data JSON containing
