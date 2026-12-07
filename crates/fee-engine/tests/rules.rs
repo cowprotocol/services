@@ -4,7 +4,6 @@ use {
     alloy_primitives::{Address, U256, address},
     chrono::{TimeZone, Utc},
     fee_engine::{
-        AppData,
         Evaluation,
         Fee,
         FeeFactor,
@@ -102,7 +101,6 @@ fn reports_the_matching_rules_per_order() {
     let before_launch = rules.evaluator(Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap());
     let (rule, fees) = matched(before_launch.evaluate(OrderView {
         order: &order(user, USDC, USDT),
-        app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
@@ -122,7 +120,6 @@ fn reports_the_matching_rules_per_order() {
     let after_launch = rules.evaluator(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
     let (rule, fees) = matched(after_launch.evaluate(OrderView {
         order: &order(user, USDC, USDT),
-        app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
@@ -138,7 +135,6 @@ fn reports_the_matching_rules_per_order() {
 
     let (rule, fees) = matched(after_launch.evaluate(OrderView {
         order: &order(user, WETH, USDT),
-        app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
@@ -155,7 +151,6 @@ fn reports_the_matching_rules_per_order() {
 
     let (rule, fees) = matched(after_launch.evaluate(OrderView {
         order: &order(MAKER, USDC, USDT),
-        app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
@@ -177,7 +172,6 @@ fn no_matching_rule_means_no_fee() {
         evaluator
             .evaluate(OrderView {
                 order: &Order::default(),
-                app_data: &AppData::default(),
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: false,
@@ -209,7 +203,6 @@ fn rule_matches_the_integrator_of_the_order() {
         order.metadata.integrator = integrator.map(str::to_owned);
         let evaluation = evaluator.evaluate(OrderView {
             order: &order,
-            app_data: &AppData::default(),
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,

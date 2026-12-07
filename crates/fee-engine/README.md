@@ -104,8 +104,8 @@ when = 'order.owner in jit_makers'
 fee  = 'no_fee()'
 
 [[rule]]
-name = "Trust Wallet"
-when = 'order.appData.?appCode.orValue("").lowerAscii() == "trust wallet"'
+name = "Acme Wallet"
+when = 'order.?integrator.orValue("").lowerAscii() == "acme wallet"'
 fee  = 'no_fee()'
 
 [[rule]]
@@ -188,12 +188,12 @@ fee: volume(math.greatest(1.0, math.least(10.0, order.sellAmount / 1e20)))
 `format` and the rest of the
 [strings extension](https://github.com/google/cel-spec/blob/master/doc/extensions/strings.md).
 `lowerAscii` makes a pasted checksummed address compare equal to the
-lowercase view, and makes an `appCode` comparison case-insensitive: `==` is
-not, and the view keeps the code as the wallet wrote it.
+lowercase view, and makes an `integrator` comparison case-insensitive: `==`
+is not, and the view keeps the integrator as the request sent it.
 
 ```
 when: order.sellToken == "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48".lowerAscii()
-when: order.appData.?appCode.orValue("").lowerAscii() == "trust wallet"
+when: order.?integrator.orValue("").lowerAscii() == "acme wallet"
 ```
 
 ### Lists
@@ -229,9 +229,8 @@ order.
 
 ### `order`
 
-The fields of the API order that a fee can depend on, under the API names
-except for the app data (see `order.appData`), built field by field in
-`order_view/mod.rs`. Amounts are doubles, whole numbers
+The fields of the API order that a fee can depend on, under the API names,
+built field by field in `order_view.rs`. Amounts are doubles, whole numbers
 (`validTo`, `validFrom`, `ethflowData.userValidTo`) are `uint`s and hex is
 lowercase. An order with every field set looks like this (hashes shortened):
 
@@ -249,12 +248,6 @@ lowercase. An order with every field set looks like this (hashes shortened):
   "signingScheme": "eip712",
   "validTo": 1793284991,
   "validFrom": 1793281391,
-  "appData": {
-    "appCode": "CoW Swap",
-    "metadata": {
-      "flashloan": true
-    }
-  },
   "fastPath": false,
   "waitForCow": true,
   "integrator": "Acme Wallet",
@@ -306,8 +299,7 @@ not return it. It is absent when the request had no header, and on every
 onchain order: read it with `.?` or guard it with `has`. Any client can send
 any value, so a rule must not give a lower fee on this field alone. A quote
 request has no integrator, so a rule that reads it does not show in the quote.
-It is free text, as `appCode` is: compare it through `lowerAscii()` when the
-case can vary.
+It is free text: compare it through `lowerAscii()` when the case can vary.
 
 ```
 when: has(order.integrator) && order.integrator.lowerAscii() == "acme wallet"
@@ -349,35 +341,11 @@ A hex literal compares equal to the view only in lowercase: write it so, or
 call `lowerAscii()` on it. Addresses belong in lists, where case does not
 matter.
 
-### `order.appData`
-
-`OrderView::app_data`: the app data a fee can depend on, which the host
-copies from the protocol's parsed document, plus its `appCode`. The engine
-reads no app-data text. In the order the API returns, `appData` is the hash
-and `fullAppData` is the document as text; the view has the parsed document
-as `appData`, and no hash.
-
-The order above shows every field: the `appCode`, and `metadata.flashloan`
-as `true` when the document asks for a flashloan. No other key of the
-document is here, hooks, wrappers and partner fees included (see `partner_fees` under
-Outcome). The host passes `AppData::default()` and no partner fees when the
-order has no document or the protocol cannot parse it. `appData` and
-`appData.metadata` are always present; every field under them is optional,
-so reach it with `.?` or guard it with `has`.
-
-`metadata.enableFastPath`, `metadata.enableWaitForCow` and
-`metadata.validFrom` are not here: read `order.fastPath`, `order.waitForCow`
-and `order.validFrom`, which hold the values in effect.
-
-`appCode` is free text in the case the wallet chose, and the same wallet
-does not always choose the same. Compare it through `lowerAscii()` against
-a lowercase literal; a plain `==` against a mixed-case literal matches only
-that spelling.
-
-```
-when: order.appData.?appCode.orValue("").lowerAscii() == "cow swap"
-when: has(order.appData.metadata.flashloan)
-```
+The app data is not in the view (`appData`, `fullAppData`). The host parses
+the document only for the partner fees (see `partner_fees` under Outcome),
+and passes none when the order has no document or the protocol cannot parse
+it. The execution modes and `validFrom` of the app data are in `order.fastPath`,
+`order.waitForCow` and `order.validFrom`, which hold the values in effect.
 
 ## Outcome
 

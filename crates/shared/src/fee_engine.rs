@@ -1,5 +1,5 @@
-//! The rules of `[fee-engine]` and an order's app data as the input of the fee
-//! engine, for the services that host it, and the orderbook's volume fees.
+//! The rules of `[fee-engine]` and an order's partner fees as the input of the
+//! fee engine, for the services that host it, and the orderbook's volume fees.
 
 use {
     crate::{
@@ -53,14 +53,6 @@ pub fn load_host_rules(
     let names: Vec<_> = rules.rules().iter().map(|rule| rule.name()).collect();
     tracing::info!(rules = ?names, "fee engine rules loaded");
     Ok(rules)
-}
-
-/// The app data of an order as the rules see it.
-pub fn app_data(protocol: &ProtocolAppData, app_code: Option<String>) -> fee_engine::AppData {
-    fee_engine::AppData {
-        app_code,
-        flashloan: protocol.flashloan.is_some(),
-    }
 }
 
 /// The token of `usd-reference-token`, e.g. USDC: its native price gives the
@@ -188,8 +180,6 @@ impl FeeEngineVolumeFees {
         &self,
         order: &Order,
         quote: &Quote,
-        app_data: &ValidatedAppData,
-        app_code: Option<String>,
         partner_fees: &[PartnerFee],
         in_market: bool,
     ) -> Evaluation<'_> {
@@ -198,7 +188,6 @@ impl FeeEngineVolumeFees {
             .evaluator(Utc::now())
             .evaluate(fee_engine::OrderView {
                 order,
-                app_data: &self::app_data(&app_data.protocol, app_code),
                 partner_fees,
                 in_market,
                 canonical_batches: self.canonical_batches,
@@ -216,16 +205,9 @@ impl FeeEngineVolumeFees {
     /// The protocol volume fee a quote gets; `order` is the one that `quote`
     /// describes, before the fee. A quote shows one volume fee: the first of
     /// the rule that matched.
-    pub fn quote_volume_fee(
-        &self,
-        order: &Order,
-        quote: &Quote,
-        app_data: &ValidatedAppData,
-        app_code: Option<&str>,
-    ) -> Option<FeeFactor> {
+    pub fn quote_volume_fee(&self, order: &Order, quote: &Quote) -> Option<FeeFactor> {
         // The quote leaves partner fees out and sets the market price.
-        let app_code = app_code.map(str::to_owned);
-        let evaluation = self.evaluate(order, quote, app_data, app_code, &[], true);
+        let evaluation = self.evaluate(order, quote, &[], true);
         protocol_volume_fees(&evaluation).first().copied()
     }
 
@@ -251,10 +233,7 @@ impl FeeEngineVolumeFees {
             order.data.kind,
         );
         let partner_fees = fast_path_partner_fees(&app_data.protocol);
-        // Placement reads the app code nowhere else, so this parse is its only
-        // one.
-        let app_code = ::app_data::app_code(app_data.document.as_bytes());
-        let evaluation = self.evaluate(order, quote, app_data, app_code, &partner_fees, in_market);
+        let evaluation = self.evaluate(order, quote, &partner_fees, in_market);
         let mut fees = protocol_volume_fees(&evaluation);
         fees.extend(volume_factors(&evaluation.partner_fees));
         fees
@@ -393,9 +372,7 @@ fee = "volume(2)"
     #[test]
     fn the_first_rule_that_matches_decides_the_quote_volume_fee() {
         let engine = engine(None);
-        let fee = |sell, buy| {
-            engine.quote_volume_fee(&order(sell, buy), &quote(), &validated("{}"), None)
-        };
+        let fee = |sell, buy| engine.quote_volume_fee(&order(sell, buy), &quote());
         let bucket = Some(factor(0.00003));
         assert_eq!(fee(USDC, USDT), bucket);
         assert_eq!(fee(WETH, STETH), bucket);
@@ -410,9 +387,8 @@ fee = "volume(2)"
     #[test]
     fn a_zero_volume_fee_is_a_quote_volume_fee() {
         // It shows as `protocolFeeBps: "0"`; `no_fee()` shows none.
-        let fee = |engine: FeeEngineVolumeFees| {
-            engine.quote_volume_fee(&order(USDC, USDT), &quote(), &validated("{}"), None)
-        };
+        let fee =
+            |engine: FeeEngineVolumeFees| engine.quote_volume_fee(&order(USDC, USDT), &quote());
         assert_eq!(fee(engine_charging("volume(0)")), Some(factor(0.)));
         assert_eq!(fee(engine_charging("no_fee()")), None);
     }
@@ -421,7 +397,7 @@ fee = "volume(2)"
     fn quote_shows_the_first_volume_fee_of_the_match() {
         let engine = engine_charging("[surplus(50, 98), volume(10), volume(20)]");
         assert_eq!(
-            engine.quote_volume_fee(&order(USDC, WETH), &quote(), &validated("{}"), None),
+            engine.quote_volume_fee(&order(USDC, WETH), &quote()),
             Some(factor(0.001))
         );
     }
@@ -441,12 +417,7 @@ when = "true"
 fee = "volume(2)"
 "#;
         assert_eq!(
-            engine_with(rules, None).quote_volume_fee(
-                &order(USDC, WETH),
-                &quote(),
-                &validated("{}"),
-                None
-            ),
+            engine_with(rules, None).quote_volume_fee(&order(USDC, WETH), &quote()),
             Some(factor(0.0002))
         );
     }
@@ -455,10 +426,7 @@ fee = "volume(2)"
     fn no_rules_charge_no_volume_fee() {
         let engine = engine_with("", None);
         let (order, app_data) = (order(USDC, WETH), validated(VOLUME_PARTNER_FEES));
-        assert_eq!(
-            engine.quote_volume_fee(&order, &quote(), &app_data, None),
-            None
-        );
+        assert_eq!(engine.quote_volume_fee(&order, &quote()), None);
         assert_eq!(
             engine.fast_path_volume_fees(&order, &quote(), &app_data),
             []
@@ -541,7 +509,7 @@ specific-to = ["gnosis"]
         let fee = |chain| {
             FeeEngineVolumeFees::new(&config, USDC_REFERENCE, chain, WETH, false)
                 .unwrap()
-                .quote_volume_fee(&order(USDC, WETH), &quote(), &validated("{}"), None)
+                .quote_volume_fee(&order(USDC, WETH), &quote())
         };
         assert_eq!(fee(Chain::Gnosis), Some(factor(0.0001)));
         assert_eq!(fee(Chain::Mainnet), None);
@@ -576,24 +544,11 @@ fee = "[surplus(50, 98), volume(2)]"
                 canonical_batches,
             )
             .unwrap()
-            .quote_volume_fee(&order, &quote(), &validated("{}"), None)
+            .quote_volume_fee(&order, &quote())
         };
         assert_eq!(fee(true, true), None);
         assert_eq!(fee(true, false), Some(factor(0.0002)));
         assert_eq!(fee(false, true), Some(factor(0.0002)));
-    }
-
-    #[test]
-    fn quotes_leave_partner_fees_out() {
-        assert_eq!(
-            engine(Some(100)).quote_volume_fee(
-                &order(USDC, WETH),
-                &quote(),
-                &validated(VOLUME_PARTNER_FEES),
-                None
-            ),
-            Some(factor(0.0002))
-        );
     }
 
     #[test]
@@ -668,7 +623,7 @@ fee = "volume(1)"
             let mut order = order(USDC, WETH);
             order.data.sell_amount = U256::from(usdc * 1_000_000);
             (
-                engine.quote_volume_fee(&order, quote, &app_data, None),
+                engine.quote_volume_fee(&order, quote),
                 // A fast-path order reads the prices of its quote.
                 engine.fast_path_volume_fees(&order, quote, &app_data),
             )

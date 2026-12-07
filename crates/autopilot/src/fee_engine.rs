@@ -67,25 +67,18 @@ impl FeeEngineFees {
         native_prices: NativePrices,
         now: DateTime<Utc>,
     ) -> Evaluation<'_> {
-        // TODO: keep the parsed documents by their hash; the parse is about
-        // 1 µs per order, a quarter of the evaluation.
+        // TODO: keep the partner fees by the hash of their document, so that
+        // each document is parsed once.
         // An order without a document that parses has no partner fee.
-        let (app_data, partner_fees) = order
+        let partner_fees = order
             .metadata
             .full_app_data
             .as_deref()
-            .and_then(|document| {
-                let protocol = app_data::parse(document.as_bytes()).ok()?;
-                let app_code = app_data::app_code(document.as_bytes());
-                Some((
-                    shared::fee_engine::app_data(&protocol, app_code),
-                    shared::fee_engine::partner_fees(&protocol),
-                ))
-            })
+            .and_then(|document| app_data::parse(document.as_bytes()).ok())
+            .map(|protocol| shared::fee_engine::partner_fees(&protocol))
             .unwrap_or_default();
         let evaluation = self.rules.evaluator(now).evaluate(fee_engine::OrderView {
             order,
-            app_data: &app_data,
             partner_fees: &partner_fees,
             in_market,
             canonical_batches: self.canonical_batches,

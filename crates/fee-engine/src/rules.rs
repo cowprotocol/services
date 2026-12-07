@@ -2,7 +2,6 @@
 
 use {
     crate::{
-        AppData,
         Evaluator,
         Fee,
         FeeFactor,
@@ -374,7 +373,6 @@ impl RuleSet {
         let mut errors: Vec<_> = evaluator
             .evaluate_all_expressions(OrderView {
                 order: &full_sample_order(now),
-                app_data: &sample_app_data(),
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: true,
@@ -386,7 +384,6 @@ impl RuleSet {
         let on_bare: Vec<_> = evaluator
             .evaluate(OrderView {
                 order: &bare_sample_order(now),
-                app_data: &AppData::default(),
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: false,
@@ -474,14 +471,6 @@ pub(crate) fn sample_native_prices() -> NativePrices {
     }
 }
 
-/// App data with every field set, for the full sample order.
-pub(crate) fn sample_app_data() -> AppData {
-    AppData {
-        app_code: Some("sample".to_owned()),
-        flashloan: true,
-    }
-}
-
 /// Each list as a CEL map of its members to `true`, hex members lowercased
 /// like the order view's. `in`, e.g. `order.sellToken in stablecoins`, is
 /// then a key lookup; it would scan a CEL list.
@@ -555,7 +544,6 @@ mod tests {
         .unwrap();
         let evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
             order: &Order::default(),
-            app_data: &AppData::default(),
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
@@ -594,7 +582,6 @@ mod tests {
 
         let evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
             order: &Order::default(),
-            app_data: &AppData::default(),
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
@@ -684,11 +671,6 @@ mod tests {
                 "no_fee()",
             ),
             rule("Fast path", "order.fastPath", "no_fee()"),
-            rule(
-                "App code",
-                "order.appData.?appCode.orValue('') == 'sample'",
-                "no_fee()",
-            ),
             rule(
                 "Ratio",
                 "order.?ethflowData.optMap(e, e.userValidTo + 1u).orValue(0u) > 0u",
@@ -785,7 +767,11 @@ mod tests {
                 "no_fee()",
             ),
             rule("Misspelt", "order.sellAmout > 0", "volume(1)"),
-            rule("App code", "order.appData.appCode == 'sample'", "no_fee()"),
+            rule(
+                "Unguarded integrator",
+                "order.integrator == 'sample'",
+                "no_fee()",
+            ),
             rule("Unguarded volume", "order.volume > 0.0", "no_fee()"),
         ])
         .unwrap_err();
@@ -799,7 +785,7 @@ mod tests {
                 ("Misspelt", Field::When, Sample::Full),
                 ("Unguarded", Field::When, Sample::Bare),
                 ("Last field only", Field::When, Sample::Bare),
-                ("App code", Field::When, Sample::Bare),
+                ("Unguarded integrator", Field::When, Sample::Bare),
                 ("Unguarded volume", Field::When, Sample::Bare),
             ]
         );

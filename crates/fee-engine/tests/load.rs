@@ -5,7 +5,6 @@ use {
     chain::Chain,
     chrono::Utc,
     fee_engine::{
-        AppData,
         CompileError,
         Fee,
         FeeFactor,
@@ -72,7 +71,6 @@ fn mainnet_sample_lists_reach_the_rules() {
 
     let evaluation = evaluator.evaluate(OrderView {
         order: &order(USDC, USDT),
-        app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
@@ -90,7 +88,6 @@ fn mainnet_sample_lists_reach_the_rules() {
     quoted.metadata.quote = Some(Default::default());
     let evaluation = evaluator.evaluate(OrderView {
         order: &quoted,
-        app_data: &AppData::default(),
         partner_fees: &[],
         in_market: true,
         canonical_batches: false,
@@ -104,7 +101,6 @@ fn mainnet_sample_lists_reach_the_rules() {
 
     let evaluation = evaluator.evaluate(OrderView {
         order: &order(WETH, USDC),
-        app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
@@ -123,7 +119,6 @@ fn mainnet_sample_waives_only_the_volume_fee_of_wait_for_cow_orders_in_canonical
         order.metadata.wait_for_cow = wait_for_cow;
         let evaluation = evaluator.evaluate(OrderView {
             order: &order,
-            app_data: &AppData::default(),
             partner_fees: &[],
             in_market: false,
             canonical_batches,
@@ -166,7 +161,6 @@ fn partner_fee_under(source: &str) -> Vec<Fee> {
         .evaluator(Utc::now())
         .evaluate(OrderView {
             order: &order(WETH, USDC),
-            app_data: &AppData::default(),
             partner_fees: &[PartnerFee::Volume { bps: 200 }],
             in_market: false,
             canonical_batches: false,
@@ -247,7 +241,6 @@ fn a_host_list_reaches_the_rules_and_may_not_be_defined() {
     let (rules, _) = load_rules_toml(tables.clone(), Chain::Mainnet).unwrap();
     let evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
         order: &order(USDC, USDT),
-        app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,

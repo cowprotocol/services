@@ -1,10 +1,6 @@
 //! The order as a rule sees it.
 
-mod app_data;
-
-pub use app_data::AppData;
 use {
-    self::app_data::app_data_view,
     cel::common::{
         types::{
             CelBool,
@@ -29,8 +25,6 @@ use {
 #[derive(Debug, Clone, Copy)]
 pub struct OrderView<'a> {
     pub order: &'a model::order::Order,
-    /// The order's app data, which the host copies from the parsed document.
-    pub app_data: &'a AppData,
     /// The partner fees of the app data. Rules do not see them; the engine
     /// caps them and returns them apart (`Evaluation::partner_fees`).
     pub partner_fees: &'a [crate::PartnerFee],
@@ -62,7 +56,6 @@ pub struct NativePrices {
 pub(crate) fn order_view(
     OrderView {
         order,
-        app_data,
         in_market,
         canonical_batches,
         native_prices,
@@ -83,7 +76,6 @@ pub(crate) fn order_view(
         ("signingScheme", serialized(order.signature.scheme())),
         ("validTo", serialized(data.valid_to)),
         ("validFrom", serialized(meta.valid_from)),
-        ("appData", Some(app_data_view(app_data))),
         ("fastPath", serialized(meta.fast_path)),
         (
             "waitForCow",
@@ -252,7 +244,6 @@ mod tests {
         };
         let view = order_view(OrderView {
             order: &order,
-            app_data: &AppData::default(),
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
@@ -283,7 +274,6 @@ mod tests {
             };
             order_view(OrderView {
                 order: &order,
-                app_data: &AppData::default(),
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches,
@@ -359,14 +349,12 @@ mod tests {
 
     /// Every view field is the API field of the same name, so a rule author
     /// can read the API docs. The API lacks `inMarket`, `volume` and
-    /// `integrator`, its `appData` is the hash, not the document, and its
-    /// `waitForCow` ignores canonical batches.
+    /// `integrator`, and its `waitForCow` ignores canonical batches.
     #[test]
     fn view_matches_the_api_json() {
         let order = fully_set_order();
         let mut view = order_view(OrderView {
             order: &order,
-            app_data: &crate::rules::sample_app_data(),
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
@@ -374,7 +362,6 @@ mod tests {
         });
         let fields = view.as_object_mut().unwrap();
         fields.remove("inMarket");
-        fields.remove("appData");
         fields.remove("volume");
         fields.remove("integrator");
         assert_matches_api(&view, &serde_json::to_value(&order).unwrap(), "");
@@ -403,7 +390,6 @@ mod tests {
     fn view_holds_only_rule_fields() {
         let view = order_view(OrderView {
             order: &fully_set_order(),
-            app_data: &crate::rules::sample_app_data(),
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
@@ -431,7 +417,6 @@ mod tests {
                 "signingScheme",
                 "validTo",
                 "validFrom",
-                "appData",
                 "fastPath",
                 "waitForCow",
                 "integrator",
@@ -453,7 +438,6 @@ mod tests {
         let view = |order| {
             order_view(OrderView {
                 order,
-                app_data: &crate::rules::sample_app_data(),
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: false,
@@ -477,7 +461,6 @@ mod tests {
         };
         let view = order_view(OrderView {
             order: &order,
-            app_data: &AppData::default(),
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
@@ -491,7 +474,6 @@ mod tests {
     fn cel_value_is_typed_like_the_serialized_view() {
         let view = order_view(OrderView {
             order: &crate::rules::full_sample_order(chrono::Utc::now()),
-            app_data: &crate::rules::sample_app_data(),
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
@@ -508,13 +490,12 @@ mod tests {
     /// The README's sample order has every field of the view, no more.
     #[test]
     fn readme_sample_has_every_field() {
-        let readme = include_str!("../../README.md");
+        let readme = include_str!("../README.md");
         let section = &readme[readme.find("### `order`").unwrap()..];
         let sample = section.split("```json\n").nth(1).unwrap();
         let sample: Value = serde_json::from_str(sample.split("```").next().unwrap()).unwrap();
         let view = order_view(OrderView {
             order: &fully_set_order(),
-            app_data: &crate::rules::sample_app_data(),
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
@@ -538,7 +519,6 @@ mod tests {
             };
             order_view(OrderView {
                 order: &order,
-                app_data: &AppData::default(),
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: false,

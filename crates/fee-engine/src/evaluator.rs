@@ -165,7 +165,6 @@ mod tests {
     use {
         super::*,
         crate::{
-            AppData,
             FeeFactor,
             PartnerFee,
             rules::{PartnerFees, RuleDefinition, RuleSetDefinition},
@@ -244,11 +243,10 @@ mod tests {
         }
     }
 
-    /// `order` evaluated with no app data and no partner fees.
+    /// `order` evaluated with no partner fees.
     fn evaluate<'r>(evaluator: &Evaluator<'r>, order: &Order, in_market: bool) -> Evaluation<'r> {
         evaluator.evaluate(OrderView {
             order,
-            app_data: &AppData::default(),
             partner_fees: &[],
             in_market,
             canonical_batches: false,
@@ -494,36 +492,6 @@ mod tests {
     }
 
     #[test]
-    fn rules_read_the_app_data() {
-        let rules = rule_set(vec![rule(
-            "CoW Swap",
-            r#"has(order.appData.appCode) && order.appData.appCode == "CoW Swap""#,
-            "volume(1)",
-        )]);
-        let evaluator = rules.evaluator(after_launch());
-
-        let order = order(WETH, USDT);
-        let evaluation = evaluate(&evaluator, &order, false);
-        assert!(evaluation.matched.is_empty());
-        assert!(evaluation.skipped.is_empty());
-
-        let app_data = AppData {
-            app_code: Some("CoW Swap".to_owned()),
-            ..Default::default()
-        };
-        let evaluation = evaluator.evaluate(OrderView {
-            order: &order,
-            app_data: &app_data,
-            partner_fees: &[],
-            in_market: false,
-            canonical_batches: false,
-            native_prices: Default::default(),
-        });
-        assert!(evaluation.skipped.is_empty());
-        assert_eq!(names(&evaluation), ["CoW Swap"]);
-    }
-
-    #[test]
     fn partner_fees_apply_when_no_rule_matches() {
         let order = order(WETH, USDT);
         let evaluate = |partner_fees| {
@@ -535,7 +503,6 @@ mod tests {
             .unwrap();
             let evaluation = rules.evaluator(after_launch()).evaluate(OrderView {
                 order: &order,
-                app_data: &AppData::default(),
                 partner_fees: &[PartnerFee::Volume { bps: 60 }],
                 in_market: false,
                 canonical_batches: false,
