@@ -474,7 +474,7 @@ impl Solver {
                 return Ok(Default::default());
             }
         };
-        let mut req = self
+        let req = self
             .client
             .post(url.clone())
             .body(body)
@@ -486,10 +486,6 @@ impl Solver {
             // post-processing but in that case enforcing the `solver_timeout` here would
             // produce the same result (no solution).
             .timeout(driver_timeout);
-
-        if let Some(id) = observe::tracing::distributed::request_id::from_current_span() {
-            req = req.header("X-REQUEST-ID", id);
-        }
         super::observe::sending_solve_request(
             self.config.name.as_str(),
             solver_timeout,
@@ -587,10 +583,7 @@ impl Solver {
             serde_json::to_string(&dto::notification::new(auction_id, solution_id, kind)).unwrap();
         let url = shared::url::join(&self.config.endpoint, "notify");
         super::observe::solver_request(&url, &body);
-        let mut req = self.client.post(url).body(body).headers(tracing_headers());
-        if let Some(id) = observe::tracing::distributed::request_id::from_current_span() {
-            req = req.header("X-REQUEST-ID", id);
-        }
+        let req = self.client.post(url).body(body).headers(tracing_headers());
         let response_size = self.config.response_size_limit_max_bytes;
         let future = async move {
             if let Err(error) = util::http::send(response_size, req).await

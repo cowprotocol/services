@@ -11,6 +11,7 @@ use {
     anyhow::Context,
     futures::{FutureExt, future::BoxFuture},
     model::quote::NativeTokenPrice,
+    observe::tracing::distributed::headers::tracing_headers_with_integrator,
     reqwest::StatusCode,
     std::time::Duration,
     url::Url,
@@ -35,19 +36,19 @@ impl Forwarder {
             .join(format!("native_price/{:?}", token).as_str())
             .context("failed to construct autopilot URL")?;
 
-        let mut request = self
+        let response = self
             .client
             .get(url)
             .query(&[("timeout_ms", timeout.as_millis() as u64)])
-            .timeout(timeout);
-        if let Some(id) = observe::tracing::distributed::request_id::from_current_span() {
-            request = request.header("X-REQUEST-ID", id);
-        }
-        let response = request.send().await.map_err(|err| {
-            PriceEstimationError::ProtocolInternal(
-                anyhow::Error::new(err).context("failed to send request"),
-            )
-        })?;
+            .timeout(timeout)
+            .headers(tracing_headers_with_integrator())
+            .send()
+            .await
+            .map_err(|err| {
+                PriceEstimationError::ProtocolInternal(
+                    anyhow::Error::new(err).context("failed to send request"),
+                )
+            })?;
 
         match response.status() {
             StatusCode::OK => {
