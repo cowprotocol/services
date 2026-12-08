@@ -41,6 +41,12 @@ struct Config {
     #[serde(default = "default_gas_offset")]
     solution_gas_offset: i64,
 
+    /// Units of gas that get added to the gas estimate of orders with a
+    /// flashloan hint. Covers taking out and repaying the flashloan plus
+    /// the hooks the orders usually come with.
+    #[serde(default = "default_flashloan_gas_cost")]
+    flashloan_gas_cost: u64,
+
     /// The amount of the native token to use to estimate native price of a
     /// token
     native_token_price_estimation_amount: eth::U256,
@@ -83,6 +89,7 @@ pub async fn load(path: &Path) -> solver::Config {
         max_hops: config.max_hops,
         max_partial_attempts: config.max_partial_attempts,
         solution_gas_offset: config.solution_gas_offset.into(),
+        flashloan_gas_cost: eth::Gas(eth::U256::from(config.flashloan_gas_cost)),
         native_token_price_estimation_amount: config.native_token_price_estimation_amount,
         uni_v3_node_url: config.uni_v3_node_url,
     }
@@ -92,4 +99,16 @@ pub async fn load(path: &Path) -> solver::Config {
 /// (not accounting for the cost of additional interactions)
 fn default_gas_offset() -> i64 {
     SETTLEMENT_OVERHEAD.try_into().unwrap()
+}
+
+/// Gas that flashloan orders (e.g. Aave debt swaps) typically need on top of a
+/// regular single order settlement. Besides the flashloan itself this covers
+/// the hooks that such orders usually come with.
+fn default_flashloan_gas_cost() -> u64 {
+    // Estimated by analyzing the cost effectiveness of flashloan orders
+    // specifically as those use significantly more gas than standard orders.
+    // Adding this offset caused the baseline solver to break even for
+    // flashloan orders (with the `solution-gas-offset` configured at the
+    // time).
+    625_000
 }
