@@ -524,6 +524,47 @@ mod tests {
     }
 
     #[test]
+    fn rules_read_the_partner_fees_of_the_app_data() {
+        let rules = rule_set(vec![rule(
+            "Partner volume fee",
+            "order.appData.metadata.partnerFee.exists(fee, has(fee.volumeBps) && fee.volumeBps >= \
+             50)",
+            "volume(1)",
+        )]);
+        let evaluator = rules.evaluator(after_launch());
+        let order = order(WETH, USDT);
+        let names_for = |partner_fee| {
+            let app_data = AppData {
+                partner_fees: vec![partner_fee],
+                ..Default::default()
+            };
+            let evaluation = evaluator.evaluate(OrderView {
+                order: &order,
+                app_data: &app_data,
+                partner_fees: &[],
+                in_market: false,
+                canonical_batches: false,
+                native_prices: Default::default(),
+            });
+            assert!(evaluation.skipped.is_empty());
+            names(&evaluation)
+        };
+
+        assert_eq!(
+            names_for(PartnerFee::Volume { bps: 50 }),
+            ["Partner volume fee"]
+        );
+        assert!(names_for(PartnerFee::Volume { bps: 49 }).is_empty());
+        assert!(
+            names_for(PartnerFee::Surplus {
+                bps: 50,
+                max_volume_bps: 100
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn partner_fees_apply_when_no_rule_matches() {
         let order = order(WETH, USDT);
         let evaluate = |partner_fees| {

@@ -8,6 +8,7 @@ use {
         FeeFactor,
         NativePrices,
         OrderView,
+        PartnerFee,
         evaluator::{RuleError, Skipped},
         fee,
         order_view,
@@ -478,6 +479,17 @@ pub(crate) fn sample_app_data() -> AppData {
     AppData {
         app_code: Some("sample".to_owned()),
         flashloan: true,
+        partner_fees: vec![
+            PartnerFee::Volume { bps: 0 },
+            PartnerFee::Surplus {
+                bps: 0,
+                max_volume_bps: 0,
+            },
+            PartnerFee::PriceImprovement {
+                bps: 0,
+                max_volume_bps: 0,
+            },
+        ],
     }
 }
 
@@ -764,6 +776,12 @@ mod tests {
                 "order.?volume.hasValue() && order.volume >= 100000.0",
                 "volume(1)",
             ),
+            rule(
+                "Partner volume fee",
+                "order.appData.metadata.partnerFee.exists(fee, has(fee.volumeBps) && \
+                 fee.volumeBps > 0u)",
+                "volume(1)",
+            ),
         ])
         .unwrap();
 
@@ -781,6 +799,11 @@ mod tests {
             rule("Misspelt", "order.sellAmout > 0", "volume(1)"),
             rule("App code", "order.appData.appCode == 'sample'", "no_fee()"),
             rule("Unguarded volume", "order.volume > 0.0", "no_fee()"),
+            rule(
+                "Unguarded partner fee",
+                "order.appData.metadata.partnerFee.exists(fee, fee.volumeBps > 0u)",
+                "no_fee()",
+            ),
         ])
         .unwrap_err();
         let reported: Vec<_> = errors
@@ -791,6 +814,8 @@ mod tests {
             reported,
             [
                 ("Misspelt", Field::When, Sample::Full),
+                // The full sample has a fee of each policy.
+                ("Unguarded partner fee", Field::When, Sample::Full),
                 ("Unguarded", Field::When, Sample::Bare),
                 ("Last field only", Field::When, Sample::Bare),
                 ("App code", Field::When, Sample::Bare),
@@ -801,7 +826,7 @@ mod tests {
             error.error,
             RuleError::Execution(cel::ExecutionError::NoSuchKey(_))
         )));
-        let message = errors[1].to_string();
+        let message = errors[2].to_string();
         assert!(message.contains("No such key: ethflowData"), "{message}");
         assert!(message.ends_with("on a sample order with no optional field"));
     }

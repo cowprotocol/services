@@ -252,7 +252,10 @@ lowercase. An order with every field set looks like this (hashes shortened):
   "appData": {
     "appCode": "CoW Swap",
     "metadata": {
-      "flashloan": true
+      "flashloan": true,
+      "partnerFee": [
+        { "volumeBps": 50 }
+      ]
     }
   },
   "fastPath": false,
@@ -343,13 +346,25 @@ reads no app-data text. In the order the API returns, `appData` is the hash
 and `fullAppData` is the document as text; the view has the parsed document
 as `appData`, and no hash.
 
-The order above shows every field: the `appCode`, and `metadata.flashloan`
-as `true` when the document asks for a flashloan. No other key of the
-document is here, hooks, wrappers and partner fees included (see `partner_fees` under
-Outcome). The host passes `AppData::default()` and no partner fees when the
-order has no document or the protocol cannot parse it. `appData` and
-`appData.metadata` are always present; every field under them is optional,
-so reach it with `.?` or guard it with `has`.
+The order above shows every field: the `appCode`, `metadata.flashloan`
+as `true` when the document asks for a flashloan, and `metadata.partnerFee`.
+No other key of the document is here, hooks and wrappers included. The host
+passes `AppData::default()` and no partner fees when the order has no
+document or the protocol cannot parse it. `appData`, `appData.metadata` and
+`metadata.partnerFee` are always present; every other field under them is
+optional, so reach it with `.?` or guard it with `has`.
+
+`metadata.partnerFee` is the list of the document's partner fees, also when
+the document has one fee or none. Each fee has the keys of its kind under
+the app-data schema's names, without the `recipient`:
+
+- volume: `volumeBps`
+- surplus: `surplusBps` and `maxVolumeBps`
+- price improvement: `priceImprovementBps` and `maxVolumeBps`
+
+Guard a key with `has` when the list can hold more than one kind. These
+are the fees as the document asks for them; the engine caps them apart (see
+`partner_fees` under Outcome).
 
 `metadata.enableFastPath`, `metadata.enableWaitForCow` and
 `metadata.validFrom` are not here: read `order.fastPath`, `order.waitForCow`
@@ -363,6 +378,7 @@ that spelling.
 ```
 when: order.appData.?appCode.orValue("").lowerAscii() == "cow swap"
 when: has(order.appData.metadata.flashloan)
+when: order.appData.metadata.partnerFee.exists(fee, has(fee.volumeBps) && fee.volumeBps >= 50)
 ```
 
 ## Outcome
