@@ -218,13 +218,39 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
     let uid = [0x11; 32];
     let tip = 500_u64;
     seed_open_order(&pool, uid, i64::try_from(tip).unwrap()).await;
+    // The order's app data asks for a 1% partner fee.
+    let app_data = ByteArray([0xDA; 32]);
+    sqlx::query("UPDATE solana.orders SET app_data = $1 WHERE uid = $2")
+        .bind(app_data)
+        .bind(ByteArray(uid))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO solana.app_data (contract_app_data, full_app_data) VALUES ($1, $2) ON \
+         CONFLICT DO NOTHING",
+    )
+    .bind(app_data)
+    .bind(
+        format!(
+            r#"{{"metadata":{{"partnerFee":{{"bps":100,"recipient":"{}"}}}}}}"#,
+            solana_sdk::pubkey::Pubkey::new_from_array([0xFA; 32])
+        )
+        .into_bytes(),
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // Selling 1000 for at least 500 and receiving 600 clears the limit by
-    // 100. The surplus policy implies a fee of another 100, so the solution
-    // scores 200 and wins.
+    // 100. The 1% partner fee took 6 off the 606 bought before it. The
+    // surplus policy took half of what cleared the limit before both fees,
+    // another 106, so the solution scores 212 and wins.
     let fees = ProtocolFees::new(
         toml::from_str(
             r#"
+            max-partner-fee = 0.01
+
             [[policies]]
             kind.surplus = { factor = 0.5, max-volume-factor = 0.9 }
             order-class = "any"
@@ -281,12 +307,18 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         let solve = solved.recv().await.unwrap();
         assert_eq!(
             solve.orders[0].protocol_fees,
-            vec![dto::FeePolicy::Surplus {
-                factor: 0.5,
-                max_volume_factor: 0.9,
-                origin: dto::Origin::Protocol,
-            }],
-            "policy forwarded to the driver, with its origin"
+            vec![
+                dto::FeePolicy::Surplus {
+                    factor: 0.5,
+                    max_volume_factor: 0.9,
+                    origin: dto::Origin::Protocol,
+                },
+                dto::FeePolicy::Volume {
+                    factor: 0.01,
+                    origin: dto::Origin::Partner,
+                },
+            ],
+            "policies forwarded to the driver, with their origin"
         );
         let ranking = SolanaArbitrator::new(1, wrapped_native).arbitrate(solutions, &auction);
         assert_eq!(ranking.winner_count(), 1, "solution won");
@@ -366,7 +398,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
             filtered_out,
             score.as_str()
         ),
-        (0, 7, true, false, "200")
+        (0, 7, true, false, "212")
     );
     // The sole winner's reference score: the winners' total without it, zero.
     let (reference_solver, reference_score): (Vec<u8>, String) =
@@ -393,17 +425,38 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         ),
         ("1000", "600", Some("25"))
     );
-    // The traded order's policy is stored in the EVM columns.
-    let (kind, factor, cap): (String, f64, f64) = sqlx::query_as(
-        "SELECT kind::text, surplus_factor, surplus_max_volume_factor FROM solana.fee_policies \
-         WHERE auction_id = $1 AND order_uid = $2",
+    // The traded order's policies are stored in the EVM columns, with their
+    // origin.
+    type Policy = (String, Option<f64>, Option<f64>, Option<f64>, String);
+    let policies: Vec<Policy> = sqlx::query_as(
+        "SELECT kind::text, surplus_factor, surplus_max_volume_factor, volume_factor, \
+         origin::text FROM solana.fee_policies WHERE auction_id = $1 AND order_uid = $2 ORDER BY \
+         application_order",
     )
     .bind(settle.auction_id)
     .bind(ByteArray(uid))
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!((kind.as_str(), factor, cap), ("surplus", 0.5, 0.9));
+    assert_eq!(
+        policies,
+        vec![
+            (
+                "surplus".to_string(),
+                Some(0.5),
+                Some(0.9),
+                None,
+                "protocol".to_string()
+            ),
+            (
+                "volume".to_string(),
+                None,
+                None,
+                Some(0.01),
+                "partner".to_string()
+            ),
+        ]
+    );
     let window_uid: i64 =
         sqlx::query_scalar("SELECT solution_uid FROM solana.settlement_executions")
             .fetch_one(&pool)

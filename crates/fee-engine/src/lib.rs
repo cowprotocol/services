@@ -25,7 +25,7 @@ pub use {
     fee_factor::FeeFactor,
     loader::{LoadError, RulesToml, load_rules_from_str, load_rules_toml},
     order_view::{AppData, NativePrices, OrderView},
-    partner_fee::PartnerFee,
+    partner_fee::{PartnerFee, partner_fees},
     rules::{
         CompileError,
         Field,

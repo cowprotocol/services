@@ -412,7 +412,7 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
         let orders = orders
             .into_iter()
             .map(|mut order| {
-                order.protocol_fees = self.protocol_fees.apply(&order, cut_time);
+                order.protocol_fees = self.protocol_fees.policies(&order, cut_time);
                 order
             })
             .collect();
@@ -752,6 +752,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
+            partner_fees: Vec::new(),
         }
     }
 

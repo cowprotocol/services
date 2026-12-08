@@ -1582,6 +1582,7 @@ name = "autopilot-svm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "app-data",
  "async-trait",
  "axum",
  "banned-users",
@@ -1595,6 +1596,7 @@ dependencies = [
  "cow-solana-rpc",
  "cow-solana-signer",
  "database",
+ "fee-engine",
  "futures",
  "humantime-serde",
  "leader-lock",

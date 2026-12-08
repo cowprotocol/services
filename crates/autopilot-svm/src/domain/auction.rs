@@ -3,10 +3,11 @@
 
 use {
     crate::{
-        domain::fee::{FeePolicy, Quote},
+        domain::fee::{PolicyWithOrigin, Quote},
         run_loop::AuctionInfo,
     },
     chain_types::solana::{AppData, IntentHash, NATIVE_SOL, Pubkey},
+    fee_engine::PartnerFee,
     std::collections::HashMap,
 };
 
@@ -57,9 +58,11 @@ pub struct Order {
     /// The quote the orderbook linked the order to at placement, if any. It
     /// decides the order's class for the fee policies.
     pub quote: Option<Quote>,
-    /// The protocol fee policies the driver applies to the order's fills, in
-    /// order.
-    pub protocol_fees: Vec<FeePolicy>,
+    /// The fee policies the driver applies to the order's fills, in order:
+    /// the protocol's, then the partners'.
+    pub protocol_fees: Vec<PolicyWithOrigin>,
+    /// The partner fees the order's app data asks for, before the cap.
+    pub partner_fees: Vec<PartnerFee>,
 }
 
 impl Order {
@@ -213,6 +216,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
+            partner_fees: Vec::new(),
         }
     }
 
