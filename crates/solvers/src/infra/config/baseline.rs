@@ -4,7 +4,6 @@ use {
         infra::contracts,
     },
     chain::Chain,
-    price_estimation::gas::SETTLEMENT_OVERHEAD,
     reqwest::Url,
     serde::Deserialize,
     std::path::Path,
