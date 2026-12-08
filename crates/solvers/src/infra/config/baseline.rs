@@ -4,6 +4,7 @@ use {
         infra::contracts,
     },
     chain::Chain,
+    price_estimation::gas::SETTLEMENT_OVERHEAD,
     reqwest::Url,
     serde::Deserialize,
     std::path::Path,
@@ -97,18 +98,17 @@ pub async fn load(path: &Path) -> solver::Config {
 /// Returns minimum gas used for settling a single order.
 /// (not accounting for the cost of additional interactions)
 fn default_gas_offset() -> i64 {
-    // Estimated by analysing the profitability of many orders. Using this
-    // as an offset made the solver break even.
-    166_391
+    SETTLEMENT_OVERHEAD.try_into().unwrap()
 }
 
 /// Gas that flashloan orders (e.g. Aave debt swaps) typically need on top of a
 /// regular single order settlement. Besides the flashloan itself this covers
 /// the hooks that such orders usually come with.
 fn default_flashloan_gas_cost() -> u64 {
-    // Estimated using a similar strategy as [`default_gas_offset`] but this
-    // time specifically isolating flashloan orders as they use significantly
-    // more gas than "standard" orders. Applying this additional offset for
-    // flashloan orders made the solver break even again.
+    // Estimated by analyzing the cost effectiveness of flashloan orders
+    // specifically as those use significantly more gas than standard orders.
+    // Adding this offset caused the baseline solver to break even for
+    // flashloan orders (with the `solution-gas-offset` configured at the
+    // time).
     625_000
 }
