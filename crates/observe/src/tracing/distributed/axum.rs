@@ -24,8 +24,18 @@ pub fn make_span<B>(request: &Request<B>) -> Span {
         propagator.extract(&HeaderExtractor(request.headers()))
     });
     let request_id = request_id(request.headers());
+    // The span records the integrator only when the request has the header.
+    let integrator = request
+        .headers()
+        .get("X-Integrator")
+        .map(|header| String::from_utf8_lossy(header.as_bytes()).into_owned());
 
-    let span = info_span!(SPAN_NAME, request_id = request_id, trace_id = field::Empty);
+    let span = info_span!(
+        SPAN_NAME,
+        request_id = request_id,
+        integrator = integrator.as_deref(),
+        trace_id = field::Empty
+    );
     if let Err(err) = span.set_parent(parent_context) {
         tracing::trace!(?err, "failed to set request parent span");
     }
