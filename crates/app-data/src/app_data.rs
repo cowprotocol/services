@@ -498,12 +498,15 @@ impl WrapperCache {
         if let Some(cached) = self.0.get(hash) {
             return cached;
         }
-        let result = document.is_some_and(|doc| {
-            serde_json::from_str::<Root>(doc)
-                .ok()
-                .and_then(|root| root.metadata)
-                .is_some_and(|m| !m.wrappers.is_empty())
-        });
+        // Without the document nothing is known about the hash yet, so don't
+        // cache: the document may be uploaded later.
+        let Some(doc) = document else {
+            return false;
+        };
+        let result = serde_json::from_str::<Root>(doc)
+            .ok()
+            .and_then(|root| root.metadata)
+            .is_some_and(|m| !m.wrappers.is_empty());
         self.0.insert(*hash, result);
         result
     }
@@ -1108,5 +1111,17 @@ mod tests {
                 "{conflicting}: {err}",
             );
         }
+    }
+
+    #[test]
+    fn missing_document_does_not_poison_the_cache() {
+        let cache = WrapperCache::new(100);
+        let h = AppDataHash([1; 32]);
+        let doc = r#"{"metadata": {"wrappers": [{"address": "0x0000000000000000000000000000000000000001", "data": "0x"}]}}"#;
+        assert!(!cache.has_wrappers(&h, None));
+        assert!(
+            cache.has_wrappers(&h, Some(doc)),
+            "cache returned false for a document that has wrappers"
+        );
     }
 }
