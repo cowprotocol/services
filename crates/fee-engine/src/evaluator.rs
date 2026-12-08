@@ -252,6 +252,7 @@ mod tests {
             partner_fees: &[],
             in_market,
             canonical_batches: false,
+            native_prices: Default::default(),
         })
     }
 
@@ -516,6 +517,7 @@ mod tests {
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
+            native_prices: Default::default(),
         });
         assert!(evaluation.skipped.is_empty());
         assert_eq!(names(&evaluation), ["CoW Swap"]);
@@ -537,6 +539,7 @@ mod tests {
                 partner_fees: &[PartnerFee::Volume { bps: 60 }],
                 in_market: false,
                 canonical_batches: false,
+                native_prices: Default::default(),
             });
             assert!(evaluation.matched.is_empty());
             evaluation.partner_fees

@@ -12,8 +12,8 @@ use {
     chain::Chain,
     chrono::{DateTime, Utc},
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
-    fee_engine::{Evaluation, Fee, Match, RuleSet, Skipped},
-    shared::fee_engine::load_host_rules,
+    fee_engine::{Evaluation, Fee, Match, NativePrices, RuleSet, Skipped},
+    shared::fee_engine::{UsdReferenceToken, load_host_rules},
     std::collections::BTreeMap,
 };
 
@@ -27,14 +27,17 @@ const JIT_OWNERS: &str = "jit_owners";
 pub struct FeeEngineFees {
     rules: RuleSet,
     canonical_batches: bool,
+    usd_reference_token: UsdReferenceToken,
 }
 
 impl FeeEngineFees {
     /// Loads the rules of `[fee-engine]` for `chain`, with the lists
     /// `wrapped_native` and `jit_owners` added, which the section may not set.
-    /// `canonical_batches` tells whether the autopilot runs canonical batches.
+    /// `usd_reference_token` is the token of the section. `canonical_batches`
+    /// tells whether the autopilot runs canonical batches.
     pub fn new(
         config: &FeeEngineConfig,
+        usd_reference_token: UsdReferenceToken,
         chain: Chain,
         native_token: Address,
         surplus_capturing_jit_order_owners: &[Address],
@@ -49,13 +52,19 @@ impl FeeEngineFees {
         Ok(Self {
             rules,
             canonical_batches,
+            usd_reference_token,
         })
+    }
+
+    pub fn usd_reference_token(&self) -> UsdReferenceToken {
+        self.usd_reference_token
     }
 
     fn evaluate(
         &self,
         order: &boundary::Order,
         in_market: bool,
+        native_prices: NativePrices,
         now: DateTime<Utc>,
     ) -> Evaluation<'_> {
         // TODO: keep the parsed documents by their hash; the parse is about
@@ -80,17 +89,20 @@ impl FeeEngineFees {
             partner_fees: &partner_fees,
             in_market,
             canonical_batches: self.canonical_batches,
+            native_prices,
         });
         evaluation.count_skipped();
         evaluation
     }
 
     /// The fee policies of an order in an auction, protocol then partner, and
-    /// the rules that the evaluation skipped.
+    /// the rules that the evaluation skipped. `native_prices` are the
+    /// auction's prices of the order's tokens and of USD.
     pub fn auction_fees(
         &self,
         order: &boundary::Order,
         quote: Option<&domain::Quote>,
+        native_prices: NativePrices,
         now: DateTime<Utc>,
     ) -> (Vec<PolicyWithOrigin>, Vec<Skipped<'_>>) {
         let quote = reference_quote(order, quote);
@@ -103,7 +115,7 @@ impl FeeEngineFees {
             matched,
             skipped,
             partner_fees,
-        } = self.evaluate(order, in_market, now);
+        } = self.evaluate(order, in_market, native_prices, now);
         (policies(&matched, &partner_fees, &quote), skipped)
     }
 }
@@ -188,6 +200,8 @@ mod tests {
 
     /// The rules the way prod configures them: a list and a rule per bucket.
     const RULES: &str = r#"
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
 [partner-fees]
 max-volume-bps = 500
 
@@ -230,9 +244,15 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
         FeeFactor::try_from(value).unwrap()
     }
 
+    const USDC_REFERENCE: UsdReferenceToken = UsdReferenceToken {
+        address: USDC,
+        decimals: 6,
+    };
+
     fn engine() -> FeeEngineFees {
         FeeEngineFees::new(
             &toml::from_str(RULES).unwrap(),
+            USDC_REFERENCE,
             Chain::Mainnet,
             WETH,
             &[JIT_OWNER],
@@ -308,7 +328,11 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
     fn the_quote_decides_between_price_improvement_and_surplus() {
         let engine = engine();
         let order = order(USDC, WETH, None);
-        let fees = |quote: Option<&domain::Quote>| engine.auction_fees(&order, quote, Utc::now()).0;
+        let fees = |quote: Option<&domain::Quote>| {
+            engine
+                .auction_fees(&order, quote, Default::default(), Utc::now())
+                .0
+        };
         // The order is inside the market price of the first quote only.
         let (inside, outside) = (quote(2000), quote(500));
         assert_eq!(
@@ -327,7 +351,12 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
         let engine = engine();
         let fees = |sell, buy| {
             engine
-                .auction_fees(&order(sell, buy, None), None, Utc::now())
+                .auction_fees(
+                    &order(sell, buy, None),
+                    None,
+                    Default::default(),
+                    Utc::now(),
+                )
                 .0
         };
         let bucket = [surplus(), volume(0.00003, Origin::Protocol)];
@@ -347,7 +376,9 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
         let order = order(USDC, WETH, Some(VOLUME_PARTNER_FEES));
         let quote = quote(2000);
         assert_eq!(
-            engine().auction_fees(&order, Some(&quote), Utc::now()).0,
+            engine()
+                .auction_fees(&order, Some(&quote), Default::default(), Utc::now())
+                .0,
             [
                 price_improvement(&quote),
                 volume(0.0002, Origin::Protocol),
@@ -364,7 +395,12 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
         for document in [None, Some("{}"), Some("not a document")] {
             assert_eq!(
                 engine
-                    .auction_fees(&order(USDC, WETH, document), None, Utc::now())
+                    .auction_fees(
+                        &order(USDC, WETH, document),
+                        None,
+                        Default::default(),
+                        Utc::now()
+                    )
                     .0,
                 [surplus(), volume(0.0002, Origin::Protocol)],
                 "{document:?}"
@@ -377,6 +413,8 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
         // The first rule fails on the order (sell amount 1000) only.
         let config = toml::from_str(
             r#"
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
 [[rule]]
 name = "x"
 when = "order.sellAmount == 1000.0 ? order.missing == 1 : false"
@@ -389,10 +427,16 @@ fee = "volume(2)"
 "#,
         )
         .unwrap();
-        let engine = FeeEngineFees::new(&config, Chain::Mainnet, WETH, &[], false).unwrap();
+        let engine =
+            FeeEngineFees::new(&config, USDC_REFERENCE, Chain::Mainnet, WETH, &[], false).unwrap();
         let mut skipped = Vec::new();
         for _ in 0..2 {
-            let (fees, skips) = engine.auction_fees(&order(USDC, WETH, None), None, Utc::now());
+            let (fees, skips) = engine.auction_fees(
+                &order(USDC, WETH, None),
+                None,
+                Default::default(),
+                Utc::now(),
+            );
             assert_eq!(fees, [volume(0.0002, Origin::Protocol)]);
             skipped.extend(skips);
         }
@@ -402,24 +446,71 @@ fee = "volume(2)"
     }
 
     #[test]
-    fn no_rules_charge_no_fee() {
-        let engine = FeeEngineFees::new(
-            &FeeEngineConfig::default(),
-            Chain::Mainnet,
-            WETH,
-            &[],
-            false,
+    fn rules_measure_auction_orders_by_their_volume() {
+        let config = toml::from_str(
+            r#"
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
+[[rule]]
+name = "Large: 1 bps"
+when = "order.?volume.hasValue() && order.volume >= 100000.0"
+fee = "volume(1)"
+"#,
         )
         .unwrap();
+        let engine =
+            FeeEngineFees::new(&config, USDC_REFERENCE, Chain::Mainnet, WETH, &[], false).unwrap();
+        // With ETH at 2,500 USD, one USD is 4e14 wei and one USDC atom
+        // (1e-6 USD) is 4e8 wei.
+        let native_prices = NativePrices {
+            sell_token: Some(4e8),
+            buy_token: None,
+            usd: Some(4e14),
+        };
+        let fees = |usdc: u64| {
+            let mut order = order(USDC, WETH, None);
+            order.data.sell_amount = U256::from(usdc * 1_000_000);
+            engine
+                .auction_fees(&order, None, native_prices, Utc::now())
+                .0
+        };
+
+        assert_eq!(fees(120_000), [volume(0.0001, Origin::Protocol)]);
+        assert_eq!(fees(80_000), []);
+    }
+
+    #[test]
+    fn no_rules_charge_no_fee() {
+        let config =
+            toml::from_str(r#"usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48""#)
+                .unwrap();
+        let engine =
+            FeeEngineFees::new(&config, USDC_REFERENCE, Chain::Mainnet, WETH, &[], false).unwrap();
         let order = order(USDC, WETH, Some(VOLUME_PARTNER_FEES));
-        assert_eq!(engine.auction_fees(&order, None, Utc::now()).0, []);
+        assert_eq!(
+            engine
+                .auction_fees(&order, None, Default::default(), Utc::now())
+                .0,
+            []
+        );
     }
 
     #[test]
     fn rules_must_load() {
-        let broken =
-            toml::from_str("[[rule]]\nname = 'x'\nwhen = 'true'\nfee = 'volume('\n").unwrap();
-        assert!(FeeEngineFees::new(&broken, Chain::Mainnet, WETH, &[], false).is_err());
+        let broken = toml::from_str(
+            r#"
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
+[[rule]]
+name = "x"
+when = "true"
+fee = "volume("
+"#,
+        )
+        .unwrap();
+        assert!(
+            FeeEngineFees::new(&broken, USDC_REFERENCE, Chain::Mainnet, WETH, &[], false).is_err()
+        );
     }
 
     #[test]
@@ -427,7 +518,9 @@ fee = "volume(2)"
         let mut order = order(USDC, WETH, Some(VOLUME_PARTNER_FEES));
         order.metadata.owner = JIT_OWNER;
         assert_eq!(
-            engine().auction_fees(&order, None, Utc::now()).0,
+            engine()
+                .auction_fees(&order, None, Default::default(), Utc::now())
+                .0,
             [
                 volume(0.04, Origin::Partner),
                 volume(0.009615384615384616, Origin::Partner),
@@ -440,16 +533,16 @@ fee = "volume(2)"
         let mut order = order(USDC, WETH, Some(VOLUME_PARTNER_FEES));
         order.metadata.wait_for_cow = true;
         let fees = |canonical_batches| {
-            let config = toml::from_str(RULES).unwrap();
             FeeEngineFees::new(
-                &config,
+                &toml::from_str(RULES).unwrap(),
+                USDC_REFERENCE,
                 Chain::Mainnet,
                 WETH,
                 &[JIT_OWNER],
                 canonical_batches,
             )
             .unwrap()
-            .auction_fees(&order, None, Utc::now())
+            .auction_fees(&order, None, Default::default(), Utc::now())
             .0
         };
         assert_eq!(

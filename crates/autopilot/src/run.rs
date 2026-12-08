@@ -439,6 +439,12 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         skip_event_sync_start,
     );
 
+    let usd_reference_token = shared::fee_engine::UsdReferenceToken::fetch(
+        &config.fee_engine,
+        token_info_fetcher.as_ref(),
+    )
+    .await
+    .expect("fee engine USD reference token must load");
     let quoter = Arc::new(OrderQuoter::new(
         price_estimator,
         api_native_price_estimator.clone(),
@@ -464,6 +470,7 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         },
         config.price_estimation.quote_timeout,
         config.price_estimation.max_quote_timeout,
+        usd_reference_token.address,
     ));
 
     let banned_users = Arc::new(order_validation::banned::Users::new(config.banned_users));
@@ -493,6 +500,7 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     let protocol_fees = Arc::new(
         fee_engine::FeeEngineFees::new(
             &config.fee_engine,
+            usd_reference_token,
             chain,
             *eth.contracts().weth().address(),
             &config.surplus_capturing_jit_order_owners,

@@ -341,6 +341,13 @@ pub async fn run(config: Configuration) {
         max: config.order_validation.max_order_validity_period,
     };
 
+    let usd_reference_token = shared::fee_engine::UsdReferenceToken::fetch(
+        &config.fee_engine,
+        token_info_fetcher.as_ref(),
+    )
+    .await
+    .expect("fee engine USD reference token must load");
+
     let create_quoter = |price_estimator: Arc<dyn CompetitionPriceEstimating>| {
         OrderQuoter::new(
             price_estimator,
@@ -367,6 +374,7 @@ pub async fn run(config: Configuration) {
             },
             config.price_estimation.quote_timeout,
             config.price_estimation.max_quote_timeout,
+            usd_reference_token.address,
         )
     };
 
@@ -421,6 +429,7 @@ pub async fn run(config: Configuration) {
     let volume_fees = Arc::new(
         shared::fee_engine::FeeEngineVolumeFees::new(
             &config.fee_engine,
+            usd_reference_token,
             chain,
             *native_token.address(),
             config.order_validation.canonical_batch_interval.is_some(),

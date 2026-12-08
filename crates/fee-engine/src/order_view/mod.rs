@@ -19,6 +19,7 @@ use {
         },
         value::Val,
     },
+    model::order::{OrderData, OrderKind},
     serde_json::Value,
     std::collections::HashMap,
 };
@@ -39,6 +40,19 @@ pub struct OrderView<'a> {
     /// Whether the host runs canonical batches. Without them a wait-for-CoW
     /// order trades as a regular order, so rules see its `waitForCow` false.
     pub canonical_batches: bool,
+    /// The native prices that give the order's `volume`. The engine trusts
+    /// them as given.
+    pub native_prices: NativePrices,
+}
+
+/// The native prices that give an order's volume in USD. A token price is the
+/// native token atoms that one atom of the token is worth. `usd` is the native
+/// token atoms that one USD is worth. `None` when the host has no price.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NativePrices {
+    pub sell_token: Option<f64>,
+    pub buy_token: Option<f64>,
+    pub usd: Option<f64>,
 }
 
 /// The order as rules see it: every field a rule can read, with amounts as
@@ -51,6 +65,7 @@ pub(crate) fn order_view(
         app_data,
         in_market,
         canonical_batches,
+        native_prices,
         ..
     }: OrderView,
 ) -> Box<dyn Val> {
@@ -75,6 +90,7 @@ pub(crate) fn order_view(
             serialized(meta.wait_for_cow && canonical_batches),
         ),
         ("inMarket", serialized(in_market)),
+        ("volume", volume(data, native_prices).map(double)),
         (
             "ethflowData",
             meta.ethflow_data
@@ -136,13 +152,29 @@ fn hex(bytes: &[u8]) -> String {
     const_hex::encode_prefixed(bytes)
 }
 
+/// The order's volume in USD: the amount that the order fixes, at the native
+/// price of its token. A sell order fixes its sell amount and a buy order its
+/// buy amount; the other amount is only a limit. `None` without both prices.
+fn volume(order: &OrderData, prices: NativePrices) -> Option<f64> {
+    let (amount, price) = match order.kind {
+        OrderKind::Sell => (order.sell_amount, prices.sell_token?),
+        OrderKind::Buy => (order.buy_amount, prices.buy_token?),
+    };
+    let volume = f64::from(amount) * price / prices.usd?;
+    volume.is_finite().then_some(volume)
+}
+
+fn double(value: f64) -> Box<dyn Val> {
+    Box::new(CelDouble::from(value))
+}
+
 /// A decimal amount as a double, rounded once from its plain text.
 fn number(decimal: impl ToString) -> Option<Box<dyn Val>> {
     let number: f64 = decimal
         .to_string()
         .parse()
         .expect("decimals parse as doubles");
-    Some(Box::new(CelDouble::from(number)))
+    Some(double(number))
 }
 
 fn is_hex(text: &str) -> bool {
@@ -223,6 +255,7 @@ mod tests {
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
+            native_prices: Default::default(),
         });
 
         assert_eq!(view["owner"], "0xabcdef0000000000000000000000000000000001");
@@ -252,6 +285,7 @@ mod tests {
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches,
+                native_prices: Default::default(),
             })["waitForCow"]
                 .clone()
         };
@@ -321,8 +355,9 @@ mod tests {
     }
 
     /// Every view field is the API field of the same name, so a rule author
-    /// can read the API docs. The API lacks `inMarket`, its `appData` is the
-    /// hash, not the document, and its `waitForCow` ignores canonical batches.
+    /// can read the API docs. The API lacks `inMarket` and `volume`, its
+    /// `appData` is the hash, not the document, and its `waitForCow` ignores
+    /// canonical batches.
     #[test]
     fn view_matches_the_api_json() {
         let order = fully_set_order();
@@ -332,10 +367,12 @@ mod tests {
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
+            native_prices: crate::rules::sample_native_prices(),
         });
         let fields = view.as_object_mut().unwrap();
         fields.remove("inMarket");
         fields.remove("appData");
+        fields.remove("volume");
         assert_matches_api(&view, &serde_json::to_value(&order).unwrap(), "");
     }
 
@@ -366,6 +403,7 @@ mod tests {
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
+            native_prices: crate::rules::sample_native_prices(),
         });
 
         let fields: BTreeSet<&str> = view
@@ -393,6 +431,7 @@ mod tests {
                 "fastPath",
                 "waitForCow",
                 "inMarket",
+                "volume",
                 "ethflowData",
             ])
         );
@@ -412,6 +451,7 @@ mod tests {
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: false,
+                native_prices: crate::rules::sample_native_prices(),
             })
         };
         assert_eq!(
@@ -435,6 +475,7 @@ mod tests {
             partner_fees: &[],
             in_market: false,
             canonical_batches: false,
+            native_prices: Default::default(),
         });
 
         assert_eq!(view["ethflowData"], json!({ "userValidTo": 0 }));
@@ -448,6 +489,7 @@ mod tests {
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
+            native_prices: Default::default(),
         });
         // An array and a negative number, which the view has none of.
         let view = json!({ "order": view, "others": [-1, null] });
@@ -470,8 +512,74 @@ mod tests {
             partner_fees: &[],
             in_market: true,
             canonical_batches: true,
+            native_prices: crate::rules::sample_native_prices(),
         });
         assert_eq!(field_paths(&sample), field_paths(&view));
+    }
+
+    #[test]
+    fn volume_is_the_fixed_amount_in_usd() {
+        let volume = |kind, native_prices| {
+            let order = model::order::Order {
+                data: OrderData {
+                    // 2 WETH for 1000 USDC.
+                    sell_amount: U256::from(2_000_000_000_000_000_000u64),
+                    buy_amount: U256::from(1_000_000_000u64),
+                    kind,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            order_view(OrderView {
+                order: &order,
+                app_data: &AppData::default(),
+                partner_fees: &[],
+                in_market: false,
+                canonical_batches: false,
+                native_prices,
+            })
+            .get("volume")
+            .cloned()
+        };
+        // WETH at 4000 USD and USDC at 1 USD: one USD is 2.5e14 wei.
+        let prices = NativePrices {
+            sell_token: Some(1.),
+            buy_token: Some(2.5e8),
+            usd: Some(2.5e14),
+        };
+        // A sell order fixes its sell amount, a buy order its buy amount.
+        assert_eq!(volume(OrderKind::Sell, prices), Some(json!(8000.)));
+        assert_eq!(volume(OrderKind::Buy, prices), Some(json!(1000.)));
+
+        // The volume needs the price of USD and of the token of the fixed
+        // amount, not the price of the other token.
+        let (no_sell, no_buy, no_usd) = (
+            NativePrices {
+                sell_token: None,
+                ..prices
+            },
+            NativePrices {
+                buy_token: None,
+                ..prices
+            },
+            NativePrices {
+                usd: None,
+                ..prices
+            },
+        );
+        assert_eq!(volume(OrderKind::Sell, no_sell), None);
+        assert_eq!(volume(OrderKind::Buy, no_sell), Some(json!(1000.)));
+        assert_eq!(volume(OrderKind::Sell, no_buy), Some(json!(8000.)));
+        assert_eq!(volume(OrderKind::Buy, no_buy), None);
+        assert_eq!(volume(OrderKind::Sell, no_usd), None);
+        assert_eq!(volume(OrderKind::Buy, no_usd), None);
+
+        // A price of USD of zero gives no volume, not an infinite one.
+        let zero_usd = NativePrices {
+            usd: Some(0.),
+            ..prices
+        };
+        assert_eq!(volume(OrderKind::Sell, zero_usd), None);
     }
 
     #[test]

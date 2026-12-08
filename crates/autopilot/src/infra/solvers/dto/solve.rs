@@ -12,6 +12,10 @@ use {
     bytes::Bytes,
     chrono::{DateTime, Utc},
     eth_domain_types as eth,
+    futures::{
+        FutureExt,
+        future::{BoxFuture, Shared},
+    },
     itertools::Itertools,
     number::serialization::HexOrDecimalU256,
     observe::http_body::Measured,
@@ -97,15 +101,10 @@ impl Request {
 
     /// Returns a compressed copy of this request, or `None` if
     /// compression failed.
-    async fn compressed(&self) -> Option<Self> {
+    fn compressed(&self) -> Option<Self> {
         let _timer =
             observe::metrics::metrics().on_auction_overhead_start("autopilot", "compress_request");
-        let json = self.body.clone();
-
-        let body = tokio::task::spawn_blocking(move || compress(&json))
-            .await
-            .expect("inner task should not panic")?;
-
+        let body = compress(&self.body.clone())?;
         Some(Self {
             body,
             content_encoding: Some(HeaderValue::from_static("br")),
@@ -138,37 +137,45 @@ impl Request {
 #[derive(Clone, Debug)]
 pub struct EncodedRequests {
     plain: Request,
-    /// Compressed copy of `plain`. Only built if some driver accepts
-    /// compression and compression succeeded.
-    compressed: Option<Request>,
+    /// Compressed copy of `plain`, built in the background. Only built if
+    /// some driver accepts compression. Resolves to `None` if compression
+    /// failed.
+    compressed: Option<Shared<BoxFuture<'static, Option<Request>>>>,
 }
 
 impl EncodedRequests {
-    pub async fn new(plain: Request, compress: bool) -> Self {
-        let compressed = if compress {
-            plain.compressed().await
-        } else {
-            None
-        };
+    /// Starts to build the compressed copy if `compress` is set, and does not
+    /// wait for it.
+    pub fn new(plain: Request, compress: bool) -> Self {
+        let compressed = compress.then(|| {
+            let plain = plain.clone();
+            tokio::task::spawn_blocking(move || plain.compressed())
+                .map(|r| r.expect("inner task should not panic"))
+                .boxed()
+                .shared()
+        });
         Self { plain, compressed }
     }
 
     /// The request to send to a driver: compressed if the driver accepts
-    /// compression and a compressed copy exists, plain JSON otherwise.
-    pub fn for_driver(&self, accepts_compression: bool) -> Request {
-        accepts_compression
-            .then_some(self.compressed.as_ref())
-            .flatten()
-            .unwrap_or(&self.plain)
-            .clone()
+    /// compression and a compressed copy exists, plain JSON otherwise. Only
+    /// a driver that accepts compression waits for the compressed copy.
+    pub async fn for_driver(&self, accepts_compression: bool) -> Request {
+        let compressed = match &self.compressed {
+            Some(compressed) if accepts_compression => compressed.clone().await,
+            _ => None,
+        };
+        compressed.unwrap_or_else(|| self.plain.clone())
     }
 
     pub fn body_size(&self) -> usize {
         self.plain.body_size()
     }
 
-    pub fn compressed_body_size(&self) -> Option<usize> {
-        self.compressed.as_ref().map(Request::body_size)
+    /// Waits for the compressed copy and returns its size.
+    pub async fn compressed_body_size(&self) -> Option<usize> {
+        let compressed = self.compressed.clone()?.await?;
+        Some(compressed.body_size())
     }
 }
 
@@ -630,13 +637,13 @@ mod tests {
     async fn encoding_is_chosen_per_driver() {
         let auction = test_auction(1, vec![test_order(0x11, 0)]);
         let plain = Request::new(&auction, &HashSet::new(), test_deadline()).await;
-        let requests = EncodedRequests::new(plain.clone(), true).await;
+        let requests = EncodedRequests::new(plain.clone(), true);
 
-        let request = requests.for_driver(false);
+        let request = requests.for_driver(false).await;
         assert_eq!(content_encoding(&request), None);
         assert_eq!(request.body, plain.body);
 
-        let request = requests.for_driver(true);
+        let request = requests.for_driver(true).await;
         assert_eq!(content_encoding(&request), Some("br".to_owned()));
         assert_eq!(request.body_to_string(), "<compressed>");
         let mut decompressed = Vec::new();
@@ -648,10 +655,39 @@ mod tests {
     async fn compressed_request_is_only_built_when_asked_for() {
         let auction = test_auction(1, vec![test_order(0x11, 0)]);
         let plain = Request::new(&auction, &HashSet::new(), test_deadline()).await;
-        let requests = EncodedRequests::new(plain, false).await;
+        let requests = EncodedRequests::new(plain, false);
 
-        assert_eq!(requests.compressed_body_size(), None);
-        assert_eq!(content_encoding(&requests.for_driver(true)), None);
+        assert_eq!(requests.compressed_body_size().await, None);
+        assert_eq!(content_encoding(&requests.for_driver(true).await), None);
+    }
+
+    #[tokio::test]
+    async fn plain_request_does_not_wait_for_the_compressed_copy() {
+        let auction = test_auction(1, vec![test_order(0x11, 0)]);
+        let plain = Request::new(&auction, &HashSet::new(), test_deadline()).await;
+        let requests = EncodedRequests {
+            plain,
+            // A compression that never completes.
+            compressed: Some(futures::future::pending().boxed().shared()),
+        };
+
+        assert!(requests.for_driver(false).now_or_never().is_some());
+        assert!(requests.for_driver(true).now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn plain_request_is_sent_if_compression_failed() {
+        let auction = test_auction(1, vec![test_order(0x11, 0)]);
+        let plain = Request::new(&auction, &HashSet::new(), test_deadline()).await;
+        let requests = EncodedRequests {
+            plain: plain.clone(),
+            compressed: Some(futures::future::ready(None).boxed().shared()),
+        };
+
+        let request = requests.for_driver(true).await;
+        assert_eq!(content_encoding(&request), None);
+        assert_eq!(request.body, plain.body);
+        assert_eq!(requests.compressed_body_size().await, None);
     }
 
     /// Uid with all 56 bytes set to `uid_byte`.

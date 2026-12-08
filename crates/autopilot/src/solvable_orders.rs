@@ -21,6 +21,7 @@ use {
             UnsupportedToken,
         },
     },
+    fee_engine::NativePrices,
     futures::FutureExt,
     model::{
         order::{Order, OrderUid},
@@ -29,7 +30,7 @@ use {
     },
     price_estimation::{native::to_normalized_price, native_price_cache::NativePriceUpdater},
     prometheus::{Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec},
-    shared::remaining_amounts,
+    shared::{fee_engine::auction_native_price, remaining_amounts},
     std::{
         collections::{BTreeMap, HashMap, HashSet},
         future::Future,
@@ -253,7 +254,9 @@ impl SolvableOrdersCache {
                     self.native_price_timeout,
                     self.penalty_cap_calculator
                         .as_ref()
-                        .map(|calculator| calculator.usd_reference_token()),
+                        .map(|calculator| calculator.usd_reference_token())
+                        .into_iter()
+                        .chain([self.protocol_fees.usd_reference_token().address]),
                 ),
             )
             .await;
@@ -296,6 +299,10 @@ impl SolvableOrdersCache {
         // One time for the whole auction, so time-dependent fees are
         // consistent.
         let now = chrono::Utc::now();
+        let usd_reference_token = self.protocol_fees.usd_reference_token();
+        let usd_native_price = prices
+            .get(&usd_reference_token.address)
+            .map(|price| usd_reference_token.usd_native_price(price));
         let (orders, skipped): (Vec<_>, Vec<_>) =
             tracing::info_span!("assemble_orders").in_scope(|| {
                 // TODO: evaluate the fees of the orders in parallel; the fee
@@ -311,8 +318,19 @@ impl SolvableOrdersCache {
                             .penalty_cap_calculator
                             .as_ref()
                             .map(|calculator| calculator.calculate(order, &prices));
-                        let (protocol_fees, skipped) =
-                            self.protocol_fees.auction_fees(order, quote.as_ref(), now);
+                        let native_prices = NativePrices {
+                            sell_token: prices
+                                .get(&order.data.sell_token)
+                                .map(auction_native_price),
+                            buy_token: prices.get(&order.data.buy_token).map(auction_native_price),
+                            usd: usd_native_price,
+                        };
+                        let (protocol_fees, skipped) = self.protocol_fees.auction_fees(
+                            order,
+                            quote.as_ref(),
+                            native_prices,
+                            now,
+                        );
                         let order = boundary::order::to_domain(
                             order,
                             protocol_fees,
@@ -707,7 +725,7 @@ async fn get_orders_with_native_prices<'a>(
     orders: Vec<&'a Order>,
     native_price_estimator: &NativePriceUpdater,
     timeout: Duration,
-    extra_token: Option<Address>,
+    extra_tokens: impl IntoIterator<Item = Address>,
 ) -> (
     Vec<&'a Order>,
     Vec<OrderUid>,
@@ -717,7 +735,7 @@ async fn get_orders_with_native_prices<'a>(
         .iter()
         .flat_map(|order| [order.data.sell_token, order.data.buy_token])
         .collect::<HashSet<_>>();
-    traded_tokens.extend(extra_token);
+    traded_tokens.extend(extra_tokens);
 
     let prices = get_native_prices(traded_tokens, native_price_estimator, timeout).await;
 

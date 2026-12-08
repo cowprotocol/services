@@ -258,6 +258,7 @@ lowercase. An order with every field set looks like this (hashes shortened):
   "fastPath": false,
   "waitForCow": true,
   "inMarket": true,
+  "volume": 2500.0,
   "ethflowData": {
     "userValidTo": 1793284991
   }
@@ -266,6 +267,37 @@ lowercase. An order with every field set looks like this (hashes shortened):
 
 `inMarket` is `OrderView::in_market` as the host passes it. The engine does not
 check it: the host must pass false when the order has no quote.
+
+`volume` is the size of the order in USD, as a double. The engine computes
+it from the amount that the order fixes: the `sellAmount` of a sell order and
+the `buyAmount` of a buy order. The other amount is only a limit that the user
+sets, so it does not measure the order. A threshold on `volume` needs no list
+of tokens, and it is the same amount on each chain.
+
+The engine converts the amount with `OrderView::native_prices` as the host
+passes them: the native price of the token and the native price of USD. The
+price of USD comes from the token that `usd-reference-token` names in
+`[fee-engine]`, e.g. USDC. The section must set it. `volume` is absent when
+the host has no price for the token or for USD: read it with `.?`. The hosts pass:
+
+- Autopilot auction: the auction's native prices.
+- Autopilot fast path: the prices stored with the quote's competition.
+- Orderbook quote: the prices the quote was computed with.
+- Orderbook order placement (fast-path check): the prices of the order's
+  quote, which the database stores with it.
+
+The autopilot stores a price as an integer number of native atoms per 1e18
+token atoms. The orderbook rounds its prices in the same way, so both
+services give a rule the same volume for the same quote.
+
+The quote and the auction get their prices from different estimators at
+different times. An order near a threshold can therefore match one rule
+when quoted and another in the auction, as with `inMarket`.
+
+```
+when: order.?volume.orValue(0.0) >= 100000.0
+fee:  volume(1)
+```
 
 `fastPath` and `waitForCow` are the execution modes the order asks for with
 the `enableFastPath` and `enableWaitForCow` app-data flags; at most one is

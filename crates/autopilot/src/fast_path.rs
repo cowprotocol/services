@@ -46,10 +46,12 @@ use {
     bigdecimal::BigDecimal,
     chrono::{DateTime, Utc},
     database::byte_array::ByteArray,
+    fee_engine::NativePrices,
     futures::{StreamExt, channel::mpsc},
     model::order::OrderKind,
     number::conversions::u256_to_big_decimal,
     price_estimation::native::to_normalized_price,
+    shared::fee_engine::auction_native_price,
     std::{
         collections::{BTreeMap, HashMap},
         sync::Arc,
@@ -216,11 +218,25 @@ impl FastPathHandler {
     ) -> Result<FastPathSettleAttempt, PreflightError> {
         let staged = pending.staged.ok_or(PreflightError::NoStagedData)?;
 
+        let prices = &staged.data.native_prices;
+        let native_prices = NativePrices {
+            sell_token: prices
+                .get(&pending.model_order.data.sell_token)
+                .map(auction_native_price),
+            buy_token: prices
+                .get(&pending.model_order.data.buy_token)
+                .map(auction_native_price),
+            usd: staged.data.usd_token_price.as_ref().map(|price| {
+                self.protocol_fees
+                    .usd_reference_token()
+                    .usd_native_price(price)
+            }),
+        };
         // Volume-only: fast-path settles at the quoted price, so any
         // policy that requires a surplus baseline doesn't apply.
         let (fee_policies, skipped) =
             self.protocol_fees
-                .auction_fees(&pending.model_order, None, Utc::now());
+                .auction_fees(&pending.model_order, None, native_prices, Utc::now());
         warn_skipped_rules(skipped);
         let volume_fee_policies: Vec<_> = fee_policies
             .into_iter()
