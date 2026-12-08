@@ -41,8 +41,9 @@ struct Config {
     #[serde(default = "default_gas_offset")]
     solution_gas_offset: i64,
 
-    /// Units of gas that get added to the gas estimate of orders that need a
-    /// flashloan to account for taking out and repaying the loan.
+    /// Units of gas that get added to the gas estimate of orders with a
+    /// flashloan hint. Covers taking out and repaying the flashloan plus
+    /// the hooks the orders usually come with.
     #[serde(default = "default_flashloan_gas_cost")]
     flashloan_gas_cost: u64,
 
@@ -97,12 +98,18 @@ pub async fn load(path: &Path) -> solver::Config {
 /// Returns minimum gas used for settling a single order.
 /// (not accounting for the cost of additional interactions)
 fn default_gas_offset() -> i64 {
-    SETTLEMENT_OVERHEAD.try_into().unwrap()
+    // Estimated by analysing the profitability of many orders. Using this
+    // as an offset made the solver break even.
+    166_391
 }
 
 /// Gas that flashloan orders (e.g. Aave debt swaps) typically need on top of a
 /// regular single order settlement. Besides the flashloan itself this covers
 /// the hooks that such orders usually come with.
 fn default_flashloan_gas_cost() -> u64 {
+    // Estimated using a similar strategy as [`default_gas_offset`] but this
+    // time specifically isolating flashloan orders as they use significantly
+    // more gas than "standard" orders. Applying this additional offset for
+    // flashloan orders made the solver break even again.
     625_000
 }

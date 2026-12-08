@@ -200,8 +200,11 @@ impl Inner {
                 let wrappers = request.wrappers.clone();
                 let solution = if order.sell.token == order.buy.token {
                     // When sell and buy tokens are the same, the solution does
-                    // not require routing and incurs no
-                    // additional gas since the liquidity comes from the user
+                    // not require any routing and we can reuse the order's
+                    // exchange rate. The final exchange rate will take the gas
+                    // costs into account, though. For that we still assume the
+                    // standard solution overhead and flashloan cost (if the
+                    // order uses a flashloan).
                     let (input, mut output) = match order.side {
                         Side::Sell => (order.sell, order.buy),
                         Side::Buy => (order.buy, order.sell),
