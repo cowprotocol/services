@@ -89,10 +89,11 @@ async fn register(
 }
 
 /// The hash a valid document is named by. Valid is a JSON object of at most
-/// `size_limit` bytes whose partner fees have the EVM schema's forms and a
-/// Solana address as recipient. The rest of the protocol `metadata` is not
-/// parsed: the EVM schema types its hooks and signer as EVM addresses, and no
-/// Solana component reads them.
+/// `size_limit` bytes whose `metadata`, if any, is an object, and whose
+/// partner fees have the EVM schema's forms and a Solana address as
+/// recipient. The rest of the protocol `metadata` is not parsed: the EVM
+/// schema types its hooks and signer as EVM addresses, and no Solana
+/// component reads them.
 pub fn validate(document: &str, size_limit: usize) -> Result<AppDataHash, String> {
     if document.len() > size_limit {
         return Err(format!(
@@ -100,8 +101,14 @@ pub fn validate(document: &str, size_limit: usize) -> Result<AppDataHash, String
             document.len()
         ));
     }
-    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(document)
+    let object = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(document)
         .map_err(|err| format!("app data is not a JSON object: {err}"))?;
+    if !matches!(
+        object.get("metadata"),
+        None | Some(serde_json::Value::Null | serde_json::Value::Object(_))
+    ) {
+        return Err("app data `metadata` is not a JSON object".to_owned());
+    }
     app_data::parse_partner_fees::<Pubkey>(document.as_bytes())
         .map_err(|err| format!("app data has an invalid partner fee: {err}"))?;
     Ok(AppDataHash(hash_full_app_data(document.as_bytes())))
@@ -245,6 +252,19 @@ mod tests {
                 "{partner_fee}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_metadata_that_is_not_an_object_is_refused() {
+        for metadata in [r#""x""#, "7", "true", "[]"] {
+            let err = validate(&format!(r#"{{"metadata":{metadata}}}"#), SIZE_LIMIT).unwrap_err();
+            assert_eq!(
+                err, "app data `metadata` is not a JSON object",
+                "{metadata}"
+            );
+        }
+        // `null` reads as no `metadata`, as on EVM.
+        assert!(validate(r#"{"metadata":null}"#, SIZE_LIMIT).is_ok());
     }
 
     #[test]
