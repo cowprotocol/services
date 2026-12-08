@@ -35,13 +35,10 @@ pub async fn post_order_handler(
 ) -> Response {
     let integrator = match integrator(&headers) {
         Ok(integrator) => integrator,
+        // Only our gateway sets the header, so an invalid value is our error.
         Err(description) => {
-            tracing::debug!(?order, description, "error creating order");
-            return (
-                StatusCode::BAD_REQUEST,
-                error("InvalidIntegrator", description),
-            )
-                .into_response();
+            tracing::error!(?order, description, "invalid integrator header");
+            return crate::api::internal_error_reply();
         }
     };
     state
@@ -71,6 +68,10 @@ fn integrator(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
         .to_str()
         .map_err(|_| "the X-Integrator header is not printable ASCII")?
         .trim();
+    // `to_str` accepts tabs, but a tab is not printable.
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return Err("the X-Integrator header is not printable ASCII");
+    }
     if value.len() > MAX_INTEGRATOR_LENGTH {
         return Err("the X-Integrator header is longer than 64 characters");
     }
@@ -480,5 +481,6 @@ mod tests {
         assert!(integrator(format!("{longest}a").as_bytes()).is_err());
 
         assert!(integrator("caf\u{e9}".as_bytes()).is_err());
+        assert!(integrator(b"a\tb").is_err());
     }
 }

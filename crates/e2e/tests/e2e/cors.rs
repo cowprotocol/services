@@ -68,13 +68,7 @@ async fn cors_preflight(web3: Web3) {
         .to_str()
         .unwrap()
         .to_lowercase();
-    for header in [
-        "origin",
-        "content-type",
-        "x-auth-token",
-        "x-appid",
-        "x-integrator",
-    ] {
+    for header in ["origin", "content-type", "x-auth-token", "x-appid"] {
         assert!(
             allow_headers.contains(header),
             "access-control-allow-headers missing {header}: {allow_headers}"
