@@ -828,46 +828,46 @@ impl RunLoop {
         driver: Arc<infra::Driver>,
         request: solve::Request,
     ) -> Result<Vec<competition::Solution>, SolveError> {
-        let (can_participate, response) = {
-            let driver = driver.clone();
-            let eth = self.eth.clone();
-            let timeout = request.time_until_deadline();
-            let mut handle = tokio::task::spawn(
-                async move {
-                    let fetch_response = driver.solve(request);
-                    let check_allowed = eth
-                        .contracts()
-                        .authenticator()
-                        .isSolver(driver.submission_address);
-                    tokio::join!(check_allowed.call(), fetch_response)
+        let eth = self.eth.clone();
+        let timeout = request.time_until_deadline();
+        let driver_ = driver.clone();
+        let fetch_response =
+            async move { driver_.solve(request).await.map_err(SolveError::Failure) };
+        let check_allowed = async move {
+            let allowed = eth
+                .contracts()
+                .authenticator()
+                .isSolver(driver.submission_address)
+                .call()
+                .await;
+            match allowed {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(SolveError::SolverDenyListed),
+                Err(err) => {
+                    tracing::error!(
+                        ?err,
+                        driver = %driver.name,
+                        ?driver.submission_address,
+                        "solver participation check failed"
+                    );
+                    Err(SolveError::SolverDenyListed)
                 }
-                .in_current_span(),
-            );
-            tokio::time::timeout(timeout, &mut handle)
-                .await
-                .map_err(|_| {
-                    // Abort the background task to prevent memory leaks
-                    handle.abort();
-                    SolveError::Timeout
-                })?
-                .context("could not finish the task")
-                .map_err(SolveError::Failure)?
-        };
-
-        let response = match (can_participate, response) {
-            (Ok(true), Ok(response)) => response,
-            (Ok(false), _) => return Err(SolveError::SolverDenyListed),
-            (Err(err), _) => {
-                tracing::error!(
-                    ?err,
-                    driver = %driver.name,
-                    ?driver.submission_address,
-                    "solver participation check failed"
-                );
-                return Err(SolveError::SolverDenyListed);
             }
-            (_, Err(err)) => return Err(SolveError::Failure(err)),
         };
+        // Whichever fails first drops the other, so a deny-listed solver can't
+        // hold up the auction.
+        let mut handle = tokio::task::spawn(
+            futures::future::try_join(check_allowed, fetch_response).in_current_span(),
+        );
+        let ((), response) = tokio::time::timeout(timeout, &mut handle)
+            .await
+            .map_err(|_| {
+                // Abort the background task to prevent memory leaks
+                handle.abort();
+                SolveError::Timeout
+            })?
+            .context("could not finish the task")
+            .map_err(SolveError::Failure)??;
 
         if response.solutions.is_empty() {
             return Err(SolveError::NoSolutions);
