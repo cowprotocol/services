@@ -58,13 +58,18 @@ pub async fn run(args: Args) {
         futures::future::try_join_all(config.solvers.iter().map(solver::Solver::new))
             .await
             .expect("failed to load solver signers");
-    let blockchain = Arc::new(blockchain::Solana::new(
-        rpc,
-        config.chain.settlement_program_id,
-    ));
+    let mut blockchain = blockchain::Solana::new(rpc, config.chain.settlement_program_id);
+    if let Some(endpoint) = &config.rpc.submission_endpoint {
+        blockchain = blockchain.with_submission(SolanaRPC::new_with_timeout_and_commitment(
+            endpoint,
+            config.rpc.request_timeout,
+            CommitmentConfig::confirmed(),
+            "submission",
+        ));
+    }
     let api = Api {
         addr: config.http.bind_address,
-        blockchain,
+        blockchain: Arc::new(blockchain),
         solvers,
         priority_fee: config.priority_fee,
     };

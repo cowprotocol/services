@@ -833,7 +833,7 @@ impl Competition {
             .blockchain
             .until_slot(
                 submission_deadline_slot,
-                self.blockchain.send_and_confirm_transaction(&transaction),
+                self.blockchain.send_and_confirm_settlement(&transaction),
             )
             .await
             .ok_or_else(|| {

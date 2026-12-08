@@ -114,6 +114,13 @@ pub struct Rpc {
     /// Timeout for individual RPC requests.
     #[serde(with = "humantime_serde")]
     pub request_timeout: Duration,
+    /// Endpoint that takes the `sendTransaction` of a settlement and of its
+    /// resends in place of `endpoint`, for example a transaction landing
+    /// service. The confirmation checks, the order creations and every other
+    /// request stay on `endpoint`. A failed send does not fall back to
+    /// `endpoint`. Absent means `endpoint` takes the settlements too.
+    #[serde(default)]
+    pub submission_endpoint: Option<url::Url>,
 }
 
 /// HTTP API server configuration.

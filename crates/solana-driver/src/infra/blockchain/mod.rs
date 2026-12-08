@@ -1,8 +1,8 @@
 //! The Solana blockchain adapter.
 //!
-//! Owns the RPC client, the settlement program id and the facts of each
-//! mint looked up so far. Mirrors the EVM driver's `infra/blockchain/mod.rs`
-//! (`struct Ethereum`).
+//! Owns the RPC client, the optional submission client, the settlement
+//! program id and the facts of each mint looked up so far. Mirrors the EVM
+//! driver's `infra/blockchain/mod.rs` (`struct Ethereum`).
 
 mod accounts;
 mod token;
@@ -67,6 +67,8 @@ pub struct BundleSimulation {
 /// The Solana blockchain adapter.
 pub struct Solana {
     rpc: SolanaRPC,
+    /// Takes the settlement transactions in place of `rpc` when set.
+    submission: Option<SolanaRPC>,
     program_id: Pubkey,
     /// The facts of each mint looked up so far. Entries never expire: a
     /// mint's owner and extensions change only if the mint is closed and
@@ -78,9 +80,17 @@ impl Solana {
     pub fn new(rpc: SolanaRPC, program_id: Pubkey) -> Self {
         Self {
             rpc,
+            submission: None,
             program_id,
             mints: Cache::new(MINT_CACHE_CAPACITY),
         }
+    }
+
+    /// Send settlement transactions through `submission` in place of the RPC
+    /// endpoint.
+    pub fn with_submission(mut self, submission: SolanaRPC) -> Self {
+        self.submission = Some(submission);
+        self
     }
 
     /// The settlement program id this driver settles against.
@@ -220,14 +230,36 @@ impl Solana {
         &self,
         transaction: &VersionedTransaction,
     ) -> Result<Signature, Error> {
-        let signature = self.rpc.send_transaction_once(transaction).await?;
+        self.send_and_confirm(&self.rpc, transaction).await
+    }
+
+    /// [`Self::send_and_confirm_transaction`] for a settlement: the
+    /// submission endpoint, when one is set, takes the first send and every
+    /// copy, and it may run no preflight. The confirmation always comes from
+    /// the RPC endpoint.
+    pub async fn send_and_confirm_settlement(
+        &self,
+        transaction: &VersionedTransaction,
+    ) -> Result<Signature, Error> {
+        let sender = self.submission.as_ref().unwrap_or(&self.rpc);
+        self.send_and_confirm(sender, transaction).await
+    }
+
+    /// Send `transaction` through `sender`, again every [`RESEND_INTERVAL`],
+    /// until the RPC endpoint reports its outcome.
+    async fn send_and_confirm(
+        &self,
+        sender: &SolanaRPC,
+        transaction: &VersionedTransaction,
+    ) -> Result<Signature, Error> {
+        let signature = sender.send_transaction_once(transaction).await?;
         loop {
             tokio::time::sleep(RESEND_INTERVAL).await;
             if let Some(outcome) = self.rpc.signature_status(&signature).await? {
                 return outcome.map(|()| signature).map_err(Error::from);
             }
             // The status decides the outcome, so a failed copy is only logged.
-            if let Err(err) = self.rpc.resend_transaction(transaction).await {
+            if let Err(err) = sender.resend_transaction(transaction).await {
                 tracing::debug!(?err, "transaction resend failed");
             }
         }
@@ -431,6 +463,64 @@ mod tests {
         assert!(
             solana
                 .send_and_confirm_transaction(&transaction)
+                .await
+                .is_err()
+        );
+    }
+
+    /// The submission endpoint takes the settlement and its copies at 400ms
+    /// and 800ms, so the next send gets its mismatched fourth answer and
+    /// fails. The RPC endpoint answers only the status checks and confirms at
+    /// the third one.
+    #[tokio::test(start_paused = true)]
+    async fn a_settlement_goes_out_through_the_submission_endpoint() {
+        let transaction = VersionedTransaction {
+            signatures: vec![Signature::from([1; 64])],
+            message: Default::default(),
+        };
+        let sent = json!(transaction.signatures[0].to_string());
+        let pending = json!({ "context": { "slot": 1 }, "value": [null] });
+        let submission = MocksMap::from_iter([
+            (RpcRequest::SendTransaction, sent.clone()),
+            (RpcRequest::SendTransaction, sent.clone()),
+            (RpcRequest::SendTransaction, sent),
+            (
+                RpcRequest::SendTransaction,
+                json!(Signature::from([2; 64]).to_string()),
+            ),
+        ]);
+        let rpc = MocksMap::from_iter([
+            (RpcRequest::GetSignatureStatuses, pending.clone()),
+            (RpcRequest::GetSignatureStatuses, pending),
+            (
+                RpcRequest::GetSignatureStatuses,
+                json!({
+                    "context": { "slot": 1 },
+                    "value": [{
+                        "slot": 1,
+                        "confirmations": null,
+                        "status": { "Ok": null },
+                        "err": null,
+                        "confirmationStatus": "confirmed",
+                    }],
+                }),
+            ),
+        ]);
+        let solana = Solana::new(
+            SolanaRPC::new_mock_with_mocks_map(rpc),
+            Pubkey::new_unique(),
+        )
+        .with_submission(SolanaRPC::new_mock_with_mocks_map(submission));
+        assert_eq!(
+            solana
+                .send_and_confirm_settlement(&transaction)
+                .await
+                .unwrap(),
+            transaction.signatures[0]
+        );
+        assert!(
+            solana
+                .send_and_confirm_settlement(&transaction)
                 .await
                 .is_err()
         );

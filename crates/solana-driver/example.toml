@@ -7,6 +7,11 @@ settlement-program-id = "J516Mv7YvvvJyMvNEca8tWNTJyDHbFpzwDZD96BNfR3w"
 [rpc]
 endpoint = "https://api.mainnet-beta.solana.com"
 request-timeout = "10s"
+# Optional. Takes the `sendTransaction` of every settlement in place of
+# `endpoint`, for example a transaction landing service. The confirmation
+# checks, the order creations and every other request stay on `endpoint`. A
+# failed send does not fall back to `endpoint`.
+# submission-endpoint = "https://landing.example.com"
 
 [priority-fee]
 # Optional; the values below are the defaults.

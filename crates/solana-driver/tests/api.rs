@@ -895,6 +895,37 @@ async fn settle_declares_the_compute_units_an_unsimulated_cut_was_priced_at() {
     assert_eq!(json["kind"], "FailedToSubmit");
 }
 
+/// The RPC mock accepts any settlement sent to it, so the failed send comes
+/// from the submission endpoint, which answers with a signature other than
+/// the transaction's own.
+#[tokio::test]
+async fn settle_sends_the_settlement_to_the_submission_endpoint() {
+    let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;
+    let (solver, _) = solver_with_keypair(engine).await;
+    let submission = SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter([(
+        RpcRequest::SendTransaction,
+        serde_json::json!(Signature::default().to_string()),
+    )]));
+    let api = api_with(vec![solver], simulation_mocks(100_000)).await;
+    let blockchain = Arc::into_inner(api.blockchain)
+        .unwrap()
+        .with_submission(submission);
+    let addr = spawn_api(Api {
+        blockchain: Arc::new(blockchain),
+        ..api
+    })
+    .await;
+
+    let body = call_solve(addr).await;
+    let solution_id = body["solutions"][0]["solutionId"].as_u64().unwrap();
+
+    let response = call_settle(addr, solution_id).await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let json: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(json["kind"], "FailedToSubmit");
+}
+
 #[tokio::test]
 async fn solve_keeps_the_first_of_duplicate_solution_ids() {
     // Both solutions use id 7 but different sell prices. `executedBuy`
