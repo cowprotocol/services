@@ -63,19 +63,28 @@ impl Unit {
         }
     }
 
-    /// Whether `field` (exactly `width()` bytes, big-endian) holds `stamp`.
+    /// Whether `field` (exactly `width()` bytes, big-endian) holds a timestamp
+    /// that has to move into the simulated block: `quoted_at` itself, or any
+    /// second after `simulated_at` up to `quoted_at`.
     ///
-    /// Makers stamp milliseconds with sub-second precision, so for that unit
-    /// any instant within the quoted second is the stamp.
-    fn holds(self, field: &[u8], stamp: u32) -> bool {
+    /// Makers stamp the block they quote for, but reference feeds (e.g. Pyth)
+    /// stamp the instant they published, anywhere in the slot. Either is ahead
+    /// of the simulated block, so the venue reverts unless it is moved back.
+    /// Timestamps at `simulated_at` or earlier are left alone: they are already
+    /// valid in the simulated block, or belong to a lane nobody requoted.
+    /// Milliseconds are compared by their whole second, since the block
+    /// timestamp the venue checks against is whole seconds.
+    fn holds_timestamp(self, field: &[u8], quoted_at: u32, simulated_at: u64) -> bool {
         // u64::from_be_bytes() but with &[u8] instead of [u8; 8]
         let value = field
             .iter()
             .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
-        match self {
-            Unit::Seconds => value == u64::from(stamp),
-            Unit::Millis => value / 1000 == u64::from(stamp),
-        }
+        let seconds = match self {
+            Unit::Seconds => value,
+            Unit::Millis => value / 1000,
+        };
+        let quoted_at = u64::from(quoted_at);
+        seconds == quoted_at || (simulated_at < seconds && seconds <= quoted_at)
     }
 
     /// Writes `timestamp` (unix seconds) into `field` in this unit.
@@ -91,27 +100,36 @@ impl Unit {
     }
 }
 
-/// The fields of `word` holding `stamp`, as (offset, unit) pairs.
+/// The fields of `word` holding a timestamp after `simulated_at` up to
+/// `quoted_at` (see [`Unit::holds_timestamp`]), as (offset, unit) pairs.
 ///
 /// We never match both units, since the same timestamp (base 10) interpreted in
 /// seconds and milliseconds bytes (base 16) never share any bytes.
-fn stamp_fields(word: &B256, stamp: u32) -> impl Iterator<Item = (usize, Unit)> + '_ {
+fn find_stamps(
+    word: &B256,
+    quoted_at: u32,
+    simulated_at: u64,
+) -> impl Iterator<Item = (usize, Unit)> + '_ {
     Unit::ALL.into_iter().flat_map(move |unit| {
         word.windows(unit.width())
             .enumerate()
-            .filter(move |(_, field)| unit.holds(field, stamp))
+            .filter(move |(_, field)| unit.holds_timestamp(field, quoted_at, simulated_at))
             .map(move |(offset, _)| (offset, unit))
     })
 }
 
-/// Whether `word` carries `stamp` anywhere, in any unit.
-fn carries_stamp(word: &B256, stamp: u32) -> bool {
-    stamp_fields(word, stamp).next().is_some()
+/// Whether `word` carries `quoted_at` anywhere, in any unit.
+fn carries_stamp(word: &B256, quoted_at: u32) -> bool {
+    // Simulated at `quoted_at` itself, no second lies in between, so only
+    // `quoted_at` matches.
+    find_stamps(word, quoted_at, u64::from(quoted_at))
+        .next()
+        .is_some()
 }
 
-/// Rewrites every field of `word` holding `stamp` to `timestamp`, in the unit
-/// and at the offset the venue keeps it. Words not carrying `stamp` are left
-/// untouched.
+/// Rewrites every field of `word` holding a timestamp after `simulated_at` up
+/// to `quoted_at` to `simulated_at`, in the unit and at the offset the venue
+/// keeps it. Words carrying no such timestamp are left untouched.
 ///
 /// Every match is rewritten rather than just the first. We wouldn't know which
 /// one to override. We could bail in this case, but the result would be the
@@ -120,17 +138,18 @@ fn carries_stamp(word: &B256, stamp: u32) -> bool {
 /// so a venue keeping more than one copy of its stamp — or a coincidence
 /// actually happening — is visible rather than inferred from a quote that
 /// mysteriously stopped verifying.
-fn restamp_word(word: &mut B256, stamp: u32, timestamp: u64) {
-    let fields: Vec<_> = stamp_fields(word, stamp).collect();
+fn restamp_word(word: &mut B256, quoted_at: u32, simulated_at: u64) {
+    let fields: Vec<_> = find_stamps(word, quoted_at, simulated_at).collect();
     if fields.len() > 1 {
         tracing::warn!(
             ?word,
-            stamp,
+            quoted_at,
+            simulated_at,
             "word carries several fields reading as timestamp; restamping all of them"
         );
     }
     for (offset, unit) in fields {
-        unit.write(timestamp, &mut word[offset..offset + unit.width()]);
+        unit.write(simulated_at, &mut word[offset..offset + unit.width()]);
     }
 }
 
@@ -212,22 +231,26 @@ impl SimulationOverrides {
     }
 }
 
-/// Moves the lanes quoted for `stamp` into the simulated block by rewriting
-/// their stamp to `timestamp`.
+/// Moves the lanes quoted for `quoted_at` into the simulated block by
+/// rewriting their stamp to `simulated_at`.
 ///
-/// Only words carrying `stamp` are rewritten. A lane the maker did not requote
-/// keeps its older stamp and stays dead, so the venue rejects it exactly as it
-/// would on chain; rewriting it too would forge liveness for a price nobody is
-/// quoting. Only the stamp bytes are touched, never the price bytes next to
-/// them.
-fn restamp(mut overrides: StateOverride, stamp: Option<u32>, timestamp: u64) -> StateOverride {
-    let Some(stamp) = stamp else {
+/// Only timestamps after `simulated_at` up to `quoted_at` are rewritten. A lane
+/// the maker did not requote keeps its older stamp and stays dead, so the venue
+/// rejects it exactly as it would on chain; rewriting it too would forge
+/// liveness for a price nobody is quoting. Only the stamp bytes are touched,
+/// never the price bytes next to them.
+fn restamp(
+    mut overrides: StateOverride,
+    quoted_at: Option<u32>,
+    simulated_at: u64,
+) -> StateOverride {
+    let Some(quoted_at) = quoted_at else {
         return overrides;
     };
     for account in overrides.values_mut() {
         let words = [account.state.as_mut(), account.state_diff.as_mut()];
         for word in words.into_iter().flatten().flat_map(B256Map::values_mut) {
-            restamp_word(word, stamp, timestamp);
+            restamp_word(word, quoted_at, simulated_at);
         }
     }
     overrides
@@ -948,9 +971,13 @@ mod tests {
             .iter()
             .next()
             .unwrap();
-        assert!(Unit::Millis.holds(&before[MILLIS_STAMP], QUOTED_AT));
-
         let simulated_at = QUOTED_AT - SPACING;
+        assert!(Unit::Millis.holds_timestamp(
+            &before[MILLIS_STAMP],
+            QUOTED_AT,
+            simulated_at.into()
+        ));
+
         let restamped = restamp(original.clone(), stamp, simulated_at.into());
         let after = restamped[&venue].state_diff.as_ref().unwrap()[slot];
 
@@ -976,10 +1003,23 @@ mod tests {
         let expected: B256 = "0x5f3f82df171805f5e2f401018738ad0713148735fecc13140001a07bb2af5800"
             .parse()
             .unwrap();
+        // Metric's Pyth reference oracle carries the publish time within the
+        // slot (1788781709400ms, 5.6s before `quoted_at`) at bytes 14..20.
+        let pyth_original: B256 =
+            "0x000000000000000000000000000001a07bb2c858ffff025400000004bf966209"
+                .parse()
+                .unwrap();
+        let pyth_expected: B256 =
+            "0x000000000000000000000000000001a07bb2af58ffff025400000004bf966209"
+                .parse()
+                .unwrap();
         let (quoted_at, simulated_at) = (1_788_781_715u32, 1_788_781_703u64);
         let mut venues = Venues::default();
         venues.update(
-            registry_venue(Address::ZERO, &[(lane(1), original)]),
+            registry_venue(
+                Address::ZERO,
+                &[(lane(1), original), (lane(2), pyth_original)],
+            ),
             Some(quoted_at),
         );
         let (sender, receiver) = watch::channel(non_empty_snapshot(0, Instant::now()));
@@ -988,10 +1028,12 @@ mod tests {
 
         let overrides = handle.overrides_for(25_925_279, simulated_at).unwrap();
         assert_eq!(lanes_of(&overrides)[&lane(1)], expected);
+        assert_eq!(lanes_of(&overrides)[&lane(2)], pyth_expected);
 
         // Simulated at the block it was quoted for, the word is already right.
         let overrides = handle.overrides_for(25_925_280, quoted_at.into()).unwrap();
         assert_eq!(lanes_of(&overrides)[&lane(1)], original);
+        assert_eq!(lanes_of(&overrides)[&lane(2)], pyth_original);
     }
 
     #[test]
@@ -1002,7 +1044,7 @@ mod tests {
         let mut word = B256::from([0xab; 32]);
         word[28..].copy_from_slice(&QUOTED_AT.to_be_bytes());
         assert_eq!(
-            stamp_fields(&word, QUOTED_AT).collect::<Vec<_>>(),
+            find_stamps(&word, QUOTED_AT, simulated_at.into()).collect::<Vec<_>>(),
             [(28, Unit::Seconds)]
         );
         restamp_word(&mut word, QUOTED_AT, simulated_at.into());
@@ -1013,7 +1055,7 @@ mod tests {
         let mut word = B256::from([0xab; 32]);
         word[8..16].copy_from_slice(&(u64::from(QUOTED_AT) * 1000 + 999).to_be_bytes());
         assert_eq!(
-            stamp_fields(&word, QUOTED_AT).collect::<Vec<_>>(),
+            find_stamps(&word, QUOTED_AT, simulated_at.into()).collect::<Vec<_>>(),
             [(10, Unit::Millis)]
         );
         restamp_word(&mut word, QUOTED_AT, simulated_at.into());
@@ -1026,6 +1068,35 @@ mod tests {
         word[..4].copy_from_slice(&(QUOTED_AT - 1).to_be_bytes());
         word[MILLIS_STAMP].copy_from_slice(&((u64::from(QUOTED_AT) + 1) * 1000).to_be_bytes()[2..]);
         assert!(!carries_stamp(&word, QUOTED_AT));
+
+        // In-slot timestamps match down to `simulated_at + 1`, while
+        // `simulated_at` itself stays stale regardless of the chain's block
+        // time (e.g. 2s), in either unit.
+        let short_slot_parent = u64::from(QUOTED_AT - 2);
+        let mut word = B256::from([0xab; 32]);
+        word[..STAMP_LEN].copy_from_slice(&(QUOTED_AT - 1).to_be_bytes());
+        assert_eq!(
+            find_stamps(&word, QUOTED_AT, short_slot_parent).collect::<Vec<_>>(),
+            [(0, Unit::Seconds)]
+        );
+        word[..STAMP_LEN].copy_from_slice(&(QUOTED_AT - 2).to_be_bytes());
+        assert!(
+            find_stamps(&word, QUOTED_AT, short_slot_parent)
+                .next()
+                .is_none()
+        );
+        let mut word = B256::from([0xab; 32]);
+        word[MILLIS_STAMP].copy_from_slice(&((short_slot_parent + 1) * 1000).to_be_bytes()[2..]);
+        assert_eq!(
+            find_stamps(&word, QUOTED_AT, short_slot_parent).collect::<Vec<_>>(),
+            [(MILLIS_STAMP.start, Unit::Millis)]
+        );
+        word[MILLIS_STAMP].copy_from_slice(&(short_slot_parent * 1000 + 999).to_be_bytes()[2..]);
+        assert!(
+            find_stamps(&word, QUOTED_AT, short_slot_parent)
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1037,7 +1108,7 @@ mod tests {
         word[..4].copy_from_slice(&QUOTED_AT.to_be_bytes());
         word[16..20].copy_from_slice(&QUOTED_AT.to_be_bytes());
         assert_eq!(
-            stamp_fields(&word, QUOTED_AT).collect::<Vec<_>>(),
+            find_stamps(&word, QUOTED_AT, simulated_at.into()).collect::<Vec<_>>(),
             [(0, Unit::Seconds), (16, Unit::Seconds)]
         );
 
