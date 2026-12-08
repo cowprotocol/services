@@ -2015,34 +2015,38 @@ fn classic_lookup(
 
 /// `lookup`, answering the order account lookup up to the buy token account
 /// or wallet, followed by `intent`'s sell token account: an initialized
-/// account of its sell mint that its owner owns, allowing the settlement
-/// state PDA the sell amount.
+/// account of its sell mint that its owner owns, holding the sell amount and
+/// allowing the settlement state PDA all of it.
 fn with_sell_account(
     mut lookup: serde_json::Value,
     intent: &cow_settlement_interface::data::intent::OrderIntent,
 ) -> serde_json::Value {
+    let sell_amount = intent.sell_amount.get();
     lookup["value"]
         .as_array_mut()
         .unwrap()
         .push(sell_account_json(
             &intent.sell.mint,
             &intent.owner,
-            intent.sell_amount.get(),
+            sell_amount,
+            sell_amount,
         ));
     lookup
 }
 
-/// `owner`'s initialized SPL Token account of `mint`, allowing the settlement
-/// state PDA `allowance`.
+/// `owner`'s initialized SPL Token account of `mint`, holding `amount` and
+/// allowing the settlement state PDA `allowance`.
 fn sell_account_json(
     mint: &solana_sdk::pubkey::Pubkey,
     owner: &solana_sdk::pubkey::Pubkey,
+    amount: u64,
     allowance: u64,
 ) -> serde_json::Value {
     let mut data = vec![0; spl_token_interface::state::Account::LEN];
     spl_token_interface::state::Account {
         mint: *mint,
         owner: *owner,
+        amount,
         delegate: Some(state_pda()).into(),
         delegated_amount: allowance,
         state: spl_token_interface::state::AccountState::Initialized,
@@ -2992,7 +2996,8 @@ async fn create_order_checks_the_buy_token_account() {
 /// The sell token account must be the owner's unfrozen account of the sell
 /// mint. A missing one, or a system account holding only lamports, passes
 /// only when the bundle creates it. Unless the bundle approves it, the account
-/// must allow the settlement state PDA the sell amount. The lookup answers the
+/// must allow the settlement state PDA the sell amount. It must hold the sell
+/// amount, counting the SOL the wrap syncs into it. The lookup answers the
 /// sell and buy mints, the Clock sysvar, the buy token account, then the sell
 /// token account.
 #[tokio::test]
@@ -3011,6 +3016,9 @@ async fn create_order_checks_the_sell_token_account() {
         creation_tx(funder, &owner, &wrapped, preparations[1..].to_vec(), true);
     let wrap_without_approve =
         creation_tx(funder, &owner, &wrapped, preparations[..3].to_vec(), true);
+    let mut unsynced = preparations.clone();
+    unsynced.remove(2);
+    let wrap_without_sync = creation_tx(funder, &owner, &wrapped, unsynced, true);
     let token = sponsored_intent(owner.pubkey(), false);
     let sell = creation_tx(funder, &owner, &token, vec![], true);
     let mint = buy_mint(&token);
@@ -3098,6 +3106,13 @@ async fn create_order_checks_the_sell_token_account() {
             "InsufficientAllowance",
         ),
         (
+            "missing wSOL account the wrap funds without syncing it",
+            &wrap_without_sync,
+            None,
+            lookup(MISSING, MISSING),
+            "InsufficientBalance",
+        ),
+        (
             "token account of another owner",
             &sell,
             None,
@@ -3131,9 +3146,19 @@ async fn create_order_checks_the_sell_token_account() {
             None,
             lookup(
                 MISSING,
-                sell_account_json(&token.sell.mint, &owner.pubkey(), 999),
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000, 999),
             ),
             "InsufficientAllowance",
+        ),
+        (
+            "the owner's token account holding less than the sell amount",
+            &sell,
+            None,
+            lookup(
+                MISSING,
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 999, 1_000),
+            ),
+            "InsufficientBalance",
         ),
         (
             "the owner's token account",
@@ -3141,7 +3166,7 @@ async fn create_order_checks_the_sell_token_account() {
             None,
             lookup(
                 MISSING,
-                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000),
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000, 1_000),
             ),
             PASSED_ACCOUNT_CHECKS,
         ),
@@ -3151,7 +3176,7 @@ async fn create_order_checks_the_sell_token_account() {
             Some(receiver.to_string()),
             lookup(
                 account(&mint, &receiver),
-                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000),
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000, 1_000),
             ),
             PASSED_ACCOUNT_CHECKS,
         ),

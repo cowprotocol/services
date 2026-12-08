@@ -283,7 +283,8 @@ paths:
         unfrozen account of the sell mint, or, for a native SOL sell, missing
         and created by the transaction at the owner's associated token
         address. Without the approve step it must already allow the
-        settlement delegate the sell amount. The
+        settlement delegate the sell amount. It must hold the sell amount,
+        counting the SOL the transaction wraps and syncs into it. The
         transaction must not create the buy token account: it must already
         receive the buy mint, or be the associated token account of the
         owner, or of the `receiver` the request names, which the settlement
@@ -394,7 +395,9 @@ paths:
             is not the owner's unfrozen account of the sell mint
             (`InvalidSellTokenAccount`), an approval below the sell amount,
             or without the approve step a sell token account allowing the
-            settlement state PDA less (`InsufficientAllowance`), a
+            settlement state PDA less (`InsufficientAllowance`), a sell token
+            account holding less than the sell amount, counting the SOL the
+            bundle wraps (`InsufficientBalance`), a
             `receiver` the buy token account does not belong to
             (`InvalidBuyTokenAccount`), a missing
             owner signature (`InvalidSignature`), a validTo below the minimum

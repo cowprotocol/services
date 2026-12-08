@@ -114,6 +114,7 @@ enum PlacementError {
     InvalidNativeBuy(&'static str),
     InvalidSellTokenAccount,
     InsufficientAllowance,
+    InsufficientBalance,
     InvalidBuyTokenAccount,
     InsufficientValidTo,
     ExcessiveValidTo,
@@ -158,6 +159,11 @@ impl From<PlacementError> for error::Reply {
             PlacementError::InsufficientAllowance => (
                 "InsufficientAllowance",
                 "the sell token account must allow the settlement state PDA the sell amount",
+            ),
+            PlacementError::InsufficientBalance => (
+                "InsufficientBalance",
+                "the sell token account must hold the sell amount, counting the SOL the bundle \
+                 wraps",
             ),
             PlacementError::InvalidBuyTokenAccount => (
                 "InvalidBuyTokenAccount",
@@ -590,7 +596,8 @@ fn validate(
 /// account that is missing without the bundle creating it or is not the
 /// owner's unfrozen account of the sell mint, a sell token account allowing
 /// the settlement state PDA less than the sell amount without the bundle
-/// approving it, a preparation step naming a token program that does not own
+/// approving it or holding less than the sell amount once the bundle wraps SOL
+/// into it, a preparation step naming a token program that does not own
 /// its mint, a native SOL buy paying an account the System Program does not
 /// own or leaving its wallet under the rent-exempt minimum, a receiver the buy
 /// token account does not belong to, and a token buy whose buy token account
@@ -642,7 +649,10 @@ async fn check_accounts(
     let approves = preparations
         .iter()
         .any(|step| matches!(step, PreparationStep::Approve { .. }));
-    match existing {
+    let syncs = preparations
+        .iter()
+        .any(|step| matches!(step, PreparationStep::WrapSync { .. }));
+    let held = match existing {
         Some(found) => {
             let state = sellable_token_account(found, &sell, &owner)
                 .ok_or(PlacementError::InvalidSellTokenAccount)?;
@@ -650,11 +660,24 @@ async fn check_accounts(
             if !approves && allowance(&state, &state_pda) < order.sell_amount {
                 return Err(PlacementError::InsufficientAllowance.into());
             }
+            state.amount
         }
         None if !creates => return Err(PlacementError::InvalidSellTokenAccount.into()),
         // A created account delegates nothing.
         None if !approves => return Err(PlacementError::InsufficientAllowance.into()),
-        None => {}
+        None => 0,
+    };
+    // Wrapped SOL counts only once synced. A lower bound: the sync also counts
+    // lamports already in the account.
+    let wrapped = preparations
+        .iter()
+        .find_map(|step| match step {
+            PreparationStep::WrapTransfer { lamports } if syncs => Some(*lamports),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if held.saturating_add(wrapped) < order.sell_amount {
+        return Err(PlacementError::InsufficientBalance.into());
     }
     // The receiver only names whose account the payout lands in: the wallet
     // itself for a native SOL buy, the wallet the buy token account is the
@@ -1042,7 +1065,7 @@ enum PreparationStep {
     /// Creates the owner's wSOL account, idempotently.
     WrapCreate { token_program: Pubkey },
     /// Moves the owner's SOL into the wSOL account.
-    WrapTransfer,
+    WrapTransfer { lamports: u64 },
     /// Syncs the wSOL account's balance with its lamports.
     WrapSync { token_program: Pubkey },
     /// Delegates at least the sell amount to the settlement state PDA.
@@ -1055,7 +1078,7 @@ impl PreparationStep {
     fn rank(&self) -> u8 {
         match self {
             Self::WrapCreate { .. } => 1,
-            Self::WrapTransfer => 2,
+            Self::WrapTransfer { .. } => 2,
             Self::WrapSync { .. } => 3,
             Self::Approve { .. } => 4,
         }
@@ -1063,10 +1086,10 @@ impl PreparationStep {
 
     fn token_program(&self) -> Option<Pubkey> {
         match self {
-            Self::WrapCreate { token_program, .. }
+            Self::WrapCreate { token_program }
             | Self::WrapSync { token_program }
             | Self::Approve { token_program } => Some(*token_program),
-            Self::WrapTransfer => None,
+            Self::WrapTransfer { .. } => None,
         }
     }
 }
@@ -1176,14 +1199,12 @@ fn preparation_step(
     let wrapped_sell = intent.sell.mint == spl_token_interface::native_mint::ID;
 
     if *program == solana_system_interface::program::ID {
-        if !matches!(
-            bincode::deserialize(&instruction.data),
-            Ok(SystemInstruction::Transfer { .. })
-        ) {
+        let Ok(SystemInstruction::Transfer { lamports }) = bincode::deserialize(&instruction.data)
+        else {
             return Err(PlacementError::InvalidTransaction(
                 "only a transfer is accepted from the system program",
             ));
-        }
+        };
         let [from, to] = accounts[..] else {
             return Err(PlacementError::InvalidTransaction(
                 "a wrap transfer names a sender and a recipient",
@@ -1204,7 +1225,7 @@ fn preparation_step(
                 "the wrap transfer must fund the sell token account",
             ));
         }
-        Ok(PreparationStep::WrapTransfer)
+        Ok(PreparationStep::WrapTransfer { lamports })
     } else if is_token_program(program) {
         let token_program = *program;
         // Token-2022 encodes these instructions the way SPL Token does.
