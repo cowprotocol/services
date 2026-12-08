@@ -6,10 +6,12 @@ use {
     moka::sync::Cache,
     number::serialization::HexOrDecimalU256,
     serde::{Deserialize, Deserializer, Serialize, Serializer, de},
-    serde_with::serde_as,
+    serde_with::{DisplayFromStr, de::DeserializeAsWrap, serde_as},
     std::{
         fmt::{self, Display},
+        marker::PhantomData,
         slice::Iter,
+        str::FromStr,
     },
 };
 
@@ -104,12 +106,14 @@ pub struct ReplacedOrder {
     pub uid: OrderUid,
 }
 
+/// A fee an integrator asks for, paid to `recipient`. Generic over the
+/// recipient because its address form is the chain's.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[cfg_attr(any(test, feature = "test_helpers"), derive(Serialize))]
-pub struct PartnerFee {
+pub struct PartnerFee<Recipient = Address> {
     #[serde(flatten)]
     pub policy: FeePolicy,
-    pub recipient: Address,
+    pub recipient: Recipient,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -317,6 +321,45 @@ pub fn parse(full_app_data: &[u8]) -> Result<ProtocolAppData, serde_json::Error>
         // If the key doesn't exist, default. Makes life easier for API
         // consumers, who don't care about protocol app data.
         .unwrap_or_default())
+}
+
+/// The partner fees of a document that writes each recipient in the string
+/// form of `Recipient`. Unlike [`parse`], which types every address of the
+/// `metadata` as EVM's, it reads nothing else of it.
+pub fn parse_partner_fees<Recipient>(
+    full_app_data: &[u8],
+) -> Result<Vec<PartnerFee<Recipient>>, serde_json::Error>
+where
+    Recipient: FromStr,
+    Recipient::Err: Display,
+{
+    #[derive(Deserialize)]
+    #[serde(bound = "Recipient: FromStr, Recipient::Err: Display")]
+    struct Document<Recipient> {
+        metadata: Option<Metadata<Recipient>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(
+        rename_all = "camelCase",
+        bound = "Recipient: FromStr, Recipient::Err: Display"
+    )]
+    struct Metadata<Recipient> {
+        #[serde(default)]
+        partner_fee: PartnerFees<DeserializeAsWrap<Recipient, DisplayFromStr>>,
+    }
+
+    let document = serde_json::from_slice::<Document<Recipient>>(full_app_data)?;
+    Ok(document
+        .metadata
+        .map(|metadata| metadata.partner_fee.0)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|fee| PartnerFee {
+            policy: fee.policy,
+            recipient: fee.recipient.into_inner(),
+        })
+        .collect())
 }
 
 /// The wire form of [`ProtocolAppData`], mirroring the flat JSON `metadata`
@@ -582,29 +625,35 @@ impl<'de> Deserialize<'de> for OrderUid {
 }
 
 /// A list containing all the partner fees
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(
     any(test, feature = "test_helpers"),
     derive(Serialize),
     serde(transparent)
 )]
-pub struct PartnerFees(Vec<PartnerFee>);
+pub struct PartnerFees<Recipient = Address>(Vec<PartnerFee<Recipient>>);
 
-impl PartnerFees {
-    pub fn iter(&self) -> Iter<'_, PartnerFee> {
+impl<Recipient> PartnerFees<Recipient> {
+    pub fn iter(&self) -> Iter<'_, PartnerFee<Recipient>> {
         self.0.iter()
     }
 }
 
-impl<'de> Deserialize<'de> for PartnerFees {
+impl<Recipient> Default for PartnerFees<Recipient> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, Recipient: Deserialize<'de>> Deserialize<'de> for PartnerFees<Recipient> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        struct PartnerFeesVisitor;
+        struct PartnerFeesVisitor<Recipient>(PhantomData<Recipient>);
 
-        impl<'de> de::Visitor<'de> for PartnerFeesVisitor {
-            type Value = PartnerFees;
+        impl<'de, Recipient: Deserialize<'de>> de::Visitor<'de> for PartnerFeesVisitor<Recipient> {
+            type Value = PartnerFees<Recipient>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a single partner fee object or an array of partner fees")
@@ -622,13 +671,14 @@ impl<'de> Deserialize<'de> for PartnerFees {
             where
                 A: de::SeqAccess<'de>,
             {
-                let fees =
-                    Vec::<PartnerFee>::deserialize(de::value::SeqAccessDeserializer::new(seq))?;
+                let fees = Vec::<PartnerFee<Recipient>>::deserialize(
+                    de::value::SeqAccessDeserializer::new(seq),
+                )?;
                 Ok(PartnerFees(fees))
             }
         }
 
-        deserializer.deserialize_any(PartnerFeesVisitor)
+        deserializer.deserialize_any(PartnerFeesVisitor(PhantomData))
     }
 }
 
@@ -1107,6 +1157,129 @@ mod tests {
                 err.to_string().contains("mutually exclusive"),
                 "{conflicting}: {err}",
             );
+        }
+    }
+
+    /// A recipient form other than EVM's: lowercase letters only.
+    #[derive(Debug, Eq, PartialEq)]
+    struct Lowercase(String);
+
+    impl FromStr for Lowercase {
+        type Err = &'static str;
+
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            if s.chars().all(|c| c.is_ascii_lowercase()) {
+                Ok(Self(s.to_owned()))
+            } else {
+                Err("not lowercase letters")
+            }
+        }
+    }
+
+    fn lowercase(policy: FeePolicy, recipient: &str) -> PartnerFee<Lowercase> {
+        PartnerFee {
+            policy,
+            recipient: Lowercase(recipient.to_owned()),
+        }
+    }
+
+    #[test]
+    fn partner_fees_parse_in_another_recipient_form() {
+        let single = r#"{"metadata":{"partnerFee":{"bps":100,"recipient":"alice"}}}"#;
+        assert_eq!(
+            parse_partner_fees::<Lowercase>(single.as_bytes()).unwrap(),
+            [lowercase(FeePolicy::Volume { bps: 100 }, "alice")],
+        );
+
+        let many = r#"{"metadata":{"partnerFee":[
+            {"volumeBps":1000,"recipient":"alice"},
+            {"surplusBps":100,"maxVolumeBps":10,"recipient":"bob"},
+            {"priceImprovementBps":200,"maxVolumeBps":20,"recipient":"carol"}
+        ]}}"#;
+        assert_eq!(
+            parse_partner_fees::<Lowercase>(many.as_bytes()).unwrap(),
+            [
+                lowercase(FeePolicy::Volume { bps: 1000 }, "alice"),
+                lowercase(
+                    FeePolicy::Surplus {
+                        bps: 100,
+                        max_volume_bps: 10,
+                    },
+                    "bob",
+                ),
+                lowercase(
+                    FeePolicy::PriceImprovement {
+                        bps: 200,
+                        max_volume_bps: 20,
+                    },
+                    "carol",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn partner_fees_parse_like_the_protocol_app_data() {
+        let document = br#"{"metadata":{"partnerFee":[
+            {"bps":100,"recipient":"0x0202020202020202020202020202020202020202"},
+            {"surplusBps":100,"maxVolumeBps":10,"recipient":"0x0101010101010101010101010101010101010101"}
+        ]}}"#;
+        assert_eq!(
+            parse_partner_fees::<Address>(document).unwrap(),
+            parse(document).unwrap().partner_fee.0,
+        );
+    }
+
+    #[test]
+    fn partner_fees_read_nothing_else_of_the_metadata() {
+        for document in [
+            EMPTY,
+            r#"{"appCode":"CoW Swap"}"#,
+            r#"{"metadata":null}"#,
+            r#"{"metadata":{}}"#,
+            // What the protocol app data rejects: a hook target and a signer
+            // that are no EVM addresses, and two execution modes at once.
+            r#"{"metadata":{
+                "hooks":{"pre":[{"target":"alice","callData":"0x","gasLimit":"1"}]},
+                "signer":"bob",
+                "enableFastPath":true,
+                "validFrom":1700000000
+            }}"#,
+        ] {
+            assert_eq!(
+                parse_partner_fees::<Lowercase>(document.as_bytes()).unwrap(),
+                [],
+                "{document}"
+            );
+        }
+    }
+
+    #[test]
+    fn partner_fees_reject_a_malformed_fee() {
+        for (partner_fee, expected) in [
+            (r#"{"bps":100,"recipient":"0xAb"}"#, "not lowercase letters"),
+            (r#"{"bps":100,"recipient":7}"#, "expected a string"),
+            (r#"{"bps":100}"#, "missing field `recipient`"),
+            (r#"{"recipient":"alice"}"#, "unknown fee policy format"),
+            (
+                r#"{"bps":100,"volumeBps":100,"recipient":"alice"}"#,
+                "unknown fee policy format",
+            ),
+            (
+                r#"{"surplusBps":100,"recipient":"alice"}"#,
+                "unknown fee policy format",
+            ),
+            (r#"{"bps":1.5,"recipient":"alice"}"#, "invalid type"),
+            (
+                r#"[{"bps":100,"recipient":"alice"},{"bps":100}]"#,
+                "missing field `recipient`",
+            ),
+            ("null", "a single partner fee object or an array"),
+            (r#""alice""#, "a single partner fee object or an array"),
+        ] {
+            let document = format!(r#"{{"metadata":{{"partnerFee":{partner_fee}}}}}"#);
+            let err = parse_partner_fees::<Lowercase>(document.as_bytes()).unwrap_err();
+            assert!(err.to_string().contains(expected), "{partner_fee}: {err}");
         }
     }
 }
