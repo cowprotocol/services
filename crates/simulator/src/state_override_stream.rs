@@ -66,14 +66,6 @@ impl Unit {
     /// Whether `field` (exactly `width()` bytes, big-endian) holds a timestamp
     /// that has to move into the simulated block: `quoted_at` itself, or any
     /// second after `simulated_at` up to `quoted_at`.
-    ///
-    /// Makers stamp the block they quote for, but reference feeds (e.g. Pyth)
-    /// stamp the instant they published, anywhere in the slot. Either is ahead
-    /// of the simulated block, so the venue reverts unless it is moved back.
-    /// Timestamps at `simulated_at` or earlier are left alone: they are already
-    /// valid in the simulated block, or belong to a lane nobody requoted.
-    /// Milliseconds are compared by their whole second, since the block
-    /// timestamp the venue checks against is whole seconds.
     fn holds_timestamp(self, field: &[u8], quoted_at: u32, simulated_at: u64) -> bool {
         // u64::from_be_bytes() but with &[u8] instead of [u8; 8]
         let value = field
