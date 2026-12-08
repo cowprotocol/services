@@ -96,6 +96,7 @@ impl ExternalTradeFinder {
         let fut = move |query: &Query| {
             let query = query.clone();
             let id = observe::tracing::distributed::request_id::from_current_span();
+            let headers = tracing_headers();
             let client = self.client.clone();
             let quote_endpoint = self.quote_endpoint.clone();
             let quote_ids = self.quote_ids.clone();
@@ -125,14 +126,11 @@ impl ExternalTradeFinder {
                         .get(quote_endpoint)
                         .timeout(query.timeout)
                         .query(&order)
-                        .headers(tracing_headers())
+                        .headers(headers)
                         .header(header::CONTENT_TYPE, "application/json")
                         .header(header::ACCEPT, "application/json");
                     if query.block_dependent {
                         request = request.header("X-Current-Block-Hash", block_hash.to_string())
-                    }
-                    if let Some(ref id) = id {
-                        request = request.header("X-REQUEST-ID", id.clone());
                     }
 
                     let response = request

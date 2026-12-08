@@ -1,5 +1,5 @@
 use {
-    crate::request_id::{SPAN_NAME, request_id},
+    crate::request_id::{INTEGRATOR_HEADER, SPAN_NAME, request_id},
     axum::http::Request,
     opentelemetry::{global, trace::TraceContextExt},
     opentelemetry_http::HeaderExtractor,
@@ -27,7 +27,7 @@ pub fn make_span<B>(request: &Request<B>) -> Span {
     // The span records the integrator only when the request has the header.
     let integrator = request
         .headers()
-        .get("X-Integrator")
+        .get(INTEGRATOR_HEADER)
         .map(|header| String::from_utf8_lossy(header.as_bytes()).into_owned());
 
     let span = info_span!(

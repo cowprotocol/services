@@ -429,9 +429,6 @@ impl DefaultZeroExApi {
                     self.block_stream.borrow().hash.to_string(),
                 );
             };
-            if let Some(id) = observe::tracing::distributed::request_id::from_current_span() {
-                request = request.header("X-REQUEST-ID", id);
-            }
 
             let response = request.send().await.map_err(ZeroExResponseError::Send)?;
 

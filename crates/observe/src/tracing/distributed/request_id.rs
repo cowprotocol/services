@@ -31,7 +31,7 @@ use {
 };
 
 pub(crate) fn request_id(headers: &HeaderMap<HeaderValue>) -> String {
-    if let Some(header) = headers.get("X-Request-ID") {
+    if let Some(header) = headers.get(REQUEST_ID_HEADER) {
         String::from_utf8_lossy(header.as_bytes()).to_string()
     } else {
         // Random, so that ids stay unique across replicas and restarts.
@@ -48,8 +48,20 @@ pub fn info_span(request_id: String) -> Span {
     tracing::info_span!(SPAN_NAME, request_id = request_id)
 }
 
+/// Name of the span field that stores the integrator of the request.
+pub(crate) const INTEGRATOR_FIELD: &str = "integrator";
+/// Header that carries the request id to the next service.
+pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Header that carries the integrator to the next service.
+pub(crate) const INTEGRATOR_HEADER: &str = "x-integrator";
+
 /// Looks up the request id from the current tracing span.
 pub fn from_current_span() -> Option<String> {
+    info_from_current_span().map(|info| info.request_id)
+}
+
+/// Looks up the request id and the integrator from the closest request span.
+pub(crate) fn info_from_current_span() -> Option<RequestInfo> {
     let mut result = None;
 
     Span::current().with_subscriber(|(id, sub)| {
@@ -62,8 +74,8 @@ pub fn from_current_span() -> Option<String> {
         };
         let mut current_span = registry.span(id);
         while let Some(span) = current_span {
-            if let Some(request_id) = span.extensions().get::<RequestId>() {
-                result = Some(request_id.0.clone());
+            if let Some(info) = span.extensions().get::<RequestInfo>() {
+                result = Some(info.clone());
                 return;
             }
             current_span = span.parent();
@@ -73,8 +85,12 @@ pub fn from_current_span() -> Option<String> {
     result
 }
 
-/// Request id recovered from a tracing span.
-struct RequestId(String);
+/// Request id and integrator recovered from a tracing span.
+#[derive(Clone)]
+pub(crate) struct RequestInfo {
+    pub request_id: String,
+    pub integrator: Option<String>,
+}
 
 /// Tracing layer that allows us to recover the request id
 /// from the current tracing span.
@@ -92,23 +108,32 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RequestIdLay
             return;
         }
 
-        struct RequestIdVisitor(Option<RequestId>);
+        #[derive(Default)]
+        struct RequestIdVisitor {
+            request_id: Option<String>,
+            integrator: Option<String>,
+        }
         impl Visit for RequestIdVisitor {
             // empty body because we want to use `record_str()` anyway
             fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 
             fn record_str(&mut self, field: &Field, value: &str) {
-                if field.name() == SPAN_FIELD {
-                    self.0 = Some(RequestId(value.to_string()));
+                match field.name() {
+                    SPAN_FIELD => self.request_id = Some(value.to_string()),
+                    INTEGRATOR_FIELD => self.integrator = Some(value.to_string()),
+                    _ => {}
                 }
             }
         }
 
-        let mut visitor = RequestIdVisitor(None);
+        let mut visitor = RequestIdVisitor::default();
         attrs.values().record(&mut visitor);
 
-        if let Some(request_id) = visitor.0 {
-            span.extensions_mut().insert(request_id);
+        if let Some(request_id) = visitor.request_id {
+            span.extensions_mut().insert(RequestInfo {
+                request_id,
+                integrator: visitor.integrator,
+            });
         }
     }
 }

@@ -165,8 +165,8 @@ impl Driver {
             .post(url)
             .json(request)
             .timeout(timeout)
-            .header("X-REQUEST-ID", auction_id.to_string())
             .headers(tracing_headers())
+            .header("X-REQUEST-ID", auction_id.to_string())
             .send()
             .await
             .context("send")?;
@@ -199,11 +199,7 @@ impl Driver {
         );
 
         let request = self.client.post(url).headers(tracing_headers());
-        let mut request = payload.inject(request);
-
-        if let Some(request_id) = observe::tracing::distributed::request_id::from_current_span() {
-            request = request.header("X-REQUEST-ID", request_id);
-        }
+        let request = payload.inject(request);
 
         let mut response = request.send().await.context("send")?;
         let status = response.status().as_u16();

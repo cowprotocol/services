@@ -3,6 +3,7 @@
 
 use {
     anyhow::{Context, anyhow},
+    observe::tracing::distributed::headers::tracing_headers,
     reqwest::StatusCode,
     serde::Deserialize,
     serde_with::{DisplayFromStr, serde_as},
@@ -57,11 +58,14 @@ impl NativePrices {
                 self.timeout.as_millis()
             ))
             .context("native price url")?;
-        let mut request = self.client.get(url).timeout(self.timeout);
-        if let Some(id) = observe::tracing::distributed::request_id::from_current_span() {
-            request = request.header("X-REQUEST-ID", id);
-        }
-        let response = request.send().await.context("native price request")?;
+        let response = self
+            .client
+            .get(url)
+            .timeout(self.timeout)
+            .headers(tracing_headers())
+            .send()
+            .await
+            .context("native price request")?;
         match response.status() {
             StatusCode::OK => {
                 let body: Response = response.json().await.context("native price response")?;
