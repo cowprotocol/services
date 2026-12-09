@@ -370,11 +370,9 @@ mod tests {
         ]
     }
 
-    // The cap never goes above the USD bound or above the volume times the
-    // factor, whatever the amounts, prices and configuration.
     proptest! {
         #[test]
-        fn cap_never_exceeds_the_bound_or_the_factored_volume(
+        fn cap_is_the_smaller_of_the_bound_and_the_factored_volume(
             amount in magnitudes(),
             price in magnitudes(),
             sell_side in proptest::bool::ANY,
@@ -403,17 +401,14 @@ mod tests {
             let cap = calculator.calculate(&order(kind, sell, buy), &bonk_at(price));
             let bound = calculator.absolute_cap();
 
-            prop_assert!(cap <= bound);
             // The volume the cap is a fraction of, computed exactly rather
             // than with the implementation's arithmetic.
             let volume = u128::from(amount) * u128::from(price)
                 / u128::from(Solana::NATIVE_PRICE_DENOMINATOR);
-            match u64::try_from(volume) {
-                Ok(volume) => prop_assert!(
-                    u128::from(cap) <= u128::from(volume) * u128::from(factor) / 1_000_000
-                ),
-                Err(_) => prop_assert_eq!(cap, bound),
-            }
+            let factored = u64::try_from(volume)
+                .map(|volume| u128::from(volume) * u128::from(factor) / 1_000_000)
+                .unwrap_or(u128::from(bound));
+            prop_assert_eq!(u128::from(cap), factored.min(u128::from(bound)));
         }
     }
 
