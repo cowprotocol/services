@@ -35,9 +35,6 @@ pub enum Origin {
 /// netted into its amounts, so `fee` is zero.
 pub type Quote = protocol_fees::Quote<Solana>;
 
-/// The address a partner fee is paid to, in the form the orderbook accepts.
-type Recipient = solana_sdk::pubkey::Pubkey;
-
 /// The configured fee policies, the EVM autopilot's `[fee-policies]`
 /// section. A protocol policy applies by the order's class: market when the
 /// linked quote meets the order's limit, limit otherwise.
@@ -135,8 +132,11 @@ impl ProtocolFees {
 /// The partner fees `document` asks for, uncapped. None when it does not
 /// parse, as on EVM.
 pub fn partner_fees(document: &[u8]) -> Vec<PartnerFee> {
-    app_data::parse_partner_fees::<Recipient>(document)
-        .unwrap_or_default()
+    let Ok(protocol) = app_data::solana::parse(document) else {
+        return Vec::new();
+    };
+    protocol
+        .partner_fee
         .into_iter()
         .map(|fee| match fee.policy {
             app_data::FeePolicy::Volume { bps } => PartnerFee::Volume { bps },
@@ -541,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_document_asks_for_its_partner_fees_in_order() {
-        let recipient = Recipient::new_unique();
+        let recipient = solana_sdk::pubkey::Pubkey::new_unique();
         let document = format!(
             r#"{{"metadata":{{"partnerFee":[
                 {{"bps":25,"recipient":"{recipient}"}},
@@ -570,7 +570,7 @@ mod tests {
     /// As on EVM. One malformed fee drops the document's other fees too.
     #[test]
     fn a_document_that_does_not_parse_asks_for_nothing() {
-        let recipient = Recipient::new_unique();
+        let recipient = solana_sdk::pubkey::Pubkey::new_unique();
         for document in [
             "{}".to_owned(),
             r#"{"metadata":{}}"#.to_owned(),
@@ -581,6 +581,9 @@ mod tests {
             format!(
                 r#"{{"metadata":{{"partnerFee":[{{"bps":50,"recipient":"{recipient}"}},{{"bps":50}}]}}}}"#
             ),
+            // Arrays where the schema has objects.
+            format!(r#"{{"metadata":[{{"bps":50,"recipient":"{recipient}"}}]}}"#),
+            format!(r#"[{{"partnerFee":{{"bps":50,"recipient":"{recipient}"}}}}]"#),
         ] {
             assert_eq!(partner_fees(document.as_bytes()), vec![], "{document}");
         }

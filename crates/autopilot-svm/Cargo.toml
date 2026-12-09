@@ -15,7 +15,7 @@ test = false
 
 [dependencies]
 anyhow = { workspace = true }
-app-data = { workspace = true }
+app-data = { workspace = true, features = ["solana"] }
 async-trait = { workspace = true }
 axum = { workspace = true }
 banned-users = { workspace = true, features = ["solana"] }

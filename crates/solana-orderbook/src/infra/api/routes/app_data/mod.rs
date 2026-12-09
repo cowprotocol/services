@@ -9,7 +9,6 @@ use {
     },
     app_data::{AppDataDocument, AppDataHash, EMPTY, OrderCreationAppData, hash_full_app_data},
     axum::{Json, http::StatusCode},
-    solana_sdk::pubkey::Pubkey,
     sqlx::PgPool,
 };
 
@@ -88,12 +87,8 @@ async fn register(
     }
 }
 
-/// The hash a valid document is named by. Valid is a JSON object of at most
-/// `size_limit` bytes whose `metadata`, if any, is an object, and whose
-/// partner fees have the EVM schema's forms and a Solana address as
-/// recipient. The rest of the protocol `metadata` is not parsed: the EVM
-/// schema types its hooks and signer as EVM addresses, and no Solana
-/// component reads them.
+/// The hash a valid document is named by. Valid is at most `size_limit` bytes
+/// and passes [`app_data::solana::parse`].
 pub fn validate(document: &str, size_limit: usize) -> Result<AppDataHash, String> {
     if document.len() > size_limit {
         return Err(format!(
@@ -101,16 +96,7 @@ pub fn validate(document: &str, size_limit: usize) -> Result<AppDataHash, String
             document.len()
         ));
     }
-    let object = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(document)
-        .map_err(|err| format!("app data is not a JSON object: {err}"))?;
-    if !matches!(
-        object.get("metadata"),
-        None | Some(serde_json::Value::Null | serde_json::Value::Object(_))
-    ) {
-        return Err("app data `metadata` is not a JSON object".to_owned());
-    }
-    app_data::parse_partner_fees::<Pubkey>(document.as_bytes())
-        .map_err(|err| format!("app data has an invalid partner fee: {err}"))?;
+    app_data::solana::parse(document.as_bytes()).map_err(|err| err.to_string())?;
     Ok(AppDataHash(hash_full_app_data(document.as_bytes())))
 }
 
@@ -205,7 +191,7 @@ impl From<Error> for error::Reply {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, solana_sdk::pubkey::Pubkey};
 
     const SIZE_LIMIT: usize = 8192;
 

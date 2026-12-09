@@ -1058,6 +1058,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "anyhow",
+ "app-data",
  "bytes-hex",
  "const-hex",
  "hex-literal",
@@ -1066,6 +1067,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "solana-pubkey 4.4.0",
  "thiserror 1.0.69",
 ]
 
