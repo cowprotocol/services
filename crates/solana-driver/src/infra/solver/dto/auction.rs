@@ -199,7 +199,7 @@ impl Order {
             side: order.side,
             partially_fillable: order.partially_fillable,
             missing_buy_token_account,
-            penalty_cap_native: None,
+            penalty_cap_native: order.penalty_cap,
         }
     }
 }
@@ -236,18 +236,15 @@ impl Auction {
                         .fee_policies
                         .get(&order.uid)
                         .map_or(&[][..], Vec::as_slice);
-                    Some(Order {
-                        penalty_cap_native: auction.penalty_caps.get(&order.uid).copied(),
-                        ..Order::new(
-                            order,
-                            taker,
-                            program_id,
-                            cut,
-                            fee,
-                            policies,
-                            missing_buy_token_account,
-                        )
-                    })
+                    Some(Order::new(
+                        order,
+                        taker,
+                        program_id,
+                        cut,
+                        fee,
+                        policies,
+                        missing_buy_token_account,
+                    ))
                 })
                 .collect(),
             deadline: auction.deadline,
@@ -366,6 +363,7 @@ mod tests {
             app_data: [0x77; 32],
             executed: 0,
             sell_balance: None,
+            penalty_cap: None,
         }
     }
 
@@ -565,15 +563,15 @@ mod tests {
 
     #[test]
     fn the_auctions_penalty_cap_is_sent_with_its_order() {
-        let order = domain_order(Side::Sell);
+        let order = domain::Order {
+            penalty_cap: Some(400_000),
+            ..domain_order(Side::Sell)
+        };
         let uncapped = domain::Order {
             uid: OrderUid([9; 32]),
             ..domain_order(Side::Sell)
         };
-        let auction = domain::Auction {
-            penalty_caps: HashMap::from([(order.uid, 400_000)]),
-            ..domain_auction(vec![order, uncapped])
-        };
+        let auction = domain_auction(vec![order, uncapped]);
         let sent = Auction::new(&auction, pubkey(3), pubkey(0xaa), &Charge::default(), None);
         let json = serde_json::to_value(&sent).unwrap();
         assert_eq!(json["orders"][0]["penaltyCapNative"], "400000");
@@ -589,7 +587,6 @@ mod tests {
             creations: HashMap::new(),
             native_prices: HashMap::new(),
             fee_policies: HashMap::new(),
-            penalty_caps: HashMap::new(),
         }
     }
 

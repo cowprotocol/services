@@ -239,6 +239,7 @@ impl From<Order> for domain::Order {
             app_data: order.app_data.0,
             executed: order.executed,
             sell_balance: order.sell_balance,
+            penalty_cap: order.penalty_cap_native,
         }
     }
 }
@@ -266,11 +267,6 @@ impl SolveRequest {
         let id = domain::auction::Id::try_from(self.id)?;
         let mut creations = HashMap::new();
         let mut fee_policies = HashMap::new();
-        let penalty_caps = self
-            .orders
-            .iter()
-            .filter_map(|order| Some((order.uid, order.penalty_cap_native?)))
-            .collect();
         for order in &self.orders {
             if let Some(bytes) = &order.creation {
                 let creation = wincode::deserialize(bytes).map_err(|_| Error::InvalidCreation)?;
@@ -299,7 +295,6 @@ impl SolveRequest {
                 .map(|(mint, token)| (mint, token.price))
                 .collect(),
             fee_policies,
-            penalty_caps,
         })
     }
 }
@@ -411,17 +406,17 @@ mod tests {
     }
 
     #[test]
-    fn penalty_caps_reach_the_domain_keyed_by_order() {
+    fn penalty_caps_reach_the_domain_with_their_order() {
         let mut request =
             serde_json::to_value(request_with_policies(serde_json::json!([]))).unwrap();
         let uncapped: SolveRequest = serde_json::from_value(request.clone()).unwrap();
-        assert!(uncapped.into_domain().unwrap().penalty_caps.is_empty());
+        assert_eq!(uncapped.into_domain().unwrap().orders[0].penalty_cap, None);
 
         request["orders"][0]["penaltyCapNative"] = "18446744073709551615".into();
         let capped: SolveRequest = serde_json::from_value(request).unwrap();
         assert_eq!(
-            capped.into_domain().unwrap().penalty_caps,
-            HashMap::from([(OrderUid([0x11; 32]), u64::MAX)])
+            capped.into_domain().unwrap().orders[0].penalty_cap,
+            Some(u64::MAX)
         );
     }
 

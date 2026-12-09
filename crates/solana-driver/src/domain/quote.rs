@@ -56,6 +56,7 @@ pub(crate) fn order(
         app_data: [0; 32],
         executed: 0,
         sell_balance: None,
+        penalty_cap: None,
     })
 }
 
@@ -90,6 +91,7 @@ mod tests {
             app_data: [0; 32],
             executed: 0,
             sell_balance: None,
+            penalty_cap: None,
         };
         let trade = Trade {
             order_uid: OrderUid([0; 32]),
