@@ -3,7 +3,7 @@
 use {
     crate::domain::{
         auction::{Order, OrderKind},
-        fee::{self, FeePolicy, Origin, PolicyWithOrigin, Quote},
+        fee::{FeePolicy, Origin, PolicyWithOrigin, Quote},
     },
     anyhow::{Context, Result},
     bigdecimal::{BigDecimal, ToPrimitive},
@@ -790,10 +790,10 @@ impl TryFrom<OrderRow> for Order {
                 row.quote_solver,
             ),
             protocol_fees: Vec::new(),
-            requested_partner_fees: row
+            protocol_app_data: row
                 .full_app_data
                 .as_deref()
-                .map(fee::partner_fees)
+                .and_then(|document| app_data::solana::parse(document).ok())
                 .unwrap_or_default(),
         })
     }
@@ -948,11 +948,11 @@ mod tests {
             time_out_quote_holds,
             unrecorded_dead_creations,
         },
+        app_data::solana::ProtocolAppData,
         bigdecimal::{BigDecimal, ToPrimitive},
         chain_types::solana::Pubkey,
         chrono::Utc,
         database::byte_array::ByteArray,
-        fee_engine::PartnerFee,
         sqlx::PgTransaction,
         std::time::Duration,
     };
@@ -1005,7 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_document_converts_to_its_partner_fees() {
+    fn a_stored_document_converts_to_its_parsed_app_data() {
         let recipient = solana_sdk::pubkey::Pubkey::new_unique();
         let asking = super::OrderRow {
             full_app_data: Some(
@@ -1017,17 +1017,48 @@ mod tests {
             ..conversion_row()
         };
         assert_eq!(
-            super::Order::try_from(asking)
-                .unwrap()
-                .requested_partner_fees,
-            vec![PartnerFee::Volume { bps: 50 }]
+            super::Order::try_from(asking).unwrap().protocol_app_data,
+            ProtocolAppData {
+                partner_fee: vec![app_data::PartnerFee {
+                    policy: app_data::FeePolicy::Volume { bps: 50 },
+                    recipient,
+                }],
+            }
         );
         assert_eq!(
             super::Order::try_from(conversion_row())
                 .unwrap()
-                .requested_partner_fees,
-            vec![]
+                .protocol_app_data,
+            ProtocolAppData::default()
         );
+    }
+
+    /// As on EVM. One malformed fee drops the document's other fees too.
+    #[test]
+    fn a_stored_document_that_does_not_parse_converts_to_an_empty_app_data() {
+        let recipient = solana_sdk::pubkey::Pubkey::new_unique();
+        for document in [
+            "not json".to_owned(),
+            // The recipient form of the EVM schema.
+            r#"{"metadata":{"partnerFee":{"bps":50,"recipient":"0x0202020202020202020202020202020202020202"}}}"#
+                .to_owned(),
+            format!(
+                r#"{{"metadata":{{"partnerFee":[{{"bps":50,"recipient":"{recipient}"}},{{"bps":50}}]}}}}"#
+            ),
+            // Arrays where the schema has objects.
+            format!(r#"{{"metadata":[{{"bps":50,"recipient":"{recipient}"}}]}}"#),
+            format!(r#"[{{"partnerFee":{{"bps":50,"recipient":"{recipient}"}}}}]"#),
+        ] {
+            let row = super::OrderRow {
+                full_app_data: Some(document.clone().into_bytes()),
+                ..conversion_row()
+            };
+            assert_eq!(
+                super::Order::try_from(row).unwrap().protocol_app_data,
+                ProtocolAppData::default(),
+                "{document}"
+            );
+        }
     }
 
     #[test]

@@ -304,7 +304,7 @@ mod tests {
             sell_balance: Some(500),
             quote: None,
             protocol_fees: Vec::new(),
-            requested_partner_fees: Vec::new(),
+            protocol_app_data: Default::default(),
         }
     }
 

@@ -2,6 +2,7 @@
 
 use {
     crate::domain::auction::Order,
+    app_data::solana::ProtocolAppData,
     chain_types::solana::{Pubkey, Solana},
     chrono::{DateTime, Utc},
     configs::autopilot::fee_policy::{
@@ -71,7 +72,7 @@ impl ProtocolFees {
             });
         let partner = self
             .max_partner_fee
-            .map(|cap| fee_engine::partner_fees(&order.requested_partner_fees, cap))
+            .map(|cap| fee_engine::partner_fees(&partner_fees(&order.protocol_app_data), cap))
             .unwrap_or_default()
             .into_iter()
             .map(|fee| PolicyWithOrigin {
@@ -129,15 +130,11 @@ impl ProtocolFees {
     }
 }
 
-/// The partner fees `document` asks for, uncapped. None when it does not
-/// parse, as on EVM.
-pub fn partner_fees(document: &[u8]) -> Vec<PartnerFee> {
-    let Ok(protocol) = app_data::solana::parse(document) else {
-        return Vec::new();
-    };
+/// The partner fees of the app data, for the engine to cap.
+fn partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
     protocol
         .partner_fee
-        .into_iter()
+        .iter()
         .map(|fee| match fee.policy {
             app_data::FeePolicy::Volume { bps } => PartnerFee::Volume { bps },
             app_data::FeePolicy::Surplus {
@@ -233,14 +230,22 @@ mod tests {
             sell_balance: None,
             quote,
             protocol_fees: Vec::new(),
-            requested_partner_fees: Vec::new(),
+            protocol_app_data: Default::default(),
         }
     }
 
     /// An unlinked sell order whose app data asks for `partner_fees`.
-    fn asking(partner_fees: &[PartnerFee]) -> Order {
+    fn asking(partner_fees: &[app_data::FeePolicy]) -> Order {
+        let partner_fee = partner_fees
+            .iter()
+            .cloned()
+            .map(|policy| app_data::PartnerFee {
+                policy,
+                recipient: Default::default(),
+            })
+            .collect();
         Order {
-            requested_partner_fees: partner_fees.to_vec(),
+            protocol_app_data: ProtocolAppData { partner_fee },
             ..order(OrderKind::Sell, None)
         }
     }
@@ -419,8 +424,8 @@ mod tests {
             "#,
         );
         let order = asking(&[
-            PartnerFee::Volume { bps: 60 },
-            PartnerFee::Surplus {
+            app_data::FeePolicy::Volume { bps: 60 },
+            app_data::FeePolicy::Surplus {
                 bps: 5_000,
                 max_volume_bps: 30,
             },
@@ -446,8 +451,8 @@ mod tests {
     fn partner_fees_share_the_cap() {
         let fees = from_toml("max-partner-fee = 0.01");
         let order = asking(&[
-            PartnerFee::Volume { bps: 200 },
-            PartnerFee::Volume { bps: 50 },
+            app_data::FeePolicy::Volume { bps: 200 },
+            app_data::FeePolicy::Volume { bps: 50 },
         ]);
         assert_eq!(
             fees.policies(&order, Utc::now()),
@@ -463,15 +468,15 @@ mod tests {
     fn no_ask_leaves_the_factor_range() {
         let fees = from_toml("max-partner-fee = 0.99");
         let order = asking(&[
-            PartnerFee::Surplus {
+            app_data::FeePolicy::Surplus {
                 bps: u64::MAX,
                 max_volume_bps: u64::MAX,
             },
-            PartnerFee::PriceImprovement {
+            app_data::FeePolicy::PriceImprovement {
                 bps: 10_000,
                 max_volume_bps: 10_000,
             },
-            PartnerFee::Volume { bps: u64::MAX },
+            app_data::FeePolicy::Volume { bps: u64::MAX },
         ]);
         let policies = fees.policies(&order, Utc::now());
         assert_eq!(policies.len(), 3);
@@ -497,7 +502,7 @@ mod tests {
 
     #[test]
     fn without_a_cap_no_partner_fee_is_charged() {
-        let order = asking(&[PartnerFee::Volume { bps: 60 }]);
+        let order = asking(&[app_data::FeePolicy::Volume { bps: 60 }]);
         let now = Utc::now();
         assert!(ProtocolFees::default().policies(&order, now).is_empty());
         let fees = from_toml(
@@ -520,7 +525,7 @@ mod tests {
     #[test]
     fn a_partner_price_improvement_fee_carries_the_orders_quote() {
         let fees = from_toml("max-partner-fee = 0.01");
-        let ask = PartnerFee::PriceImprovement {
+        let ask = app_data::FeePolicy::PriceImprovement {
             bps: 2_000,
             max_volume_bps: 40,
         };
@@ -533,7 +538,7 @@ mod tests {
         };
         let linked = Order {
             quote: Some(quote(1_000, 2_000)),
-            ..asking(&[ask])
+            ..asking(std::slice::from_ref(&ask))
         };
         let now = Utc::now();
         assert_eq!(fees.policies(&linked, now), charged(quote(1_000, 2_000)));
@@ -555,7 +560,7 @@ mod tests {
             ]}}}}"#
         );
         assert_eq!(
-            partner_fees(document.as_bytes()),
+            partner_fees(&app_data::solana::parse(document.as_bytes()).unwrap()),
             vec![
                 PartnerFee::Volume { bps: 25 },
                 PartnerFee::Volume { bps: 10 },
@@ -569,27 +574,5 @@ mod tests {
                 },
             ]
         );
-    }
-
-    /// As on EVM. One malformed fee drops the document's other fees too.
-    #[test]
-    fn a_document_that_does_not_parse_asks_for_nothing() {
-        let recipient = solana_sdk::pubkey::Pubkey::new_unique();
-        for document in [
-            "{}".to_owned(),
-            r#"{"metadata":{}}"#.to_owned(),
-            "not json".to_owned(),
-            // The recipient form of the EVM schema.
-            r#"{"metadata":{"partnerFee":{"bps":50,"recipient":"0x0202020202020202020202020202020202020202"}}}"#
-                .to_owned(),
-            format!(
-                r#"{{"metadata":{{"partnerFee":[{{"bps":50,"recipient":"{recipient}"}},{{"bps":50}}]}}}}"#
-            ),
-            // Arrays where the schema has objects.
-            format!(r#"{{"metadata":[{{"bps":50,"recipient":"{recipient}"}}]}}"#),
-            format!(r#"[{{"partnerFee":{{"bps":50,"recipient":"{recipient}"}}}}]"#),
-        ] {
-            assert_eq!(partner_fees(document.as_bytes()), vec![], "{document}");
-        }
     }
 }

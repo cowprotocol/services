@@ -6,8 +6,8 @@ use {
         domain::fee::{PolicyWithOrigin, Quote},
         run_loop::AuctionInfo,
     },
+    app_data::solana::ProtocolAppData,
     chain_types::solana::{AppData, IntentHash, NATIVE_SOL, Pubkey},
-    fee_engine::PartnerFee,
     std::collections::HashMap,
 };
 
@@ -61,8 +61,9 @@ pub struct Order {
     /// The fee policies the driver applies to the order's fills, in order:
     /// the protocol's, then the partners'.
     pub protocol_fees: Vec<PolicyWithOrigin>,
-    /// The partner fees the order's app data asks for, before the cap.
-    pub requested_partner_fees: Vec<PartnerFee>,
+    /// The order's app data document, parsed. Empty when the document is
+    /// missing or does not parse.
+    pub protocol_app_data: ProtocolAppData,
 }
 
 impl Order {
@@ -216,7 +217,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
-            requested_partner_fees: Vec::new(),
+            protocol_app_data: Default::default(),
         }
     }
 
