@@ -63,6 +63,7 @@ prometheus = { workspace = true }
 prometheus-metric-storage = { workspace = true }
 protocol-fees = { workspace = true }
 rand = { workspace = true }
+rayon = { workspace = true }
 reqwest = { workspace = true, features = ["gzip", "json", "stream"] }
 s3 = { workspace = true }
 serde = { workspace = true }

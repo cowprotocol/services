@@ -30,6 +30,7 @@ use {
     },
     price_estimation::{native::to_normalized_price, native_price_cache::NativePriceUpdater},
     prometheus::{Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec},
+    rayon::iter::{IntoParallelIterator, ParallelIterator},
     shared::{fee_engine::auction_native_price, remaining_amounts},
     std::{
         collections::{BTreeMap, HashMap, HashSet},
@@ -305,10 +306,11 @@ impl SolvableOrdersCache {
             .map(|price| usd_reference_token.usd_native_price(price));
         let (orders, skipped): (Vec<_>, Vec<_>) =
             tracing::info_span!("assemble_orders").in_scope(|| {
-                // TODO: evaluate the fees of the orders in parallel; the fee
-                // engine takes about 4 µs per order on one thread.
+                // The orders do not depend on each other, so the rayon threads
+                // evaluate their fees in parallel. The order of the results
+                // stays the same.
                 orders
-                    .into_iter()
+                    .into_par_iter()
                     .map(|order| {
                         let quote = db_solvable_orders
                             .quotes
