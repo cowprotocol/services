@@ -101,7 +101,7 @@ pub fn auction_native_price(price: &U256) -> f64 {
 }
 
 /// The partner fees of the app data, for the engine to cap.
-pub fn partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
+fn partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
     protocol
         .partner_fee
         .iter()
