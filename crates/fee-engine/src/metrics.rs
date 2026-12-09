@@ -1,7 +1,10 @@
 //! The metrics of the engine: the rules an evaluation skipped and the time an
 //! evaluation took.
 
-use crate::{Evaluation, RuleSet};
+use {
+    crate::{Evaluation, RuleSet},
+    std::time::Duration,
+};
 
 #[derive(prometheus_metric_storage::MetricStorage)]
 #[metric(subsystem = "fee_engine")]
@@ -24,11 +27,11 @@ impl Metrics {
     }
 }
 
-/// Runs `evaluate`, the evaluation of the rules on one order, and records the
-/// time it took.
-pub(crate) fn time_evaluation<T>(evaluate: impl FnOnce() -> T) -> T {
-    let _timer = Metrics::get().evaluation_time.start_timer();
-    evaluate()
+/// Records the time the evaluation of the rules on one order took.
+pub(crate) fn observe_evaluation_time(elapsed: Duration) {
+    Metrics::get()
+        .evaluation_time
+        .observe(elapsed.as_secs_f64());
 }
 
 impl RuleSet {
@@ -96,8 +99,8 @@ mod tests {
     fn times_every_evaluation() {
         let samples = || Metrics::get().evaluation_time.get_sample_count();
         let before = samples();
-        assert_eq!(time_evaluation(|| "fees"), "fees");
-        time_evaluation(|| ());
+        observe_evaluation_time(Duration::from_micros(3));
+        observe_evaluation_time(Duration::ZERO);
         assert_eq!(samples(), before + 2);
     }
 }

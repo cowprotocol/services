@@ -1,9 +1,10 @@
 # fee-engine
 
 Rule-based protocol fees. A `RuleSet` holds named lists and an ordered list
-of rules. For every order every rule runs; the engine reports each rule whose
-`when` is true, in rule order, with its fee. The caller picks which matches
-to act on, e.g. the first. The partner fees of the order's app data are not
+of rules. For every order the engine gives an iterator over the rules whose
+`when` is true, in rule order, with their fees. It runs a rule only when the
+caller asks for the next match, so a caller that needs only the first match
+runs no rule after it. The partner fees of the order's app data are not
 rules: the engine returns them apart, capped, to follow the picked fees.
 
 ## Rules
@@ -23,7 +24,8 @@ alone) both expressions of every rule run, whatever `when` says, and every
 valid fees is reported. This catches a misspelt name or a bad fee
 argument such as `volume(0.001)` at load time instead of on the first order.
 On the bare sample (no optional field present) the rules run as on a real
-order, and every rule that is skipped is reported. This catches a rule that
+order, up to the last rule (not only to the first match), and every rule that
+is skipped is reported. This catches a rule that
 reads a field an order may lack, such as `order.ethflowData.userValidTo`,
 directly instead of through the optional operator
 (`order.?ethflowData.userValidTo`), which would be skipped on every order
@@ -385,15 +387,17 @@ when: order.appData.metadata.partnerFee.exists(fee, has(fee.volumeBps) && fee.vo
 
 ## Outcome
 
-`Evaluator::evaluate` returns an `Evaluation` with the matches and the
-diagnostics, and logs nothing itself:
+`Evaluator::evaluate` returns an `Evaluation`, and logs nothing itself. One
+`Evaluator` can serve many threads; each order gets its own `Evaluation`.
 
-- `matched`: a `Match { rule, fees }` for every rule whose `when` held, in
-  rule order. Empty means no rule matched, so the order pays no protocol
-  fee. The caller decides which matches to act on.
+- As an iterator, the `Evaluation` gives a `Match { rule, fees }` for each
+  rule whose `when` held, in rule order. `next()` gives the first match. No
+  match means the order pays no protocol fee.
 - `skipped`: every rule that failed to evaluate, in rule order, each with
-  the field (`when` or `fee`) and the `RuleError`. The caller decides how to
-  log or count them.
+  the field (`when` or `fee`) and the `RuleError`. It holds only the rules
+  that ran, so read it after the last match you need. A rule whose `when`
+  held but whose `fee` failed is skipped, and the iteration goes on to the
+  next rule. The caller decides how to log or count them.
 - `partner_fees`: the fees `OrderView::partner_fees` asks for, in app-data
   order, also when no rule matched. The caller puts them after the fees of
   the match it picks. They are capped by `max-volume-bps` as the autopilot

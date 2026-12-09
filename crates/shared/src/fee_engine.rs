@@ -12,7 +12,7 @@ use {
     chain::Chain,
     chrono::Utc,
     configs::{fee_engine::FeeEngineConfig, fee_factor::FeeFactor},
-    fee_engine::{Evaluation, Fee, NativePrices, PartnerFee, RuleSet, RulesToml},
+    fee_engine::{Fee, Match, NativePrices, PartnerFee, RuleSet, RulesToml},
     model::order::Order,
     price_estimation::native::to_normalized_price,
     token_info::TokenInfoFetching,
@@ -186,6 +186,7 @@ impl FeeEngineVolumeFees {
         }
     }
 
+    /// The first rule that matches, and the capped partner fees.
     fn evaluate(
         &self,
         order: &Order,
@@ -193,8 +194,8 @@ impl FeeEngineVolumeFees {
         app_data: &fee_engine::AppData,
         partner_fees: &[PartnerFee],
         in_market: bool,
-    ) -> Evaluation<'_> {
-        let evaluation = self
+    ) -> (Option<Match<'_>>, Vec<Fee>) {
+        let mut evaluation = self
             .rules
             .evaluator(Utc::now())
             .evaluate(fee_engine::OrderView {
@@ -205,13 +206,14 @@ impl FeeEngineVolumeFees {
                 canonical_batches: self.canonical_batches,
                 native_prices: self.quote_native_prices(quote),
             });
+        let matched = evaluation.next();
         evaluation.count_skipped();
         // Each quote comes here, so a warning can flood the logs. The
         // `skipped_rules` metric is the signal for alerts.
         for skipped in &evaluation.skipped {
             tracing::debug!(%skipped, "fee engine skipped a rule");
         }
-        evaluation
+        (matched, std::mem::take(&mut evaluation.partner_fees))
     }
 
     /// The protocol volume fee a quote gets; `order` is the one that `quote`
@@ -226,8 +228,8 @@ impl FeeEngineVolumeFees {
     ) -> Option<FeeFactor> {
         // The quote leaves partner fees out and sets the market price.
         let app_data = self::app_data(&app_data.protocol, app_code.map(str::to_owned));
-        let evaluation = self.evaluate(order, quote, &app_data, &[], true);
-        protocol_volume_fees(&evaluation).first().copied()
+        let (matched, _) = self.evaluate(order, quote, &app_data, &[], true);
+        protocol_volume_fees(matched.as_ref()).first().copied()
     }
 
     /// The protocol, then the capped partner, volume fees a fast-path order
@@ -256,18 +258,17 @@ impl FeeEngineVolumeFees {
         let app_code = ::app_data::app_code(app_data.document.as_bytes());
         let app_data = self::app_data(&app_data.protocol, app_code);
         let partner_fees = fast_path_partner_fees(&app_data.partner_fees);
-        let evaluation = self.evaluate(order, quote, &app_data, &partner_fees, in_market);
-        let mut fees = protocol_volume_fees(&evaluation);
-        fees.extend(volume_factors(&evaluation.partner_fees));
+        let (matched, capped_partner_fees) =
+            self.evaluate(order, quote, &app_data, &partner_fees, in_market);
+        let mut fees = protocol_volume_fees(matched.as_ref());
+        fees.extend(volume_factors(&capped_partner_fees));
         fees
     }
 }
 
-/// The volume fees of the first rule that matched, the one the engine charges.
-fn protocol_volume_fees(evaluation: &Evaluation) -> Vec<FeeFactor> {
-    evaluation
-        .matched
-        .first()
+/// The volume fees of the rule that matched.
+fn protocol_volume_fees(matched: Option<&Match>) -> Vec<FeeFactor> {
+    matched
         .map(|matched| volume_factors(&matched.fees))
         .unwrap_or_default()
 }
