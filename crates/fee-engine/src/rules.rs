@@ -189,7 +189,7 @@ pub struct SampleOrderError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
     /// Every optional field present, every timestamp `now`, amounts and
-    /// `volume` 1.
+    /// `volume` 1. It runs once for each partner fee kind.
     Full,
     /// No optional field present; otherwise the same.
     Bare,
@@ -372,37 +372,51 @@ impl RuleSet {
                 sample,
             }
         };
-        let mut errors: Vec<_> = evaluator
-            .evaluate_all_expressions(OrderView {
-                order: &full_sample_order(now),
-                app_data: &sample_app_data(),
-                partner_fees: &[],
-                in_market: false,
-                canonical_batches: true,
-                native_prices: sample_native_prices(),
-            })
-            .into_iter()
-            .map(error(Sample::Full))
-            .collect();
-        let on_bare: Vec<_> = evaluator
-            .evaluate(OrderView {
-                order: &bare_sample_order(now),
-                app_data: &AppData::default(),
-                partner_fees: &[],
-                in_market: false,
-                canonical_batches: false,
-                native_prices: Default::default(),
-            })
-            .skipped
-            .into_iter()
-            .filter(|skipped| {
-                !errors
+        let mut errors: Vec<SampleOrderError> = Vec::new();
+        let mut report = |skipped: Vec<Skipped<'_>>, sample| {
+            for skipped in skipped {
+                let found = errors
                     .iter()
-                    .any(|found| found.rule == skipped.rule.name() && found.field == skipped.field)
-            })
-            .map(error(Sample::Bare))
-            .collect();
-        errors.extend(on_bare);
+                    .any(|found| found.rule == skipped.rule.name() && found.field == skipped.field);
+                if !found {
+                    errors.push(error(sample)(skipped));
+                }
+            }
+        };
+        // The full sample runs once for each partner fee, with that fee alone.
+        // Thus `exists` or `all` cannot stop before the keys of a later fee.
+        let app_data = sample_app_data();
+        let order = full_sample_order(now);
+        for fee in &app_data.partner_fees {
+            let app_data = AppData {
+                partner_fees: vec![*fee],
+                ..app_data.clone()
+            };
+            report(
+                evaluator.evaluate_all_expressions(OrderView {
+                    order: &order,
+                    app_data: &app_data,
+                    partner_fees: &[],
+                    in_market: false,
+                    canonical_batches: true,
+                    native_prices: sample_native_prices(),
+                }),
+                Sample::Full,
+            );
+        }
+        report(
+            evaluator
+                .evaluate(OrderView {
+                    order: &bare_sample_order(now),
+                    app_data: &AppData::default(),
+                    partner_fees: &[],
+                    in_market: false,
+                    canonical_batches: false,
+                    native_prices: Default::default(),
+                })
+                .skipped,
+            Sample::Bare,
+        );
         if errors.is_empty() {
             return Ok(());
         }
@@ -804,6 +818,11 @@ mod tests {
                 "order.appData.metadata.partnerFee.exists(fee, fee.volumeBps > 0u)",
                 "no_fee()",
             ),
+            rule(
+                "Unguarded partner fee, true at 0",
+                "order.appData.metadata.partnerFee.exists(fee, fee.volumeBps < 10u)",
+                "no_fee()",
+            ),
         ])
         .unwrap_err();
         let reported: Vec<_> = errors
@@ -814,8 +833,13 @@ mod tests {
             reported,
             [
                 ("Misspelt", Field::When, Sample::Full),
-                // The full sample has a fee of each policy.
+                // The full sample runs once for each partner fee kind.
                 ("Unguarded partner fee", Field::When, Sample::Full),
+                (
+                    "Unguarded partner fee, true at 0",
+                    Field::When,
+                    Sample::Full
+                ),
                 ("Unguarded", Field::When, Sample::Bare),
                 ("Last field only", Field::When, Sample::Bare),
                 ("App code", Field::When, Sample::Bare),
@@ -826,7 +850,7 @@ mod tests {
             error.error,
             RuleError::Execution(cel::ExecutionError::NoSuchKey(_))
         )));
-        let message = errors[2].to_string();
+        let message = errors[3].to_string();
         assert!(message.contains("No such key: ethflowData"), "{message}");
         assert!(message.ends_with("on a sample order with no optional field"));
     }
