@@ -89,13 +89,14 @@ impl DbAuctionProvider {
         }
     }
 
-    /// Refreshes the USD bound and returns the reference token once it is
-    /// priced. A failed lookup leaves the bound at its last price.
+    /// Returns the reference token even when the lookup fails so the batch
+    /// can retry it. The bound keeps its last price until a lookup succeeds.
     async fn refresh_usd_price(&self) -> Option<Pubkey> {
         let calculator = self.penalty_caps.as_ref()?;
         let token = Pubkey::new_from_array(calculator.usd_reference_token().0);
-        let price = self.prices.price(token).await.ok()??;
-        calculator.set_usd_price(price);
+        if let Ok(Some(price)) = self.prices.price(token).await {
+            calculator.set_usd_price(price);
+        }
         Some(token)
     }
 
@@ -426,6 +427,15 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
                 return NextAuction::Empty;
             }
         };
+        // The batch can price the reference token after the dedicated lookup
+        // failed. Prefer that price so the bound follows the native prices
+        // stored with the auction.
+        if let Some(calculator) = self.penalty_caps.as_ref() {
+            let token = Pubkey::new_from_array(calculator.usd_reference_token().0);
+            if let Some(&price) = prices.get(&token) {
+                calculator.set_usd_price(price);
+            }
+        }
         let (orders, unpriced) = priced_orders(orders, &prices);
         self.track_filtered_orders(OrderFilterReason::MissingNativePrice, unpriced);
         if orders.is_empty() {
