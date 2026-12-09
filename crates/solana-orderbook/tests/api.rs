@@ -1875,6 +1875,8 @@ async fn account_orders_rejects_bad_parameters() {
 /// A sponsored-placement server: a fixed funder pubkey, the interface's
 /// default settlement program, and a mock RPC answering the blockhash and
 /// height probes and the account lookup with two classic SPL Token mints.
+/// The lookup answers no sell token account, so only an order whose bundle
+/// creates it passes the account checks.
 async fn spawn_sponsored_server(
     pool: PgPool,
     funder: solana_sdk::pubkey::Pubkey,
@@ -1884,6 +1886,22 @@ async fn spawn_sponsored_server(
         pool,
         funder,
         sponsored_mocks(blockhash_valid, classic_mints()),
+    )
+    .await
+}
+
+/// A sponsored-placement server whose account lookup answers `intent`'s
+/// order: its [`classic_lookup`].
+async fn spawn_placing_server(
+    pool: PgPool,
+    funder: solana_sdk::pubkey::Pubkey,
+    blockhash_valid: bool,
+    intent: &cow_settlement_interface::data::intent::OrderIntent,
+) -> SocketAddr {
+    spawn_sponsored_server_with(
+        pool,
+        funder,
+        sponsored_mocks(blockhash_valid, classic_lookup(intent)),
     )
     .await
 }
@@ -1986,6 +2004,63 @@ fn accounts_response(accounts: &[Option<solana_sdk::account::Account>]) -> serde
 fn classic_mints() -> serde_json::Value {
     let mint = Some(mint_account(spl_token_interface::ID));
     accounts_response(&[mint.clone(), mint])
+}
+
+/// The account lookup of `intent`'s order selling and buying classic SPL Token
+/// mints, with nothing at the Clock sysvar or the buy token account.
+fn classic_lookup(
+    intent: &cow_settlement_interface::data::intent::OrderIntent,
+) -> serde_json::Value {
+    let mint = Some(mint_account(spl_token_interface::ID));
+    with_sell_account(accounts_response(&[mint.clone(), mint, None, None]), intent)
+}
+
+/// `lookup`, answering the order account lookup up to the buy token account
+/// or wallet, followed by `intent`'s sell token account: an initialized
+/// account of its sell mint that its owner owns, holding the sell amount and
+/// allowing the settlement state PDA all of it.
+fn with_sell_account(
+    mut lookup: serde_json::Value,
+    intent: &cow_settlement_interface::data::intent::OrderIntent,
+) -> serde_json::Value {
+    let sell_amount = intent.sell_amount.get();
+    lookup["value"]
+        .as_array_mut()
+        .unwrap()
+        .push(sell_account_json(
+            &intent.sell.mint,
+            &intent.owner,
+            sell_amount,
+            sell_amount,
+        ));
+    lookup
+}
+
+/// `owner`'s initialized SPL Token account of `mint`, holding `amount` and
+/// allowing the settlement state PDA `allowance`.
+fn sell_account_json(
+    mint: &solana_sdk::pubkey::Pubkey,
+    owner: &solana_sdk::pubkey::Pubkey,
+    amount: u64,
+    allowance: u64,
+) -> serde_json::Value {
+    let mut data = vec![0; spl_token_interface::state::Account::LEN];
+    spl_token_interface::state::Account {
+        mint: *mint,
+        owner: *owner,
+        amount,
+        delegate: Some(state_pda()).into(),
+        delegated_amount: allowance,
+        state: spl_token_interface::state::AccountState::Initialized,
+        ..Default::default()
+    }
+    .pack_into_slice(&mut data);
+    solana_testlib::account_json(&solana_sdk::account::Account {
+        lamports: 2_039_280,
+        owner: spl_token_interface::ID,
+        data,
+        ..Default::default()
+    })
 }
 
 /// The order intent a sponsored transaction carries. `native` sells SOL
@@ -2514,7 +2589,10 @@ async fn banned_payout_wallets_are_refused() {
             sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
                 funder,
                 settlement_program: program_id(),
-                rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(false, accounts)),
+                rpc: SolanaRPC::new_mock_with_mocks(sponsored_mocks(
+                    false,
+                    with_sell_account(accounts, &intent),
+                )),
                 max_priority_fee_lamports: 100_000,
                 mints: Default::default(),
                 blockhash_catch_up: Duration::ZERO,
@@ -2630,10 +2708,11 @@ async fn create_order_rejects_invalid_submissions() {
     );
 
     // A well-formed transaction whose blockhash already died.
-    let addr = spawn_sponsored_server(
+    let addr = spawn_placing_server(
         PgPool::connect_lazy("postgresql://").unwrap(),
         funder,
         false,
+        &sponsored_intent(owner.pubkey(), false),
     )
     .await;
     let (status, kind) = post_order(addr, sponsored_creation_tx(funder, &owner, true)).await;
@@ -2735,10 +2814,11 @@ async fn create_order_checks_the_app_data() {
         (&zero_transaction, None, None),
         (&zero_transaction, Some(zero_hex.as_str()), None),
     ] {
-        let addr = spawn_sponsored_server(
+        let addr = spawn_placing_server(
             PgPool::connect_lazy("postgresql://").unwrap(),
             funder,
             false,
+            &intent,
         )
         .await;
         let (status, kind) =
@@ -2755,7 +2835,7 @@ async fn create_order_checks_the_app_data() {
 /// rent-exempt: an account of another program is rejected, and so is a payout
 /// that can leave the wallet under the minimum. A passing order moves on to
 /// the blockhash check. The lookup answers the sell mint, nothing for the
-/// Clock sysvar, then the wallet.
+/// Clock sysvar, the wallet, then the owner's sell token account.
 #[tokio::test]
 async fn create_order_checks_the_native_buy_wallet() {
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
@@ -2803,13 +2883,14 @@ async fn create_order_checks_the_native_buy_wallet() {
     .into_iter()
     .enumerate()
     {
+        let lookup = with_sell_account(
+            accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, account]),
+            &intent,
+        );
         let addr = spawn_sponsored_server_with(
             PgPool::connect_lazy("postgresql://").unwrap(),
             funder,
-            sponsored_mocks(
-                false,
-                accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, account]),
-            ),
+            sponsored_mocks(false, lookup),
         )
         .await;
         let transaction = creation_tx(funder, &owner, &intent, vec![], true);
@@ -2827,7 +2908,7 @@ async fn create_order_checks_the_native_buy_wallet() {
 /// program, which the settlement creates when missing. A custom receiver's
 /// missing account cannot be placed. A passing order moves on to the
 /// blockhash check. The lookup answers the sell and buy mints, the Clock
-/// sysvar, then the buy token account.
+/// sysvar, the buy token account, then the owner's sell token account.
 #[tokio::test]
 async fn create_order_checks_the_buy_token_account() {
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
@@ -2850,16 +2931,17 @@ async fn create_order_checks_the_buy_token_account() {
         owner: solana_system_interface::program::ID,
         ..Default::default()
     });
-    // The lookup reads the sell mint, the buy mint, the Clock sysvar, then
-    // the buy token account.
     let lookup = |token_program, buy_account: Option<serde_json::Value>| {
         let mint = solana_testlib::account_json(&mint_account(token_program));
-        solana_testlib::multiple_accounts_json([
-            mint.clone(),
-            mint,
-            serde_json::Value::Null,
-            buy_account.unwrap_or(serde_json::Value::Null),
-        ])
+        with_sell_account(
+            solana_testlib::multiple_accounts_json([
+                mint.clone(),
+                mint,
+                serde_json::Value::Null,
+                buy_account.unwrap_or(serde_json::Value::Null),
+            ]),
+            &paid_to_owner,
+        )
     };
     let spl_token = spl_token_interface::ID;
     let token_2022 = spl_token_2022_interface::ID;
@@ -2913,8 +2995,215 @@ async fn create_order_checks_the_buy_token_account() {
     }
 }
 
+/// The sell token account must be the owner's unfrozen account of the sell
+/// mint. A missing one, or a system account holding only lamports, passes
+/// only when the bundle creates it. Unless the bundle approves it, the account
+/// must allow the settlement state PDA the sell amount. It must hold the sell
+/// amount, counting the SOL the wrap syncs into it. The lookup answers the
+/// sell and buy mints, the Clock sysvar, the buy token account, then the sell
+/// token account.
+#[tokio::test]
+async fn create_order_checks_the_sell_token_account() {
+    const MISSING: serde_json::Value = serde_json::Value::Null;
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let stranger = solana_sdk::pubkey::Pubkey::new_unique();
+    let receiver = solana_sdk::pubkey::Pubkey::new_unique();
+    let wsol = spl_token_interface::native_mint::ID;
+
+    let wrapped = sponsored_intent(owner.pubkey(), true);
+    let preparations = full_preparations(owner.pubkey(), &wrapped);
+    let wrap = creation_tx(funder, &owner, &wrapped, preparations.clone(), true);
+    let wrap_without_create =
+        creation_tx(funder, &owner, &wrapped, preparations[1..].to_vec(), true);
+    let wrap_without_approve =
+        creation_tx(funder, &owner, &wrapped, preparations[..3].to_vec(), true);
+    let mut unsynced = preparations.clone();
+    unsynced.remove(2);
+    let wrap_without_sync = creation_tx(funder, &owner, &wrapped, unsynced, true);
+    let token = sponsored_intent(owner.pubkey(), false);
+    let sell = creation_tx(funder, &owner, &token, vec![], true);
+    let mint = buy_mint(&token);
+    let mut received = sponsored_intent(owner.pubkey(), false);
+    received.buy = cow_settlement_interface::data::intent::Asset::TokenProgram(
+        cow_settlement_interface::data::intent::TokenAsset {
+            mint,
+            token_account: ata(receiver, mint),
+        },
+    );
+    let pay_receiver = creation_tx(funder, &owner, &received, vec![], true);
+
+    let account = solana_testlib::token_account_json;
+    let lamports_only = solana_testlib::account_json(&solana_sdk::account::Account {
+        lamports: 1_000_000,
+        owner: solana_system_interface::program::ID,
+        ..Default::default()
+    });
+    let mut frozen = vec![0; spl_token_interface::state::Account::LEN];
+    spl_token_interface::state::Account {
+        mint: token.sell.mint,
+        owner: owner.pubkey(),
+        state: spl_token_interface::state::AccountState::Frozen,
+        ..Default::default()
+    }
+    .pack_into_slice(&mut frozen);
+    let frozen = solana_testlib::account_json(&solana_sdk::account::Account {
+        lamports: 2_039_280,
+        owner: spl_token_interface::ID,
+        data: frozen,
+        ..Default::default()
+    });
+    let lookup = |buy_account: serde_json::Value, sell_account: serde_json::Value| {
+        let mint = solana_testlib::account_json(&mint_account(spl_token_interface::ID));
+        solana_testlib::multiple_accounts_json([
+            mint.clone(),
+            mint,
+            serde_json::Value::Null,
+            buy_account,
+            sell_account,
+        ])
+    };
+
+    for (name, transaction, receiver, accounts, expected) in [
+        (
+            "wSOL account handed to another owner",
+            &wrap,
+            None,
+            lookup(MISSING, account(&wsol, &stranger)),
+            "InvalidSellTokenAccount",
+        ),
+        (
+            "missing wSOL account: the wrap creates it",
+            &wrap,
+            None,
+            lookup(MISSING, MISSING),
+            PASSED_ACCOUNT_CHECKS,
+        ),
+        (
+            "wSOL address holding only lamports: the wrap allocates over it",
+            &wrap,
+            None,
+            lookup(MISSING, lamports_only),
+            PASSED_ACCOUNT_CHECKS,
+        ),
+        (
+            "the owner's wSOL account",
+            &wrap,
+            None,
+            lookup(MISSING, account(&wsol, &owner.pubkey())),
+            PASSED_ACCOUNT_CHECKS,
+        ),
+        (
+            "missing wSOL account the wrap does not create",
+            &wrap_without_create,
+            None,
+            lookup(MISSING, MISSING),
+            "InvalidSellTokenAccount",
+        ),
+        (
+            "missing wSOL account the wrap creates without approving it",
+            &wrap_without_approve,
+            None,
+            lookup(MISSING, MISSING),
+            "InsufficientAllowance",
+        ),
+        (
+            "missing wSOL account the wrap funds without syncing it",
+            &wrap_without_sync,
+            None,
+            lookup(MISSING, MISSING),
+            "InsufficientBalance",
+        ),
+        (
+            "token account of another owner",
+            &sell,
+            None,
+            lookup(MISSING, account(&token.sell.mint, &stranger)),
+            "InvalidSellTokenAccount",
+        ),
+        (
+            "the owner's token account of another mint",
+            &sell,
+            None,
+            lookup(MISSING, account(&mint, &owner.pubkey())),
+            "InvalidSellTokenAccount",
+        ),
+        (
+            "the owner's frozen token account",
+            &sell,
+            None,
+            lookup(MISSING, frozen),
+            "InvalidSellTokenAccount",
+        ),
+        (
+            "missing token account the bundle does not create",
+            &sell,
+            None,
+            lookup(MISSING, MISSING),
+            "InvalidSellTokenAccount",
+        ),
+        (
+            "the owner's token account allowing less than the sell amount",
+            &sell,
+            None,
+            lookup(
+                MISSING,
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000, 999),
+            ),
+            "InsufficientAllowance",
+        ),
+        (
+            "the owner's token account holding less than the sell amount",
+            &sell,
+            None,
+            lookup(
+                MISSING,
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 999, 1_000),
+            ),
+            "InsufficientBalance",
+        ),
+        (
+            "the owner's token account",
+            &sell,
+            None,
+            lookup(
+                MISSING,
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000, 1_000),
+            ),
+            PASSED_ACCOUNT_CHECKS,
+        ),
+        (
+            "paying a custom receiver from the owner's token account",
+            &pay_receiver,
+            Some(receiver.to_string()),
+            lookup(
+                account(&mint, &receiver),
+                sell_account_json(&token.sell.mint, &owner.pubkey(), 1_000, 1_000),
+            ),
+            PASSED_ACCOUNT_CHECKS,
+        ),
+    ] {
+        let addr = spawn_sponsored_server_with(
+            PgPool::connect_lazy("postgresql://").unwrap(),
+            funder,
+            sponsored_mocks(false, accounts),
+        )
+        .await;
+        let (status, kind) = post_order_body(
+            addr,
+            serde_json::json!({ "partiallySignedTx": transaction, "receiver": receiver }),
+        )
+        .await;
+        assert_eq!(
+            (status, kind.as_str()),
+            (reqwest::StatusCode::BAD_REQUEST, expected),
+            "{name}"
+        );
+    }
+}
+
 /// A bundle that creates the buy token account is rejected, whoever pays
-/// for it, whichever creation variant and token program it uses, whoever
+/// for it, whichever token program it uses, whoever
 /// owns the account, and wherever it sits in the template. Validation
 /// rejects it, so no RPC probe is consumed.
 #[tokio::test]
@@ -2963,18 +3252,6 @@ async fn create_order_rejects_creating_the_buy_token_account() {
             vec![
                 spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(
                     &owner.pubkey(),
-                    &owner.pubkey(),
-                    &mint,
-                    &spl_token_interface::ID,
-                ),
-            ],
-        ),
-        // The non-idempotent creation.
-        (
-            &owned,
-            vec![
-                spl_associated_token_account_interface::instruction::create_associated_token_account(
-                    &funder,
                     &owner.pubkey(),
                     &mint,
                     &spl_token_interface::ID,
@@ -3326,9 +3603,9 @@ async fn create_order_rejects_unsanitized_messages() {
     }
 }
 
-/// Preparation instructions outside the template, touching the funder, or
-/// out of order are rejected. All rejections come from validation, so no
-/// database or RPC probe is consumed.
+/// Preparation instructions outside the template, touching the funder, out of
+/// order, or approving less than the sell amount are rejected. All rejections
+/// come from validation, so no database or RPC probe is consumed.
 #[tokio::test]
 async fn create_order_checks_the_preparation_template() {
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
@@ -3341,14 +3618,14 @@ async fn create_order_checks_the_preparation_template() {
     let transfer = |from: solana_sdk::pubkey::Pubkey| {
         solana_system_interface::instruction::transfer(&from, &intent.sell.token_account, 1_000)
     };
-    let approve = |delegate: solana_sdk::pubkey::Pubkey| {
+    let approve = |delegate: solana_sdk::pubkey::Pubkey, amount: u64| {
         spl_token_interface::instruction::approve(
             &spl_token_interface::ID,
             &intent.sell.token_account,
             &delegate,
             &owner,
             &[],
-            1_000,
+            amount,
         )
         .unwrap()
     };
@@ -3367,8 +3644,22 @@ async fn create_order_checks_the_preparation_template() {
         (vec![transfer(funder)], "InvalidTransaction"),
         // A delegation to anyone but the settlement state PDA.
         (
-            vec![approve(solana_sdk::pubkey::Pubkey::new_unique())],
+            vec![approve(solana_sdk::pubkey::Pubkey::new_unique(), 1_000)],
             "WrongDelegate",
+        ),
+        // A delegation below the sell amount.
+        (vec![approve(state_pda(), 999)], "InsufficientAllowance"),
+        // A plain creation, which reverts once anyone creates the account.
+        (
+            vec![
+                spl_associated_token_account_interface::instruction::create_associated_token_account(
+                    &owner,
+                    &owner,
+                    &intent.sell.mint,
+                    &spl_token_interface::ID,
+                ),
+            ],
+            "InvalidTransaction",
         ),
         // An account creation for a mint the order does not trade.
         (
@@ -3384,12 +3675,12 @@ async fn create_order_checks_the_preparation_template() {
         ),
         // Steps out of template order.
         (
-            vec![approve(state_pda()), transfer(owner)],
+            vec![approve(state_pda(), 1_000), transfer(owner)],
             "InvalidTransaction",
         ),
         // A step twice.
         (
-            vec![approve(state_pda()), approve(state_pda())],
+            vec![approve(state_pda(), 1_000), approve(state_pda(), 1_000)],
             "InvalidTransaction",
         ),
     ] {
@@ -3443,6 +3734,25 @@ async fn create_order_checks_the_preparation_template() {
         ),
     ];
     let transaction = creation_tx(funder, &owner_keypair, &foreign_sell, preparations, true);
+    let (status, kind) = post_order(addr, transaction).await;
+    assert_eq!(
+        (status, kind.as_str()),
+        (reqwest::StatusCode::BAD_REQUEST, "InvalidTransaction")
+    );
+
+    // The associated token program creates an account only at its derived
+    // address, so a wSOL account the intent names elsewhere is rejected.
+    let mut misplaced = sponsored_intent(owner, true);
+    misplaced.sell.token_account = solana_sdk::pubkey::Pubkey::new_unique();
+    let mut creation =
+        spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent(
+            &owner,
+            &owner,
+            &misplaced.sell.mint,
+            &spl_token_interface::ID,
+        );
+    creation.accounts[1].pubkey = misplaced.sell.token_account;
+    let transaction = creation_tx(funder, &owner_keypair, &misplaced, vec![creation], true);
     let (status, kind) = post_order(addr, transaction).await;
     assert_eq!(
         (status, kind.as_str()),
@@ -3516,10 +3826,12 @@ async fn create_order_checks_the_mints_on_chain() {
             "InvalidTransaction",
         ),
     ] {
+        let [sell, buy] = mints;
+        let lookup = with_sell_account(accounts_response(&[sell, buy, None, None]), &intent);
         let addr = spawn_sponsored_server_with(
             PgPool::connect_lazy("postgresql://").unwrap(),
             funder,
-            sponsored_mocks(true, accounts_response(&mints)),
+            sponsored_mocks(true, lookup),
         )
         .await;
         let (status, kind) = post_order(addr, transaction).await;
@@ -3629,9 +3941,9 @@ async fn solana_db_create_order_persists_a_sponsored_order() {
 
     // A named quote that does not match the order (wrong pair here) is
     // dropped and the dead quoter has no route: the order lands unlinked.
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
     let other_owner = solana_sdk::signer::keypair::Keypair::new();
     let other = sponsored_intent(other_owner.pubkey(), false);
+    let addr = spawn_placing_server(pool.clone(), funder, true, &other).await;
     let mismatched = db::save_quote(
         &pool,
         &db::Quote {
@@ -3665,9 +3977,9 @@ async fn solana_db_create_order_persists_a_sponsored_order() {
     assert_eq!(copies, 1, "the mismatched quote must not be copied");
 
     // An expired quote is dropped even when everything else matches.
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
     let late_owner = solana_sdk::signer::keypair::Keypair::new();
     let late = sponsored_intent(late_owner.pubkey(), false);
+    let addr = spawn_placing_server(pool.clone(), funder, true, &late).await;
     let expired = db::save_quote(
         &pool,
         &db::Quote {
@@ -3783,7 +4095,7 @@ async fn solana_db_create_order_takes_the_best_stored_quote_when_it_names_none()
 
     // A named quote the link drops is quoted afresh, not swapped for the
     // matching stored one, and the routeless driver leaves the order unlinked.
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
+    let addr = spawn_placing_server(pool.clone(), funder, true, &intent).await;
     let transaction = creation_tx(funder, &owner, &intent, vec![], true);
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/orders"))
@@ -3802,9 +4114,9 @@ async fn solana_db_create_order_takes_the_best_stored_quote_when_it_names_none()
     );
     // An order naming no quote takes the best stored match.
     let place = || async {
-        let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
         let owner = solana_sdk::signer::keypair::Keypair::new();
         let intent = sponsored_intent(owner.pubkey(), false);
+        let addr = spawn_placing_server(pool.clone(), funder, true, &intent).await;
         let (status, _) =
             post_order(addr, creation_tx(funder, &owner, &intent, vec![], true)).await;
         assert_eq!(status, reqwest::StatusCode::CREATED);
@@ -3843,8 +4155,9 @@ async fn solana_db_create_order_takes_the_best_stored_quote_when_it_names_none()
 /// the order does not fix: the network fee converts at the buy token's price
 /// for a sell order and at the sell token's for a buy order, and an order
 /// whose buy token account exists owes no rent, whatever the quote's
-/// requester owed. The lookups answer the mints, the Clock sysvar and the
-/// buy token account, then that account again for the rent.
+/// requester owed. The lookups answer the mints, the Clock sysvar, the buy
+/// token account and the owner's sell token account, then the buy token
+/// account again for the rent.
 #[tokio::test]
 #[ignore = "needs the solana.* schema applied to the local database"]
 async fn solana_db_create_order_charges_a_stored_quote_the_orders_own_cost() {
@@ -3906,12 +4219,15 @@ async fn solana_db_create_order_charges_a_stored_quote_the_orders_own_cost() {
             (RpcRequest::GetBlockHeight, serde_json::json!(100u64)),
             (
                 RpcRequest::GetMultipleAccounts,
-                solana_testlib::multiple_accounts_json([
-                    classic.clone(),
-                    classic,
-                    serde_json::Value::Null,
-                    buy_account.clone(),
-                ]),
+                with_sell_account(
+                    solana_testlib::multiple_accounts_json([
+                        classic.clone(),
+                        classic,
+                        serde_json::Value::Null,
+                        buy_account.clone(),
+                    ]),
+                    &intent,
+                ),
             ),
             (
                 RpcRequest::GetMultipleAccounts,
@@ -3991,7 +4307,7 @@ async fn solana_db_create_order_skips_a_stored_quote_without_prices() {
     let addr = spawn_sponsored_quoting_server(
         pool.clone(),
         funder,
-        sponsored_mocks(true, classic_mints()),
+        sponsored_mocks(true, classic_lookup(&intent)),
         quoter,
     )
     .await;
@@ -4051,7 +4367,7 @@ async fn solana_db_create_order_quotes_an_order_no_stored_quote_matches() {
     let addr = spawn_sponsored_quoting_server(
         pool.clone(),
         funder,
-        sponsored_mocks(true, classic_mints()),
+        sponsored_mocks(true, classic_lookup(&intent)),
         quoter,
     )
     .await;
@@ -4124,7 +4440,10 @@ async fn solana_db_create_order_places_an_order_its_fresh_quote_cannot_net() {
     let addr = spawn_sponsored_quoting_server(
         pool.clone(),
         funder,
-        sponsored_mocks(true, classic_mints()),
+        sponsored_mocks(
+            true,
+            classic_lookup(&sponsored_intent(owner.pubkey(), false)),
+        ),
         quoter,
     )
     .await;
@@ -4169,7 +4488,10 @@ async fn solana_db_create_order_rejects_an_order_a_driver_failed_to_quote() {
     let addr = spawn_sponsored_quoting_server(
         pool.clone(),
         funder,
-        sponsored_mocks(true, classic_mints()),
+        sponsored_mocks(
+            true,
+            classic_lookup(&sponsored_intent(owner.pubkey(), false)),
+        ),
         quoter,
     )
     .await;
@@ -4219,7 +4541,10 @@ async fn solana_db_create_order_links_a_native_buy_quoted_under_the_payout_floor
         funder,
         sponsored_mocks(
             true,
-            accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, None]),
+            with_sell_account(
+                accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, None]),
+                &intent,
+            ),
         ),
         quoter,
     )
@@ -4237,8 +4562,8 @@ async fn solana_db_create_order_links_a_native_buy_quoted_under_the_payout_floor
 
 /// The buy account may belong to a wallet other than the owner: the
 /// receiver's existing account receives the payout and the order stores it.
-/// The lookup answers the sell and buy mints, the Clock sysvar, then the
-/// receiver's account.
+/// The lookup answers the sell and buy mints, the Clock sysvar, the
+/// receiver's account, then the owner's sell token account.
 #[tokio::test]
 #[ignore = "needs the solana.* schema applied to the local database"]
 async fn solana_db_create_order_accepts_a_custom_receiver() {
@@ -4268,12 +4593,15 @@ async fn solana_db_create_order_accepts_a_custom_receiver() {
         funder,
         sponsored_mocks(
             true,
-            solana_testlib::multiple_accounts_json([
-                classic.clone(),
-                classic,
-                serde_json::Value::Null,
-                solana_testlib::token_account_json(&buy_mint, &receiver),
-            ]),
+            with_sell_account(
+                solana_testlib::multiple_accounts_json([
+                    classic.clone(),
+                    classic,
+                    serde_json::Value::Null,
+                    solana_testlib::token_account_json(&buy_mint, &receiver),
+                ]),
+                &intent,
+            ),
         ),
     )
     .await;
@@ -4291,7 +4619,8 @@ async fn solana_db_create_order_accepts_a_custom_receiver() {
 /// missing account at that wallet's associated token address is the
 /// settlement's to create, like the owner's own, and the order reports the
 /// wallet. An off-curve wallet derives like any other. The lookup answers
-/// the sell and buy mints, the Clock sysvar, then nothing for the account.
+/// the sell and buy mints, the Clock sysvar, nothing for the account, then
+/// the owner's sell token account.
 #[tokio::test]
 #[ignore = "needs the solana.* schema applied to the local database"]
 async fn solana_db_create_order_creates_a_receivers_missing_buy_token_account() {
@@ -4315,16 +4644,7 @@ async fn solana_db_create_order_creates_a_receivers_missing_buy_token_account() 
         },
     );
     let transaction = creation_tx(funder, &owner, &intent, vec![], true);
-    let classic = Some(mint_account(spl_token_interface::ID));
-    let addr = spawn_sponsored_server_with(
-        pool.clone(),
-        funder,
-        sponsored_mocks(
-            true,
-            accounts_response(&[classic.clone(), classic, None, None]),
-        ),
-    )
-    .await;
+    let addr = spawn_placing_server(pool.clone(), funder, true, &intent).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/orders"))
@@ -4350,8 +4670,8 @@ async fn solana_db_create_order_creates_a_receivers_missing_buy_token_account() 
 
 /// Naming the owner as the receiver is the same as naming nobody: the order
 /// is placed like one without a receiver and reports none. The lookup
-/// answers the sell and buy mints, the Clock sysvar, then nothing for the
-/// buy account.
+/// answers the sell and buy mints, the Clock sysvar, nothing for the buy
+/// account, then the owner's sell token account.
 #[tokio::test]
 #[ignore = "needs the solana.* schema applied to the local database"]
 async fn solana_db_create_order_treats_the_owner_as_no_receiver() {
@@ -4367,16 +4687,7 @@ async fn solana_db_create_order_treats_the_owner_as_no_receiver() {
     let owner = solana_sdk::signer::keypair::Keypair::new();
     let intent = sponsored_intent(owner.pubkey(), false);
     let transaction = creation_tx(funder, &owner, &intent, vec![], true);
-    let classic = Some(mint_account(spl_token_interface::ID));
-    let addr = spawn_sponsored_server_with(
-        pool.clone(),
-        funder,
-        sponsored_mocks(
-            true,
-            accounts_response(&[classic.clone(), classic, None, None]),
-        ),
-    )
-    .await;
+    let addr = spawn_placing_server(pool.clone(), funder, true, &intent).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/orders"))
@@ -4400,8 +4711,8 @@ async fn solana_db_create_order_treats_the_owner_as_no_receiver() {
 /// A receiver the buy token account does not belong to is refused: a wallet
 /// whose associated token account is not the buy account, the owner's own
 /// included, and a wallet other than the paid one for a native SOL buy. Each
-/// lookup answers the mints, the Clock sysvar, then nothing for the buy
-/// account or wallet.
+/// lookup answers the mints, the Clock sysvar, nothing for the buy account or
+/// wallet, then the owner's sell token account.
 #[tokio::test]
 #[ignore = "needs the solana.* schema applied to the local database"]
 async fn solana_db_create_order_refuses_a_receiver_the_buy_token_account_does_not_belong_to() {
@@ -4419,6 +4730,7 @@ async fn solana_db_create_order_refuses_a_receiver_the_buy_token_account_does_no
     );
     for (intent, accounts) in [token_buy, native_buy] {
         let transaction = creation_tx(funder, &owner, &intent, vec![], true);
+        let accounts = with_sell_account(accounts, &intent);
         let addr =
             spawn_sponsored_server_with(pool.clone(), funder, sponsored_mocks(true, accounts))
                 .await;
@@ -4440,8 +4752,8 @@ async fn solana_db_create_order_refuses_a_receiver_the_buy_token_account_does_no
 /// Token-2022 mints place like classic ones: the delegation goes through
 /// Token-2022, and the buy account is the owner's missing Token-2022
 /// associated token account, which the settlement creates. The lookup
-/// answers the sell and buy mints, the Clock sysvar, then the buy token
-/// account.
+/// answers the sell and buy mints, the Clock sysvar, the buy token account,
+/// then the owner's sell token account.
 #[tokio::test]
 #[ignore = "needs the solana.* schema applied to the local database"]
 async fn solana_db_create_order_accepts_token_2022_mints() {
@@ -4486,7 +4798,10 @@ async fn solana_db_create_order_accepts_token_2022_mints() {
         funder,
         sponsored_mocks(
             true,
-            accounts_response(&[token_2022.clone(), token_2022, None, None]),
+            with_sell_account(
+                accounts_response(&[token_2022.clone(), token_2022, None, None]),
+                &intent,
+            ),
         ),
     )
     .await;
@@ -4502,8 +4817,8 @@ async fn solana_db_create_order_accepts_token_2022_mints() {
 
 /// A native SOL buy lands without a buy account creation: the payout goes
 /// to the wallet itself, and creates it when the lookup finds none. The
-/// lookup answers the sell mint, then nothing for the Clock sysvar and the
-/// wallet.
+/// lookup answers the sell mint, nothing for the Clock sysvar and the wallet,
+/// then the owner's sell token account.
 #[tokio::test]
 #[ignore = "needs the solana.* schema applied to the local database"]
 async fn solana_db_create_order_accepts_a_native_buy() {
@@ -4524,7 +4839,10 @@ async fn solana_db_create_order_accepts_a_native_buy() {
         funder,
         sponsored_mocks(
             true,
-            accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, None]),
+            with_sell_account(
+                accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, None]),
+                &intent,
+            ),
         ),
     )
     .await;
@@ -4557,13 +4875,13 @@ async fn solana_db_create_order_stores_the_app_data() {
     .unwrap();
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
     let owner = solana_sdk::signer::keypair::Keypair::new();
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
     let document = r#"{"appCode":"CoW Swap","metadata":{"quote":{"slippageBips":50}}}"#;
     let hash = app_data::hash_full_app_data(document.as_bytes());
     let hash_hex = const_hex::encode_prefixed(hash);
     let mut intent = sponsored_intent(owner.pubkey(), false);
     intent.app_data = hash;
     let transaction = creation_tx(funder, &owner, &intent, vec![], true);
+    let addr = spawn_placing_server(pool.clone(), funder, true, &intent).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/orders"))
@@ -4591,7 +4909,7 @@ async fn solana_db_create_order_stores_the_app_data() {
     // Each sponsored server answers its chain probes once.
     intent.valid_to += 1;
     let transaction = creation_tx(funder, &owner, &intent, vec![], true);
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
+    let addr = spawn_placing_server(pool.clone(), funder, true, &intent).await;
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/orders"))
         .json(&serde_json::json!({ "partiallySignedTx": transaction, "appData": hash_hex }))

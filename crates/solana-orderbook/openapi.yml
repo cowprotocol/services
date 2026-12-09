@@ -275,16 +275,22 @@ paths:
         creation transaction (owner signed, the deployment's funder as its
         unsigned fee payer), and every order field derives from its trailing
         `CreateOrder` instruction. In front of it the transaction carries the
-        preparation steps, in this order: create the wSOL account (the owner
-        pays for it, a funder-paid creation is refused), fund it, sync it,
-        and approve the settlement delegate, each omittable (the wrap steps
-        only for native SOL sells). The transaction must not create the buy
-        token account: it must already receive the buy mint, or be the
-        associated token account of the owner, or of the `receiver` the
-        request names, which the settlement creates when missing. An order
-        buying native SOL pays out to its wallet instead. The order competes
-        in auctions until the transaction's blockhash expires (about a
-        minute) or it settles.
+        preparation steps, in this order: create the wSOL account with
+        `CreateIdempotent` (the owner pays for it, a funder-paid creation is
+        refused), fund it, sync it, and approve the settlement delegate for
+        at least the sell amount, each omittable (the wrap steps only for
+        native SOL sells). The sell token account must be the owner's
+        unfrozen account of the sell mint, or, for a native SOL sell, missing
+        and created by the transaction at the owner's associated token
+        address. Without the approve step it must already allow the
+        settlement delegate the sell amount. It must hold the sell amount,
+        counting the SOL the transaction wraps and syncs into it. The
+        transaction must not create the buy token account: it must already
+        receive the buy mint, or be the associated token account of the
+        owner, or of the `receiver` the request names, which the settlement
+        creates when missing. An order buying native SOL pays out to its
+        wallet instead. The order competes in auctions until the
+        transaction's blockhash expires (about a minute) or it settles.
       requestBody:
         required: true
         content:
@@ -371,10 +377,12 @@ paths:
         "400":
           description: |
             Sponsoring disabled on this deployment (`SponsoringDisabled`), an
-            undecodable or wrongly shaped transaction, a wSOL sell account
-            creation paid by anyone but the order owner, a bundle creating
-            the buy token account, or a buy token account the settlement can
-            neither pay out to nor create (`InvalidTransaction`),
+            undecodable or wrongly shaped transaction, an account creation
+            other than `CreateIdempotent`, a wSOL sell account creation paid
+            by anyone but the order owner or off the owner's associated token
+            address, a bundle creating the buy token account, or a buy token
+            account the settlement can neither pay out to nor create
+            (`InvalidTransaction`),
             a fee or rent payer other than the funder (`WrongFeePayer`,
             `WrongRentPayer`), a PDA not derived from the intent
             (`WrongOrderPda`), a delegation not targeting the settlement
@@ -382,7 +390,14 @@ paths:
             (`SameBuyAndSellToken`), a zero amount (`ZeroAmount`), a native
             SOL buy paying an account the System Program does not own, or
             whose payout can leave the wallet under its rent-exempt minimum,
-            890880 lamports for an empty wallet (`InvalidNativeBuy`), a
+            890880 lamports for an empty wallet (`InvalidNativeBuy`), a sell
+            token account that is missing without the bundle creating it or
+            is not the owner's unfrozen account of the sell mint
+            (`InvalidSellTokenAccount`), an approval below the sell amount,
+            or without the approve step a sell token account allowing the
+            settlement state PDA less (`InsufficientAllowance`), a sell token
+            account holding less than the sell amount, counting the SOL the
+            bundle wraps (`InsufficientBalance`), a
             `receiver` the buy token account does not belong to
             (`InvalidBuyTokenAccount`), a missing
             owner signature (`InvalidSignature`), a validTo below the minimum

@@ -33,7 +33,7 @@ use {
             hash_bytes,
         },
         instruction::{InstructionInputParsing, create_order::CreateOrderInput},
-        pda::{order::find_order_pda, state::STATE_PDA_SEEDS},
+        pda::{order::find_order_pda, state::find_state_pda},
     },
     cow_solana_rpc::SolanaRPC,
     database::{byte_array::ByteArray, solana::OrderKind},
@@ -47,7 +47,13 @@ use {
         transaction::VersionedTransaction,
     },
     solana_system_interface::instruction::SystemInstruction,
-    solana_token::{payout_wallet, receivable_or_creatable},
+    solana_token::{
+        allowance,
+        holds_only_lamports,
+        payout_wallet,
+        receivable_or_creatable,
+        sellable_token_account,
+    },
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     spl_token_interface::instruction::TokenInstruction,
     std::{
@@ -106,6 +112,9 @@ enum PlacementError {
     SameBuyAndSellToken,
     ZeroAmount,
     InvalidNativeBuy(&'static str),
+    InvalidSellTokenAccount,
+    InsufficientAllowance,
+    InsufficientBalance,
     InvalidBuyTokenAccount,
     InsufficientValidTo,
     ExcessiveValidTo,
@@ -142,6 +151,20 @@ impl From<PlacementError> for error::Reply {
             }
             PlacementError::ZeroAmount => ("ZeroAmount", "order amounts must not be zero"),
             PlacementError::InvalidNativeBuy(description) => ("InvalidNativeBuy", description),
+            PlacementError::InvalidSellTokenAccount => (
+                "InvalidSellTokenAccount",
+                "the sell token account must be the owner's unfrozen account of the sell mint, \
+                 existing or, for a native SOL sell, created by the bundle",
+            ),
+            PlacementError::InsufficientAllowance => (
+                "InsufficientAllowance",
+                "the sell token account must allow the settlement state PDA the sell amount",
+            ),
+            PlacementError::InsufficientBalance => (
+                "InsufficientBalance",
+                "the sell token account must hold the sell amount, counting the SOL the bundle \
+                 wraps",
+            ),
             PlacementError::InvalidBuyTokenAccount => (
                 "InvalidBuyTokenAccount",
                 "the receiver is not the wallet the buy token account belongs to",
@@ -235,7 +258,7 @@ async fn place(
         .map_err(|_| {
             PlacementError::InvalidTransaction("the bytes do not decode to a transaction")
         })?;
-    let (mut order, token_programs) = validate(sponsoring, &transaction, state.validation())?;
+    let (mut order, preparations) = validate(sponsoring, &transaction, state.validation())?;
     order.presigned_transaction = params.partially_signed_tx;
     // Naming the owner is the same as naming nobody.
     order.receiver = params
@@ -283,7 +306,7 @@ async fn place(
         state.app_data_size_limit(),
     )
     .map_err(|err| Failure::Replied(err.into()))?;
-    let payout = check_accounts(sponsoring, &order, &token_programs).await?;
+    let payout = check_accounts(sponsoring, &order, &preparations).await?;
     // An existing buy token account can belong to a wallet other than the
     // owner and the receiver, and the autopilot drops the order then.
     state
@@ -396,14 +419,13 @@ async fn blockhash_valid(
 }
 
 /// Check the transaction is exactly the sponsored-creation shape and derive
-/// the order from it, returning also the `(mint, token program)` pairs the
-/// preparation steps name, for the caller to check against the chain. The
-/// expiry and transaction bytes are filled by the caller.
+/// the order and its preparations from it. The expiry and transaction bytes
+/// are filled by the caller.
 fn validate(
     sponsoring: &Sponsoring,
     transaction: &VersionedTransaction,
     validation: ValidationParameters,
-) -> Result<(db::SponsoredOrder, Vec<(Pubkey, Pubkey)>), PlacementError> {
+) -> Result<(db::SponsoredOrder, Vec<PreparationStep>), PlacementError> {
     let message = &transaction.message;
     // A v1 message carries its priority fee in its config, out of reach of
     // the compute-budget pricing below, and the funder would pay it.
@@ -539,19 +561,16 @@ fn validate(
 
     // The preparation instructions may only follow the template: each step
     // at most once, in template order, every step omittable.
-    let state_pda =
-        Pubkey::find_program_address(&STATE_PDA_SEEDS, &sponsoring.settlement_program).0;
-    let mut last_step = 0;
-    let mut token_programs = Vec::new();
+    let state_pda = find_state_pda(&sponsoring.settlement_program).0;
+    let mut steps: Vec<PreparationStep> = Vec::new();
     for preparation in preparations {
-        let (step, token_program) = preparation_step(&state_pda, &intent, keys, preparation)?;
-        if step <= last_step {
+        let step = preparation_step(&state_pda, &intent, keys, preparation)?;
+        if steps.last().is_some_and(|last| step.rank() <= last.rank()) {
             return Err(PlacementError::InvalidTransaction(
                 "the instructions do not follow the sponsored template order",
             ));
         }
-        last_step = step;
-        token_programs.extend(token_program);
+        steps.push(step);
     }
 
     // Every required signer except the funder must have signed: the funder's
@@ -570,26 +589,31 @@ fn validate(
         }
     }
 
-    Ok((build_order(intent, uid, order_pda), token_programs))
+    Ok((build_order(intent, uid, order_pda), steps))
 }
 
-/// Reject an order on a mint the settlement program cannot move, a
-/// preparation step naming a token program that does not own its mint, a
-/// native SOL buy paying an account the System Program does not own or
-/// leaving its wallet under the rent-exempt minimum, a receiver the buy
-/// token account does not belong to, and a token buy whose buy token
-/// account the settlement can neither pay out to nor create for the wallet
-/// it belongs to. Lamports paid to a program or a sysvar revert the
-/// settlement, and a program-owned account strands them. The payout creates
-/// a missing wallet. Returns the wallet that gets the payout.
+/// Reject an order on a mint the settlement program cannot move, a sell token
+/// account that is missing without the bundle creating it or is not the
+/// owner's unfrozen account of the sell mint, a sell token account allowing
+/// the settlement state PDA less than the sell amount without the bundle
+/// approving it or holding less than the sell amount once the bundle wraps SOL
+/// into it, a preparation step naming a token program that does not own
+/// its mint, a native SOL buy paying an account the System Program does not
+/// own or leaving its wallet under the rent-exempt minimum, a receiver the buy
+/// token account does not belong to, and a token buy whose buy token account
+/// the settlement can neither pay out to nor create for the wallet it belongs
+/// to. Lamports paid to a program or a sysvar revert the settlement, and a
+/// program-owned account strands them. The payout creates a missing wallet.
+/// Returns the wallet that gets the payout.
 async fn check_accounts(
     sponsoring: &Sponsoring,
     order: &db::SponsoredOrder,
-    token_programs: &[(Pubkey, Pubkey)],
+    preparations: &[PreparationStep],
 ) -> Result<Pubkey, Failure> {
-    let [sell, buy, buy_account, owner] = [
+    let [sell, buy, sell_account, buy_account, owner] = [
         order.sell_token,
         order.buy_token,
+        order.sell_token_account,
         order.buy_token_account,
         order.owner,
     ]
@@ -603,11 +627,58 @@ async fn check_accounts(
     let lookup = sponsoring.mints.lookup(mints.iter().copied());
     let accounts = sponsoring
         .rpc
-        .multiple_accounts(lookup.unread().chain(wallet).chain(token_account))
+        .multiple_accounts(
+            lookup
+                .unread()
+                .chain(wallet)
+                .chain(token_account)
+                .chain([sell_account]),
+        )
         .await
         .map_err(|err| Failure::internal(err, "order account lookup"))?;
     let verdicts = lookup.resolve(&accounts);
     ensure_settleable(&verdicts, mints).map_err(Failure::Replied)?;
+    let existing = accounts
+        .get(&sell_account)
+        .filter(|found| !holds_only_lamports(found));
+    let creates = preparations
+        .iter()
+        .any(|step| matches!(step, PreparationStep::WrapCreate { .. }));
+    // The bundle's approve replaces the delegation, for at least the sell
+    // amount.
+    let approves = preparations
+        .iter()
+        .any(|step| matches!(step, PreparationStep::Approve { .. }));
+    let syncs = preparations
+        .iter()
+        .any(|step| matches!(step, PreparationStep::WrapSync { .. }));
+    let held = match existing {
+        Some(found) => {
+            let state = sellable_token_account(found, &sell, &owner)
+                .ok_or(PlacementError::InvalidSellTokenAccount)?;
+            let state_pda = find_state_pda(&sponsoring.settlement_program).0;
+            if !approves && allowance(&state, &state_pda) < order.sell_amount {
+                return Err(PlacementError::InsufficientAllowance.into());
+            }
+            state.amount
+        }
+        None if !creates => return Err(PlacementError::InvalidSellTokenAccount.into()),
+        // A created account delegates nothing.
+        None if !approves => return Err(PlacementError::InsufficientAllowance.into()),
+        None => 0,
+    };
+    // Wrapped SOL counts only once synced. A lower bound: the sync also counts
+    // lamports already in the account.
+    let wrapped = preparations
+        .iter()
+        .find_map(|step| match step {
+            PreparationStep::WrapTransfer { lamports } if syncs => Some(*lamports),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if held.saturating_add(wrapped) < order.sell_amount {
+        return Err(PlacementError::InsufficientBalance.into());
+    }
     // The receiver only names whose account the payout lands in: the wallet
     // itself for a native SOL buy, the wallet the buy token account is the
     // associated token account of otherwise.
@@ -664,13 +735,15 @@ async fn check_accounts(
         )
         .into());
     }
-    // The parser matched every preparation step to the sell mint, read
-    // above, so each pair has a verdict.
-    let owned = token_programs.iter().all(|(mint, program)| {
-        verdicts
-            .get(mint)
-            .is_some_and(|verdict| verdict.is_ok_and(|owner| owner.address() == *program))
-    });
+    // The parser matched every preparation step to the sell mint.
+    let owned = preparations
+        .iter()
+        .filter_map(PreparationStep::token_program)
+        .all(|program| {
+            verdicts
+                .get(&sell)
+                .is_some_and(|verdict| verdict.is_ok_and(|owner| owner.address() == program))
+        });
     if !owned {
         return Err(PlacementError::InvalidTransaction(
             "a preparation step names a token program that does not own its mint",
@@ -988,12 +1061,40 @@ fn resolve_accounts(
     Ok(accounts)
 }
 
-/// Template positions of the preparation steps. Ascending ranks encode the
-/// only accepted instruction order.
-const WRAP_CREATE: u8 = 1;
-const WRAP_TRANSFER: u8 = 2;
-const WRAP_SYNC: u8 = 3;
-const APPROVE: u8 = 4;
+/// A preparation step of the sponsored template.
+#[derive(Debug)]
+enum PreparationStep {
+    /// Creates the owner's wSOL account, idempotently.
+    WrapCreate { token_program: Pubkey },
+    /// Moves the owner's SOL into the wSOL account.
+    WrapTransfer { lamports: u64 },
+    /// Syncs the wSOL account's balance with its lamports.
+    WrapSync { token_program: Pubkey },
+    /// Delegates at least the sell amount to the settlement state PDA.
+    Approve { token_program: Pubkey },
+}
+
+impl PreparationStep {
+    /// Template position. Ascending ranks encode the only accepted
+    /// instruction order.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::WrapCreate { .. } => 1,
+            Self::WrapTransfer { .. } => 2,
+            Self::WrapSync { .. } => 3,
+            Self::Approve { .. } => 4,
+        }
+    }
+
+    fn token_program(&self) -> Option<Pubkey> {
+        match self {
+            Self::WrapCreate { token_program }
+            | Self::WrapSync { token_program }
+            | Self::Approve { token_program } => Some(*token_program),
+            Self::WrapTransfer { .. } => None,
+        }
+    }
+}
 
 /// The compute units a transaction can consume at most, whatever it declares.
 /// A transaction that names no limit is priced against this, since the units
@@ -1082,15 +1183,13 @@ impl ComputeBudget {
 
 /// Classify one preparation instruction against the sponsored template and
 /// pin every account it touches to the order. The funder pays for the whole
-/// transaction, so anything the template does not name is rejected. Returns
-/// the step's template position and, for a token step, its mint with the
-/// token program it names.
+/// transaction, so anything the template does not name is rejected.
 fn preparation_step(
     state_pda: &Pubkey,
     intent: &OrderIntent,
     keys: &[Pubkey],
     instruction: &CompiledInstruction,
-) -> Result<(u8, Option<(Pubkey, Pubkey)>), PlacementError> {
+) -> Result<PreparationStep, PlacementError> {
     let Some(program) = keys.get(usize::from(instruction.program_id_index)) else {
         return Err(PlacementError::InvalidTransaction(
             "an account index is out of range",
@@ -1102,14 +1201,12 @@ fn preparation_step(
     let wrapped_sell = intent.sell.mint == spl_token_interface::native_mint::ID;
 
     if *program == solana_system_interface::program::ID {
-        if !matches!(
-            bincode::deserialize(&instruction.data),
-            Ok(SystemInstruction::Transfer { .. })
-        ) {
+        let Ok(SystemInstruction::Transfer { lamports }) = bincode::deserialize(&instruction.data)
+        else {
             return Err(PlacementError::InvalidTransaction(
                 "only a transfer is accepted from the system program",
             ));
-        }
+        };
         let [from, to] = accounts[..] else {
             return Err(PlacementError::InvalidTransaction(
                 "a wrap transfer names a sender and a recipient",
@@ -1130,10 +1227,11 @@ fn preparation_step(
                 "the wrap transfer must fund the sell token account",
             ));
         }
-        Ok((WRAP_TRANSFER, None))
+        Ok(PreparationStep::WrapTransfer { lamports })
     } else if is_token_program(program) {
+        let token_program = *program;
         // Token-2022 encodes these instructions the way SPL Token does.
-        let step = match TokenInstruction::unpack(&instruction.data) {
+        match TokenInstruction::unpack(&instruction.data) {
             Ok(TokenInstruction::SyncNative) => {
                 let [account] = accounts[..] else {
                     return Err(PlacementError::InvalidTransaction(
@@ -1150,17 +1248,18 @@ fn preparation_step(
                         "the sync must target the sell token account",
                     ));
                 }
-                Ok(WRAP_SYNC)
+                Ok(PreparationStep::WrapSync { token_program })
             }
-            Ok(TokenInstruction::Approve { .. }) => {
+            Ok(TokenInstruction::Approve { amount }) => {
                 let [source, delegate, owner] = accounts[..] else {
                     return Err(PlacementError::InvalidTransaction(
                         "an approve names a source, a delegate, and an owner",
                     ));
                 };
-                approve_step(state_pda, intent, source, delegate, owner)
+                approve_step(state_pda, intent, source, delegate, owner, amount)
+                    .map(|()| PreparationStep::Approve { token_program })
             }
-            Ok(TokenInstruction::ApproveChecked { .. }) => {
+            Ok(TokenInstruction::ApproveChecked { amount, .. }) => {
                 let [source, mint, delegate, owner] = accounts[..] else {
                     return Err(PlacementError::InvalidTransaction(
                         "a checked approve names a source, a mint, a delegate, and an owner",
@@ -1171,18 +1270,19 @@ fn preparation_step(
                         "the approve must cover the sell mint",
                     ));
                 }
-                approve_step(state_pda, intent, source, delegate, owner)
+                approve_step(state_pda, intent, source, delegate, owner, amount)
+                    .map(|()| PreparationStep::Approve { token_program })
             }
             _ => Err(PlacementError::InvalidTransaction(
                 "only approve and sync-native are accepted from the token program",
             )),
-        }?;
-        Ok((step, Some((intent.sell.mint, *program))))
+        }
     } else if *program == spl_associated_token_account_interface::program::ID {
-        // The data byte selects Create ([] or [0]) or CreateIdempotent ([1]).
-        if !matches!(instruction.data.as_slice(), [] | [0] | [1]) {
+        // `CreateIdempotent` is the data `[1]`. A plain `Create` reverts the
+        // whole bundle once anyone creates the account first.
+        if instruction.data != [1] {
             return Err(PlacementError::InvalidTransaction(
-                "only account creation is accepted from the associated token program",
+                "only an idempotent account creation is accepted from the associated token program",
             ));
         }
         let [payer, account, owner, mint, system, token_program] = accounts[..] else {
@@ -1210,7 +1310,14 @@ fn preparation_step(
                     "the sell token account creation must be paid by the order owner",
                 ));
             }
-            Ok((WRAP_CREATE, Some((mint, token_program))))
+            if account
+                != get_associated_token_address_with_program_id(&owner, &mint, &token_program)
+            {
+                return Err(PlacementError::InvalidTransaction(
+                    "the created sell token account must be the owner's associated token account",
+                ));
+            }
+            Ok(PreparationStep::WrapCreate { token_program })
         } else if let Asset::TokenProgram(buy) = &intent.buy
             && account == buy.token_account
             && mint == buy.mint
@@ -1235,14 +1342,16 @@ fn preparation_step(
 }
 
 /// Pin a delegation to the order: the sell token account approves the
-/// settlement state PDA, signed by the order owner.
+/// settlement state PDA for at least the sell amount, signed by the order
+/// owner.
 fn approve_step(
     state_pda: &Pubkey,
     intent: &OrderIntent,
     source: Pubkey,
     delegate: Pubkey,
     owner: Pubkey,
-) -> Result<u8, PlacementError> {
+    amount: u64,
+) -> Result<(), PlacementError> {
     if source != intent.sell.token_account {
         return Err(PlacementError::InvalidTransaction(
             "the approve must cover the sell token account",
@@ -1256,7 +1365,10 @@ fn approve_step(
             "the approve owner must be the order owner",
         ));
     }
-    Ok(APPROVE)
+    if amount < intent.sell_amount.get() {
+        return Err(PlacementError::InsufficientAllowance);
+    }
+    Ok(())
 }
 
 /// Assemble the order row from the validated intent.
