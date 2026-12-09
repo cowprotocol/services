@@ -55,6 +55,10 @@ urls = ["https://your.custom.rpc.endpoint", "https://your.backup.rpc.endpoint"]
 # urls = ["https://rpc.titanbuilder.xyz", "https://rpc.buildernet.org"]
 
 [ethrpc]  # Optional
+# The CLI arguments --ethrpc-max-batch-size and --ethrpc-max-concurrent-requests override the two values below.
+max-batch-size = 20  # Maximum number of RPC calls in one batch request.
+max-concurrent-requests = 10  # Maximum number of concurrent batch requests to the node. Use 0 for no limit.
+batch-delay = "0s"  # Time to wait for more calls before the driver sends an incomplete batch.
 timeout = "10s"  # Maximum time for one HTTP request to the node. A batch is one request.
 
 [contracts]  # Optionally override the contract addresses, necessary on less popular blockchains
