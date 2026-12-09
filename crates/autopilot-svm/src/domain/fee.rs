@@ -63,7 +63,7 @@ impl ProtocolFees {
     pub fn policies(&self, order: &Order, now: DateTime<Utc>) -> Vec<PolicyWithOrigin> {
         let quote = reference_quote(order.sell_amount, order.quote);
         let protocol = self
-            .apply(order, now)
+            .protocol_policies(order, now)
             .into_iter()
             .map(|policy| PolicyWithOrigin {
                 policy,
@@ -83,7 +83,7 @@ impl ProtocolFees {
 
     /// The protocol's policies that apply to `order` at `now`, in application
     /// order.
-    fn apply(&self, order: &Order, now: DateTime<Utc>) -> Vec<FeePolicy> {
+    fn protocol_policies(&self, order: &Order, now: DateTime<Utc>) -> Vec<FeePolicy> {
         let quote = reference_quote(order.sell_amount, order.quote);
         let in_market = in_market(order, &quote);
         self.policies_at(now)
@@ -287,7 +287,8 @@ mod tests {
     fn a_policy_applies_by_the_orders_class() {
         let fees = from_toml(BY_CLASS);
         let now = Utc::now();
-        let market = fees.apply(&order(OrderKind::Sell, Some(quote(1_000, 2_000))), now);
+        let market =
+            fees.protocol_policies(&order(OrderKind::Sell, Some(quote(1_000, 2_000))), now);
         assert_eq!(
             market,
             vec![
@@ -307,18 +308,21 @@ mod tests {
             FeePolicy::Volume { factor: 0.001 },
         ];
         assert_eq!(
-            fees.apply(&order(OrderKind::Sell, Some(quote(1_000, 1_999))), now),
+            fees.protocol_policies(&order(OrderKind::Sell, Some(quote(1_000, 1_999))), now),
             limit
         );
-        assert_eq!(fees.apply(&order(OrderKind::Sell, None), now), limit);
+        assert_eq!(
+            fees.protocol_policies(&order(OrderKind::Sell, None), now),
+            limit
+        );
         // A buy order compares the same rate.
         assert!(matches!(
-            fees.apply(&order(OrderKind::Buy, Some(quote(999, 2_000))), now)[..],
+            fees.protocol_policies(&order(OrderKind::Buy, Some(quote(999, 2_000))), now)[..],
             [FeePolicy::PriceImprovement { quote: linked, .. }, FeePolicy::Volume { .. }]
                 if linked == quote(999, 2_000)
         ));
         assert_eq!(
-            fees.apply(&order(OrderKind::Buy, Some(quote(1_001, 2_000))), now),
+            fees.protocol_policies(&order(OrderKind::Buy, Some(quote(1_001, 2_000))), now),
             limit
         );
     }
@@ -335,7 +339,7 @@ mod tests {
             "#,
         );
         assert_eq!(
-            fees.apply(&order(OrderKind::Sell, None), Utc::now()),
+            fees.protocol_policies(&order(OrderKind::Sell, None), Utc::now()),
             vec![FeePolicy::PriceImprovement {
                 factor: 0.3,
                 max_volume_factor: 0.01,
@@ -366,7 +370,7 @@ mod tests {
             "#,
         );
         let order = order(OrderKind::Sell, None);
-        let at = |timestamp: &str| fees.apply(&order, timestamp.parse().unwrap());
+        let at = |timestamp: &str| fees.protocol_policies(&order, timestamp.parse().unwrap());
         assert_eq!(
             at("2025-12-31T23:59:59Z"),
             vec![FeePolicy::Volume { factor: 0.001 }]
@@ -387,7 +391,7 @@ mod tests {
             "#,
         );
         assert_eq!(
-            empty_upcoming.apply(&order, "2026-06-01T00:00:00Z".parse().unwrap()),
+            empty_upcoming.protocol_policies(&order, "2026-06-01T00:00:00Z".parse().unwrap()),
             vec![FeePolicy::Volume { factor: 0.001 }]
         );
     }
@@ -396,7 +400,7 @@ mod tests {
     fn no_config_means_no_policies() {
         assert!(
             ProtocolFees::default()
-                .apply(&order(OrderKind::Sell, Some(quote(1, 1))), Utc::now())
+                .protocol_policies(&order(OrderKind::Sell, Some(quote(1, 1))), Utc::now())
                 .is_empty()
         );
     }
