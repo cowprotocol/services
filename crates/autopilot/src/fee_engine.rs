@@ -70,23 +70,20 @@ impl FeeEngineFees {
         // TODO: keep the parsed documents by their hash; the parse is about
         // 1 µs per order, a quarter of the evaluation.
         // An order without a document that parses has no partner fee.
-        let (app_data, partner_fees) = order
+        let app_data = order
             .metadata
             .full_app_data
             .as_deref()
             .and_then(|document| {
                 let protocol = app_data::parse(document.as_bytes()).ok()?;
                 let app_code = app_data::app_code(document.as_bytes());
-                Some((
-                    shared::fee_engine::app_data(&protocol, app_code),
-                    shared::fee_engine::partner_fees(&protocol),
-                ))
+                Some(shared::fee_engine::app_data(&protocol, app_code))
             })
             .unwrap_or_default();
         let evaluation = self.rules.evaluator(now).evaluate(fee_engine::OrderView {
             order,
             app_data: &app_data,
-            partner_fees: &partner_fees,
+            partner_fees: &app_data.partner_fees,
             in_market,
             canonical_batches: self.canonical_batches,
             native_prices,

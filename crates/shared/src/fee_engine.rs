@@ -60,6 +60,7 @@ pub fn app_data(protocol: &ProtocolAppData, app_code: Option<String>) -> fee_eng
     fee_engine::AppData {
         app_code,
         flashloan: protocol.flashloan.is_some(),
+        partner_fees: partner_fees(protocol),
     }
 }
 
@@ -100,7 +101,7 @@ pub fn auction_native_price(price: &U256) -> f64 {
 }
 
 /// The partner fees of the app data, for the engine to cap.
-pub fn partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
+fn partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
     protocol
         .partner_fee
         .iter()
@@ -127,10 +128,11 @@ pub fn partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
 /// The partner fees a fast-path order pays. It settles at the quote, so only
 /// partner volume fees charge anything; the others must not take the cap's
 /// room.
-pub fn fast_path_partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
-    partner_fees(protocol)
-        .into_iter()
+pub fn fast_path_partner_fees(partner_fees: &[PartnerFee]) -> Vec<PartnerFee> {
+    partner_fees
+        .iter()
         .filter(|fee| matches!(fee, PartnerFee::Volume { .. }))
+        .copied()
         .collect()
 }
 
@@ -188,8 +190,7 @@ impl FeeEngineVolumeFees {
         &self,
         order: &Order,
         quote: &Quote,
-        app_data: &ValidatedAppData,
-        app_code: Option<String>,
+        app_data: &fee_engine::AppData,
         partner_fees: &[PartnerFee],
         in_market: bool,
     ) -> Evaluation<'_> {
@@ -198,7 +199,7 @@ impl FeeEngineVolumeFees {
             .evaluator(Utc::now())
             .evaluate(fee_engine::OrderView {
                 order,
-                app_data: &self::app_data(&app_data.protocol, app_code),
+                app_data,
                 partner_fees,
                 in_market,
                 canonical_batches: self.canonical_batches,
@@ -224,8 +225,8 @@ impl FeeEngineVolumeFees {
         app_code: Option<&str>,
     ) -> Option<FeeFactor> {
         // The quote leaves partner fees out and sets the market price.
-        let app_code = app_code.map(str::to_owned);
-        let evaluation = self.evaluate(order, quote, app_data, app_code, &[], true);
+        let app_data = self::app_data(&app_data.protocol, app_code.map(str::to_owned));
+        let evaluation = self.evaluate(order, quote, &app_data, &[], true);
         protocol_volume_fees(&evaluation).first().copied()
     }
 
@@ -250,11 +251,12 @@ impl FeeEngineVolumeFees {
             },
             order.data.kind,
         );
-        let partner_fees = fast_path_partner_fees(&app_data.protocol);
         // Placement reads the app code nowhere else, so this parse is its only
         // one.
         let app_code = ::app_data::app_code(app_data.document.as_bytes());
-        let evaluation = self.evaluate(order, quote, app_data, app_code, &partner_fees, in_market);
+        let app_data = self::app_data(&app_data.protocol, app_code);
+        let partner_fees = fast_path_partner_fees(&app_data.partner_fees);
+        let evaluation = self.evaluate(order, quote, &app_data, &partner_fees, in_market);
         let mut fees = protocol_volume_fees(&evaluation);
         fees.extend(volume_factors(&evaluation.partner_fees));
         fees
@@ -691,8 +693,9 @@ fee = "volume(1)"
             ]}}"#,
         )
         .unwrap();
+        let partner_fees = partner_fees(&protocol);
         assert_eq!(
-            partner_fees(&protocol),
+            partner_fees,
             [
                 PartnerFee::Surplus {
                     bps: 50,
@@ -702,7 +705,7 @@ fee = "volume(1)"
             ]
         );
         assert_eq!(
-            fast_path_partner_fees(&protocol),
+            fast_path_partner_fees(&partner_fees),
             [PartnerFee::Volume { bps: 50 }]
         );
     }

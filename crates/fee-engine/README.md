@@ -17,9 +17,10 @@ caller.
 
 `RuleSet::validate_on_sample_order` is a separate pass over two sample
 orders, so one run shows all the mistakes. On the full sample (every
-optional field present) both expressions of every rule run, whatever `when`
-says, and every `when` that does not return a bool and every `fee` that does
-not return valid fees is reported. This catches a misspelt name or a bad fee
+optional field present, run once for each partner fee kind with that fee
+alone) both expressions of every rule run, whatever `when` says, and every
+`when` that does not return a bool and every `fee` that does not return
+valid fees is reported. This catches a misspelt name or a bad fee
 argument such as `volume(0.001)` at load time instead of on the first order.
 On the bare sample (no optional field present) the rules run as on a real
 order, and every rule that is skipped is reported. This catches a rule that
@@ -232,8 +233,8 @@ order.
 The fields of the API order that a fee can depend on, under the API names
 except for the app data (see `order.appData`), built field by field in
 `order_view/mod.rs`. Amounts are doubles, whole numbers
-(`validTo`, `validFrom`, `ethflowData.userValidTo`) are `uint`s and hex is
-lowercase. An order with every field set looks like this (hashes shortened):
+(`validTo`, `validFrom`, `ethflowData.userValidTo` and the basis points of
+`appData.metadata.partnerFee`) are `uint`s and hex is lowercase. An order with every field set looks like this (hashes shortened):
 
 ```json
 {
@@ -252,7 +253,10 @@ lowercase. An order with every field set looks like this (hashes shortened):
   "appData": {
     "appCode": "CoW Swap",
     "metadata": {
-      "flashloan": true
+      "flashloan": true,
+      "partnerFee": [
+        { "volumeBps": 50 }
+      ]
     }
   },
   "fastPath": false,
@@ -343,13 +347,26 @@ reads no app-data text. In the order the API returns, `appData` is the hash
 and `fullAppData` is the document as text; the view has the parsed document
 as `appData`, and no hash.
 
-The order above shows every field: the `appCode`, and `metadata.flashloan`
-as `true` when the document asks for a flashloan. No other key of the
-document is here, hooks, wrappers and partner fees included (see `partner_fees` under
-Outcome). The host passes `AppData::default()` and no partner fees when the
-order has no document or the protocol cannot parse it. `appData` and
-`appData.metadata` are always present; every field under them is optional,
-so reach it with `.?` or guard it with `has`.
+The order above shows every field: the `appCode`, `metadata.flashloan`
+as `true` when the document asks for a flashloan, and `metadata.partnerFee`.
+No other key of the document is here, hooks and wrappers included. The host
+passes `AppData::default()` and no partner fees when the order has no
+document or the protocol cannot parse it. `appData`, `appData.metadata` and
+`metadata.partnerFee` are always present; every other field under them is
+optional, so reach it with `.?` or guard it with `has`.
+
+`metadata.partnerFee` is the list of the document's partner fees, also when
+the document has one fee or none. Each fee has the keys of its kind under
+the app-data schema's names, without the `recipient`:
+
+- volume: `volumeBps`
+- surplus: `surplusBps` and `maxVolumeBps`
+- price improvement: `priceImprovementBps` and `maxVolumeBps`
+
+Guard each key with `has`: a document can hold any kind. The keys are
+`uint`s, so arithmetic needs `uint` operands (`fee.volumeBps * 2u`) or a
+conversion. These are the fees as the document asks for them; the engine
+caps them apart (see `partner_fees` under Outcome).
 
 `metadata.enableFastPath`, `metadata.enableWaitForCow` and
 `metadata.validFrom` are not here: read `order.fastPath`, `order.waitForCow`
@@ -363,6 +380,7 @@ that spelling.
 ```
 when: order.appData.?appCode.orValue("").lowerAscii() == "cow swap"
 when: has(order.appData.metadata.flashloan)
+when: order.appData.metadata.partnerFee.exists(fee, has(fee.volumeBps) && fee.volumeBps >= 50)
 ```
 
 ## Outcome
