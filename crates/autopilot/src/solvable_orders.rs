@@ -56,10 +56,7 @@ pub struct Metrics {
     /// Time spent on auction update individual stage.
     #[metric(
         labels("stage"),
-        buckets(
-            0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
-            3.5, 4.0, 5.0
-        )
+        buckets(0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0)
     )]
     auction_update_stage_time: HistogramVec,
 
@@ -209,17 +206,19 @@ impl SolvableOrdersCache {
                     .collect()
             });
 
-        let (balances, orders, in_flight) = {
-            let queries = orders
-                .iter()
-                .map(|o| Query::from_order(o))
-                .collect::<Vec<_>>();
-            tokio::join!(
-                self.fetch_balances(queries),
-                self.filter_invalid_orders(orders, &mut invalid_order_uids),
-                self.timed_future("in_flight_orders", self.fetch_in_flight_orders(block)),
-            )
-        };
+        let (balances, orders, in_flight) = self
+            .timed_future("fetch_and_filter", async {
+                let queries = orders
+                    .iter()
+                    .map(|o| Query::from_order(o))
+                    .collect::<Vec<_>>();
+                tokio::join!(
+                    self.fetch_balances(queries),
+                    self.filter_invalid_orders(orders, &mut invalid_order_uids),
+                    self.timed_future("in_flight_orders", self.fetch_in_flight_orders(block)),
+                )
+            })
+            .await;
 
         let orders = self.timed("order_filtering", || {
             // Remove in-flight orders - already won a previous auction, being
@@ -314,46 +313,32 @@ impl SolvableOrdersCache {
         let usd_native_price = prices
             .get(&usd_reference_token.address)
             .map(|price| usd_reference_token.usd_native_price(price));
+        let assemble_order = |order: &Order| {
+            let quote = db_solvable_orders
+                .quotes
+                .get(&order.metadata.uid.into())
+                .map(|quote| quote.as_ref().clone());
+            let penalty_cap_native = self
+                .penalty_cap_calculator
+                .as_ref()
+                .map(|calculator| calculator.calculate(order, &prices));
+            let native_prices = NativePrices {
+                sell_token: prices.get(&order.data.sell_token).map(auction_native_price),
+                buy_token: prices.get(&order.data.buy_token).map(auction_native_price),
+                usd: usd_native_price,
+            };
+            let (protocol_fees, skipped) =
+                self.protocol_fees
+                    .auction_fees(order, quote.as_ref(), native_prices, now);
+            let order = boundary::order::to_domain(order, protocol_fees, quote, penalty_cap_native);
+            (order, skipped)
+        };
         let (orders, skipped): (Vec<_>, Vec<_>) =
             tracing::info_span!("assemble_orders").in_scope(|| {
                 self.timed("assemble_orders", || {
                     // TODO: evaluate the fees of the orders in parallel; the
                     // fee engine takes about 4 µs per order on one thread.
-                    orders
-                        .into_iter()
-                        .map(|order| {
-                            let quote = db_solvable_orders
-                                .quotes
-                                .get(&order.metadata.uid.into())
-                                .map(|quote| quote.as_ref().clone());
-                            let penalty_cap_native = self
-                                .penalty_cap_calculator
-                                .as_ref()
-                                .map(|calculator| calculator.calculate(order, &prices));
-                            let native_prices = NativePrices {
-                                sell_token: prices
-                                    .get(&order.data.sell_token)
-                                    .map(auction_native_price),
-                                buy_token: prices
-                                    .get(&order.data.buy_token)
-                                    .map(auction_native_price),
-                                usd: usd_native_price,
-                            };
-                            let (protocol_fees, skipped) = self.protocol_fees.auction_fees(
-                                order,
-                                quote.as_ref(),
-                                native_prices,
-                                now,
-                            );
-                            let order = boundary::order::to_domain(
-                                order,
-                                protocol_fees,
-                                quote,
-                                penalty_cap_native,
-                            );
-                            (order, skipped)
-                        })
-                        .unzip()
+                    orders.into_iter().map(assemble_order).unzip()
                 })
             });
         warn_skipped_rules(skipped.into_iter().flatten());
