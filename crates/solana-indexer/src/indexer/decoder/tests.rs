@@ -39,7 +39,7 @@ use {
         Pubkey as InterfacePubkey,
         SettlementInstruction,
         data::intent::{Asset, Flags, OrderIntent, OrderKind as IntentOrderKind, TokenAsset},
-        pda::order::find_order_pda,
+        pda::{order::find_order_pda, state::find_state_pda},
     },
     cow_solana_rpc::{Mocks, RpcRequest, SolanaRPC},
     futures::StreamExt,
@@ -610,18 +610,28 @@ fn cancel_order_decodes_to_the_cancellation() {
 }
 
 /// `CreateSettlementOwnedOrder` decodes to the same creation as `CreateOrder`:
-/// the authority signs in place of the owner, and the event's owner comes from
-/// the intent.
+/// the authority signs in place of the owner, and the event's owner is the
+/// state PDA the program requires the intent to name.
 #[test]
 fn settlement_owned_order_decodes_to_the_creation() {
     let (settlement, solflow) = (pubkey(1), pubkey(2));
-    let (_, created) = create_order_parts();
+    let state_pda = find_state_pda(&settlement).0;
+    let intent = OrderIntent {
+        owner: state_pda,
+        ..sample_intent()
+    };
+    let created = CreatedOrder {
+        order_uid: OrderUid(intent.uid().to_bytes()),
+        owner: state_pda,
+        order_pda: find_order_pda(&settlement, &intent.uid()).0,
+        ..create_order_parts().1
+    };
     let instruction: solana_sdk::instruction::Instruction =
         cow_settlement_client::instruction::CreateSettlementOwnedOrder {
             program_id: settlement,
             authority: pubkey(13),
             created_by: pubkey(12),
-            intent: &sample_intent(),
+            intent: &intent,
         }
         .into();
     let tx = tx_from_instructions(pubkey(9), &[instruction]);
