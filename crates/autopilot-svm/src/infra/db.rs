@@ -1324,6 +1324,29 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
 
     #[tokio::test]
     #[ignore = "needs the solana.* schema applied to the local database"]
+    async fn solana_db_a_fee_policy_inserted_without_an_origin_is_the_protocols() {
+        let pool = crate::test_db::pool().await;
+        crate::test_db::wipe(&pool).await;
+        sqlx::query(
+            "INSERT INTO solana.fee_policies (auction_id, order_uid, kind, volume_factor) VALUES \
+             (90, $1, 'volume', 0.001)",
+        )
+        .bind([3u8; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let origin: Option<String> = sqlx::query_scalar(
+            "SELECT origin::text FROM solana.fee_policies WHERE auction_id = 90",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(origin.as_deref(), Some("protocol"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the solana.* schema applied to the local database"]
     async fn solana_db_open_orders_applies_the_solvability_predicates() {
         let pool = crate::test_db::pool().await;
         let mut tx = pool.begin().await.unwrap();
