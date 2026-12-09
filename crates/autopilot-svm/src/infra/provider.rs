@@ -633,8 +633,10 @@ fn funded_orders(
 
 /// What the account can fund of the order's sell side: the amount both held
 /// and approved to the settlement state PDA, in an initialized, unfrozen
-/// account of either token program holding the order's sell mint. Anything
-/// else funds nothing, the pull at settlement fails.
+/// account of either token program holding the order's sell mint. A
+/// settlement-owned order sells a buffer the state PDA owns, so the whole
+/// held amount funds it without an approval. Anything else funds nothing, the
+/// pull at settlement fails.
 fn funded_sell_balance(account: &Account, order: &Order, state_pda: &Pubkey) -> u64 {
     if ![spl_token_interface::ID, spl_token_2022_interface::ID].contains(&account.owner) {
         return 0;
@@ -642,8 +644,15 @@ fn funded_sell_balance(account: &Account, order: &Order, state_pda: &Pubkey) -> 
     StateWithExtensions::<TokenAccount>::unpack(&account.data).map_or(0, |state| {
         if state.base.state != AccountState::Initialized
             || state.base.mint.to_bytes() != order.sell_token.0
-            || Option::from(state.base.delegate) != Some(*state_pda)
         {
+            return 0;
+        }
+        // The program only lets an order pull from an account its owner owns,
+        // so a buffer funds the state PDA's own orders and no one else's.
+        if state.base.owner == *state_pda && order.owner.0 == state_pda.to_bytes() {
+            return state.base.amount;
+        }
+        if Option::from(state.base.delegate) != Some(*state_pda) {
             return 0;
         }
         state.base.amount.min(state.base.delegated_amount)
@@ -1327,6 +1336,65 @@ mod tests {
                 .map(|byte| IntentHash([byte; 32]))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// A settlement-owned order sells a buffer the state PDA owns, which has
+    /// no delegate: its held amount funds it. The same buffer funds nothing
+    /// for an order of anyone else. The orders share one receivable buy token
+    /// account, answered first, and the sell and buy mints come last.
+    #[tokio::test]
+    async fn funds_settlement_owned_orders_from_the_buffer() {
+        let buffer = |amount| {
+            let mut data = vec![0; TokenAccount::LEN];
+            TokenAccount {
+                mint: Pubkey::new_from_array([0x33; 32]),
+                owner: Pubkey::new_from_array(crate::tests::STATE_PDA),
+                amount,
+                state: AccountState::Initialized,
+                ..TokenAccount::default()
+            }
+            .pack_into_slice(&mut data);
+            account_json(&solana_sdk::account::Account {
+                lamports: 2_039_280,
+                owner: spl_token_interface::ID,
+                data,
+                ..Default::default()
+            })
+        };
+        let response = serde_json::json!({
+            "context": {"slot": 1u64, "apiVersion": "2.0.0"},
+            "value": [
+                crate::tests::token_account_json([0x44; 32]),
+                buffer(1_000),
+                buffer(999),
+                buffer(1_000),
+                crate::tests::mint_account_json(6),
+                crate::tests::mint_account_json(6),
+            ],
+        });
+        let provider = provider(Mocks::from([(RpcRequest::GetMultipleAccounts, response)]));
+        let selling = |account: u8, owner| Order {
+            uid: IntentHash([account; 32]),
+            owner: ChainPubkey(owner),
+            sell_token_account: ChainPubkey([account; 32]),
+            ..order([0x01; 32], true)
+        };
+        let orders = vec![
+            selling(0x60, crate::tests::STATE_PDA),
+            selling(0x61, crate::tests::STATE_PDA),
+            selling(0x62, [0x22; 32]),
+        ];
+        let CheckedOrders {
+            orders: kept,
+            unfunded,
+            ..
+        } = provider.checked_orders(orders).await;
+        let kept: Vec<(IntentHash, Option<u64>)> = kept
+            .iter()
+            .map(|order| (order.uid, order.sell_balance))
+            .collect();
+        assert_eq!(kept, [(IntentHash([0x60; 32]), Some(1_000))]);
+        assert_eq!(unfunded, [IntentHash([0x61; 32]), IntentHash([0x62; 32])]);
     }
 
     #[tokio::test]

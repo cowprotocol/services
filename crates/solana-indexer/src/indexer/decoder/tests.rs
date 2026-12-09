@@ -609,6 +609,35 @@ fn cancel_order_decodes_to_the_cancellation() {
     }
 }
 
+/// `CreateSettlementOwnedOrder` decodes to the same creation as `CreateOrder`:
+/// the authority signs in place of the owner, and the event's owner comes from
+/// the intent.
+#[test]
+fn settlement_owned_order_decodes_to_the_creation() {
+    let (settlement, solflow) = (pubkey(1), pubkey(2));
+    let (_, created) = create_order_parts();
+    let instruction: solana_sdk::instruction::Instruction =
+        cow_settlement_client::instruction::CreateSettlementOwnedOrder {
+            program_id: settlement,
+            authority: pubkey(13),
+            created_by: pubkey(12),
+            intent: &sample_intent(),
+        }
+        .into();
+    let tx = tx_from_instructions(pubkey(9), &[instruction]);
+    let ctx = TxContext {
+        slot: Slot(5),
+        signature: signature(6),
+        account_keys: build_account_keys(&tx),
+        post_token_balances: vec![],
+    };
+    let instructions = relevant_instructions(&tx, &settlement, Some(&solflow));
+    assert_eq!(
+        decode_settlement(&instructions, &ctx),
+        Ok(vec![SettlementEvent::OrderCreated(Box::new(created))])
+    );
+}
+
 /// The RPC wire form of a signed transaction, as `getTransaction` returns it
 /// with base64 encoding.
 fn rpc_transaction_json(

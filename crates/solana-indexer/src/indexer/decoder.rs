@@ -41,6 +41,7 @@ use {
             cancel_order::CancelOrderInput,
             create_buffer::CreateBufferInput,
             create_order::CreateOrderInput,
+            create_settlement_owned_order::CreateSettlementOwnedOrderInput,
             settle::{BeginSettleInput, FinalizeSettleInput},
         },
         recover_discriminator,
@@ -436,6 +437,9 @@ fn decode_settlement(
             SettlementInstruction::CreateOrder => {
                 decode_order_created(instruction, ctx).map(|event| vec![event])
             }
+            SettlementInstruction::CreateSettlementOwnedOrder => {
+                decode_settlement_owned_order_created(instruction, ctx).map(|event| vec![event])
+            }
             SettlementInstruction::CancelOrder => decode_order_cancelled(instruction, ctx),
             SettlementInstruction::CreateBuffer => {
                 decode_buffers_created(instruction, &ctx.account_keys)
@@ -450,16 +454,13 @@ fn decode_settlement(
             // `AddSolver`/`RemoveSolver` manage program governance, none
             // touching order state.
             // TODO: map `ReclaimOrder` to `OrderClosed`.
-            // TODO: index `CreateSelfOrder` (fee-withdrawal orders) once fee
-            // handling lands.
             SettlementInstruction::Initialize
             | SettlementInstruction::ReclaimOrder
             | SettlementInstruction::ReclaimBuffer
             | SettlementInstruction::WithdrawNativeSol
             | SettlementInstruction::TransferAuthority
             | SettlementInstruction::AddSolver
-            | SettlementInstruction::RemoveSolver
-            | SettlementInstruction::CreateSettlementOwnedOrder => Ok(Vec::new()),
+            | SettlementInstruction::RemoveSolver => Ok(Vec::new()),
         };
         match decoded {
             Ok(decoded_events) => events.extend(decoded_events),
@@ -497,6 +498,24 @@ fn decode_order_created(
 ) -> Result<SettlementEvent, DecodeError> {
     let accounts = instruction_account_keys(instruction, &ctx.account_keys)?;
     let input = CreateOrderInput::parse(&instruction.data, &accounts)
+        .map_err(|_| DecodeError::SchemaMismatch)?;
+    order_created(
+        &input.intent_bytes,
+        *input.created_by,
+        *input.order_pda,
+        ctx,
+    )
+}
+
+/// `CreateSettlementOwnedOrder` -> `OrderCreated`, like `CreateOrder`. The
+/// program forces the intent's owner to the settlement state PDA: these orders
+/// sell fees held in a buffer.
+fn decode_settlement_owned_order_created(
+    instruction: &ResolvedInstruction,
+    ctx: &TxContext,
+) -> Result<SettlementEvent, DecodeError> {
+    let accounts = instruction_account_keys(instruction, &ctx.account_keys)?;
+    let input = CreateSettlementOwnedOrderInput::parse(&instruction.data, &accounts)
         .map_err(|_| DecodeError::SchemaMismatch)?;
     order_created(
         &input.intent_bytes,
