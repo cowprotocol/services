@@ -2717,6 +2717,11 @@ async fn create_order_checks_the_app_data() {
         ),
         (None, Some(hash_hex.as_str()), "InvalidRequestBody"),
         (Some("[]"), None, "InvalidAppData"),
+        (
+            Some(r#"{"metadata":{"partnerFee":{"bps":50}}}"#),
+            None,
+            "InvalidAppData",
+        ),
     ] {
         let (status, kind) =
             post_order_body(addr, body(&transaction, app_data, app_data_hash)).await;
@@ -4754,6 +4759,11 @@ async fn app_data_rejects_invalid_uploads() {
         ("/api/v1/app_data", "not json", "AppDataInvalid"),
         ("/api/v1/app_data", "[]", "AppDataInvalid"),
         ("/api/v1/app_data", oversized.as_str(), "AppDataInvalid"),
+        (
+            "/api/v1/app_data",
+            r#"{"metadata":{"partnerFee":{"bps":50}}}"#,
+            "AppDataInvalid",
+        ),
         (other.as_str(), "{}", "AppDataHashMismatch"),
         ("/api/v1/app_data/0x11", "{}", "InvalidAppDataHash"),
     ] {
