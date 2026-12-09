@@ -118,9 +118,10 @@ pub(crate) fn token_account_json(mint: [u8; 32]) -> serde_json::Value {
 pub(crate) const STATE_PDA: [u8; 32] = [0xDE; 32];
 
 /// A canned `getMultipleAccounts` entry: an initialized account of the
-/// classic SPL token program holding `amount` of `mint`, with `approved` of it
-/// delegated to `delegate` when given.
+/// classic SPL token program owned by `owner`, holding `amount` of `mint`, with
+/// `approved` of it delegated to `delegate` when given.
 pub(crate) fn sell_token_account_json(
+    owner: [u8; 32],
     mint: [u8; 32],
     amount: u64,
     approved: Option<u64>,
@@ -129,6 +130,7 @@ pub(crate) fn sell_token_account_json(
     let mut data = vec![0; TokenAccount::LEN];
     TokenAccount {
         mint: solana_sdk::pubkey::Pubkey::new_from_array(mint),
+        owner: solana_sdk::pubkey::Pubkey::new_from_array(owner),
         amount,
         delegate: approved
             .map(|_| solana_sdk::pubkey::Pubkey::new_from_array(delegate))
@@ -155,7 +157,7 @@ fn mock_rpc() -> SolanaRPC {
         "context": {"slot": 1u64, "apiVersion": "2.0.0"},
         "value": [
             token_account_json([0xAB; 32]),
-            sell_token_account_json([0xAA; 32], 1_000, Some(1_000), STATE_PDA),
+            sell_token_account_json([0xAA; 32], [0xAA; 32], 1_000, Some(1_000), STATE_PDA),
             mint_account_json(9),
             mint_account_json(9),
         ],
