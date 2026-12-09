@@ -98,21 +98,22 @@ struct Config {
     ethrpc: EthRpcConfig,
 }
 
-/// Settings for the Ethereum RPC client. The defaults are the defaults of the
-/// deprecated CLI arguments.
-#[derive(Clone, Debug, Deserialize)]
+/// Settings for the Ethereum RPC client. The driver uses only `timeout`. It
+/// accepts the other keys but does not use them yet. The CLI arguments set
+/// the batch size and the concurrency limit.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct EthRpcConfig {
-    /// Maximum number of RPC calls in one batch request.
+    /// Maximum number of RPC calls in one batch request. Not used yet.
     #[serde(default = "default_ethrpc_max_batch_size")]
     pub max_batch_size: usize,
 
-    /// Maximum number of concurrent batch requests to the node.
+    /// Maximum number of concurrent batch requests to the node. Not used yet.
     #[serde(default = "default_ethrpc_max_concurrent_requests")]
     pub max_concurrent_requests: usize,
 
     /// Time to wait for more calls before the driver sends an incomplete
-    /// batch.
+    /// batch. Not used yet.
     #[serde(with = "humantime_serde", default)]
     pub batch_delay: Duration,
 

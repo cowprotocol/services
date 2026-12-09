@@ -36,17 +36,13 @@ pub struct Args {
     #[clap(long, env)]
     pub ethrpc: Url,
 
-    /// The amount of RPC calls to pack into a single RPC request. If not set,
-    /// `max-batch-size` in the `[ethrpc]` table of the configuration file
-    /// applies (default 20).
-    #[clap(long, env)]
-    pub ethrpc_max_batch_size: Option<usize>,
+    /// The amount of RPC calls to pack into a single RPC request.
+    #[clap(long, env, default_value = "20")]
+    pub ethrpc_max_batch_size: usize,
 
-    /// The maximum number of concurrent requests to the RPC node. If not set,
-    /// `max-concurrent-requests` in the `[ethrpc]` table of the configuration
-    /// file applies (default 10).
-    #[clap(long, env)]
-    pub ethrpc_max_concurrent_requests: Option<usize>,
+    /// The maximum number of concurrent requests to the RPC node.
+    #[clap(long, env, default_value = "10")]
+    pub ethrpc_max_concurrent_requests: usize,
 
     /// Path to the driver configuration file. This file should be in TOML
     /// format. For an example see

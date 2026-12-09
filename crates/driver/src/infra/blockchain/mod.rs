@@ -42,7 +42,6 @@ pub struct RpcArgs {
     pub url: Url,
     pub max_batch_size: usize,
     pub max_concurrent_requests: usize,
-    pub batch_delay: Duration,
     pub timeout: Duration,
 }
 
@@ -54,7 +53,7 @@ impl Rpc {
             &web3::Arguments {
                 ethrpc_max_batch_size: args.max_batch_size,
                 ethrpc_max_concurrent_requests: args.max_concurrent_requests,
-                ethrpc_batch_delay: args.batch_delay,
+                ethrpc_batch_delay: Default::default(),
                 ethrpc_timeout: args.timeout,
             },
             &args.url,

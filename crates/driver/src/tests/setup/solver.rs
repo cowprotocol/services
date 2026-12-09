@@ -421,7 +421,6 @@ impl Solver {
             url,
             max_batch_size: 20,
             max_concurrent_requests: 10,
-            batch_delay: Default::default(),
             timeout: ethrpc::DEFAULT_TIMEOUT,
         })
         .await
