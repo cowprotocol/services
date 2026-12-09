@@ -22,7 +22,10 @@ use {
     ethrpc::block_stream::CurrentBlockWatcher,
     futures::FutureExt,
     model::quote::QuoteId,
-    observe::{redact::PartiallyRedactedUrl, tracing::distributed::headers::tracing_headers},
+    observe::{
+        redact::PartiallyRedactedUrl,
+        tracing::distributed::headers::{Destination, tracing_headers},
+    },
     request_sharing::{BoxRequestSharing, RequestSharing},
     reqwest::{Client, StatusCode, header},
     std::sync::Arc,
@@ -96,7 +99,7 @@ impl ExternalTradeFinder {
         let fut = move |query: &Query| {
             let query = query.clone();
             let id = observe::tracing::distributed::request_id::from_current_span();
-            let headers = tracing_headers();
+            let headers = tracing_headers(Destination::External);
             let client = self.client.clone();
             let quote_endpoint = self.quote_endpoint.clone();
             let quote_ids = self.quote_ids.clone();

@@ -31,7 +31,7 @@ use {
 };
 
 pub(crate) fn request_id(headers: &HeaderMap<HeaderValue>) -> String {
-    if let Some(header) = headers.get(REQUEST_ID_HEADER) {
+    if let Some(header) = headers.get(REQUEST_ID.header) {
         String::from_utf8_lossy(header.as_bytes()).to_string()
     } else {
         // Random, so that ids stay unique across replicas and restarts.
@@ -48,20 +48,39 @@ pub fn info_span(request_id: String) -> Span {
     tracing::info_span!(SPAN_NAME, request_id = request_id)
 }
 
-/// Name of the span field that stores the integrator of the request.
-pub(crate) const INTEGRATOR_FIELD: &str = "integrator";
-/// Header that carries the request id to the next service.
-pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
-/// Header that carries the integrator to the next service.
-pub(crate) const INTEGRATOR_HEADER: &str = "x-integrator";
+/// A request header that our services forward to the next service.
+/// `make_span` records it in the span field, `tracing_headers` reads it back.
+pub(crate) struct PropagatedHeader {
+    pub header: &'static str,
+    pub span_field: &'static str,
+    /// When true, only requests to our own services get the header.
+    pub confidential: bool,
+}
+
+pub(crate) static REQUEST_ID: PropagatedHeader = PropagatedHeader {
+    header: "x-request-id",
+    span_field: SPAN_FIELD,
+    confidential: false,
+};
+
+pub(crate) static INTEGRATOR: PropagatedHeader = PropagatedHeader {
+    header: "x-integrator",
+    span_field: "integrator",
+    confidential: true,
+};
+
+/// All the headers that our services forward to the next service.
+pub(crate) static PROPAGATED_HEADERS: [&PropagatedHeader; 2] = [&REQUEST_ID, &INTEGRATOR];
 
 /// Looks up the request id from the current tracing span.
 pub fn from_current_span() -> Option<String> {
-    info_from_current_span().map(|info| info.request_id)
+    propagated_values_from_current_span()?
+        .get(&REQUEST_ID)
+        .map(str::to_owned)
 }
 
-/// Looks up the request id and the integrator from the closest request span.
-pub(crate) fn info_from_current_span() -> Option<RequestInfo> {
+/// Looks up the propagated header values from the closest request span.
+pub(crate) fn propagated_values_from_current_span() -> Option<PropagatedValues> {
     let mut result = None;
 
     Span::current().with_subscriber(|(id, sub)| {
@@ -74,8 +93,8 @@ pub(crate) fn info_from_current_span() -> Option<RequestInfo> {
         };
         let mut current_span = registry.span(id);
         while let Some(span) = current_span {
-            if let Some(info) = span.extensions().get::<RequestInfo>() {
-                result = Some(info.clone());
+            if let Some(values) = span.extensions().get::<PropagatedValues>() {
+                result = Some(values.clone());
                 return;
             }
             current_span = span.parent();
@@ -85,11 +104,19 @@ pub(crate) fn info_from_current_span() -> Option<RequestInfo> {
     result
 }
 
-/// Request id and integrator recovered from a tracing span.
-#[derive(Clone)]
-pub(crate) struct RequestInfo {
-    pub request_id: String,
-    pub integrator: Option<String>,
+/// Propagated header values recovered from a request span. The span stores
+/// all of them together, so they always come from the same request.
+#[derive(Clone, Default)]
+pub(crate) struct PropagatedValues(pub Vec<(&'static PropagatedHeader, String)>);
+
+impl PropagatedValues {
+    /// Returns the value of the given header, if the span has it.
+    pub fn get(&self, header: &PropagatedHeader) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(candidate, _)| candidate.header == header.header)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// Tracing layer that allows us to recover the request id
@@ -108,32 +135,27 @@ impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for RequestIdLay
             return;
         }
 
-        #[derive(Default)]
-        struct RequestIdVisitor {
-            request_id: Option<String>,
-            integrator: Option<String>,
-        }
+        struct RequestIdVisitor(PropagatedValues);
         impl Visit for RequestIdVisitor {
             // empty body because we want to use `record_str()` anyway
             fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 
             fn record_str(&mut self, field: &Field, value: &str) {
-                match field.name() {
-                    SPAN_FIELD => self.request_id = Some(value.to_string()),
-                    INTEGRATOR_FIELD => self.integrator = Some(value.to_string()),
-                    _ => {}
+                if let Some(header) = PROPAGATED_HEADERS
+                    .iter()
+                    .find(|header| header.span_field == field.name())
+                {
+                    self.0.0.push((header, value.to_string()));
                 }
             }
         }
 
-        let mut visitor = RequestIdVisitor::default();
+        let mut visitor = RequestIdVisitor(PropagatedValues::default());
         attrs.values().record(&mut visitor);
 
-        if let Some(request_id) = visitor.request_id {
-            span.extensions_mut().insert(RequestInfo {
-                request_id,
-                integrator: visitor.integrator,
-            });
+        // Only spans with a request id hold propagated values.
+        if visitor.0.get(&REQUEST_ID).is_some() {
+            span.extensions_mut().insert(visitor.0);
         }
     }
 }

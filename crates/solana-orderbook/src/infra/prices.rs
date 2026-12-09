@@ -3,7 +3,7 @@
 
 use {
     anyhow::{Context, anyhow},
-    observe::tracing::distributed::headers::tracing_headers_with_integrator,
+    observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::StatusCode,
     serde::Deserialize,
     serde_with::{DisplayFromStr, serde_as},
@@ -62,7 +62,7 @@ impl NativePrices {
             .client
             .get(url)
             .timeout(self.timeout)
-            .headers(tracing_headers_with_integrator())
+            .headers(tracing_headers(Destination::Internal))
             .send()
             .await
             .context("native price request")?;

@@ -28,7 +28,7 @@ use {
     derive_more::{From, Into},
     eth_domain_types as eth,
     num::BigRational,
-    observe::tracing::distributed::headers::tracing_headers,
+    observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::header::HeaderName,
     std::{collections::HashMap, time::Duration},
     thiserror::Error,
@@ -478,7 +478,7 @@ impl Solver {
             .client
             .post(url.clone())
             .body(body)
-            .headers(tracing_headers())
+            .headers(tracing_headers(Destination::External))
             // Using the driver timeout here gives solvers a little grace period so that
             // they don't necessarily **have to** add a buffer on their end as well. They
             // are still supposed to respond before `solver_timeout`.
@@ -583,7 +583,11 @@ impl Solver {
             serde_json::to_string(&dto::notification::new(auction_id, solution_id, kind)).unwrap();
         let url = shared::url::join(&self.config.endpoint, "notify");
         super::observe::solver_request(&url, &body);
-        let req = self.client.post(url).body(body).headers(tracing_headers());
+        let req = self
+            .client
+            .post(url)
+            .body(body)
+            .headers(tracing_headers(Destination::External));
         let response_size = self.config.response_size_limit_max_bytes;
         let future = async move {
             if let Err(error) = util::http::send(response_size, req).await

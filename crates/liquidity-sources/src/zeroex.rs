@@ -10,7 +10,7 @@ use {
     chrono::{DateTime, NaiveDateTime, TimeZone, Utc},
     ethrpc::block_stream::{BlockInfo, CurrentBlockWatcher},
     number::serialization::HexOrDecimalU256,
-    observe::tracing::distributed::headers::tracing_headers,
+    observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::{
         Client,
         ClientBuilder,
@@ -422,7 +422,10 @@ impl DefaultZeroExApi {
 
         let path = url.path().to_owned();
         let result = async move {
-            let mut request = self.client.get(url.clone()).headers(tracing_headers());
+            let mut request = self
+                .client
+                .get(url.clone())
+                .headers(tracing_headers(Destination::External));
             if set_current_block_header {
                 request = request.header(
                     "X-Current-Block-Hash",

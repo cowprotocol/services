@@ -11,7 +11,7 @@ use {
     anyhow::Context,
     futures::{FutureExt, future::BoxFuture},
     model::quote::NativeTokenPrice,
-    observe::tracing::distributed::headers::tracing_headers_with_integrator,
+    observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::StatusCode,
     std::time::Duration,
     url::Url,
@@ -41,7 +41,7 @@ impl Forwarder {
             .get(url)
             .query(&[("timeout_ms", timeout.as_millis() as u64)])
             .timeout(timeout)
-            .headers(tracing_headers_with_integrator())
+            .headers(tracing_headers(Destination::Internal))
             .send()
             .await
             .map_err(|err| {

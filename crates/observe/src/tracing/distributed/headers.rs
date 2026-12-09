@@ -1,5 +1,5 @@
 use {
-    super::request_id::{INTEGRATOR_HEADER, REQUEST_ID_HEADER, info_from_current_span},
+    super::request_id::propagated_values_from_current_span,
     axum::http::{HeaderMap, HeaderValue},
     opentelemetry::global,
     opentelemetry_http::HeaderInjector,
@@ -7,9 +7,19 @@ use {
     tracing_opentelemetry::OpenTelemetrySpanExt,
 };
 
-/// Returns the headers that send the trace context and the request id of the
-/// current span to the next service.
-pub fn tracing_headers() -> HeaderMap {
+/// The service that gets the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destination {
+    /// A service that we run. It gets all the propagated headers.
+    Internal,
+    /// A service that a partner or a third party can run. It does not get the
+    /// confidential headers.
+    External,
+}
+
+/// Returns the headers that send the trace context and the propagated headers
+/// of the current span to the next service.
+pub fn tracing_headers(destination: Destination) -> HeaderMap {
     let mut headers = HeaderMap::new();
 
     let cx = Span::current().context();
@@ -17,26 +27,14 @@ pub fn tracing_headers() -> HeaderMap {
         propagator.inject_context(&cx, &mut HeaderInjector(&mut headers))
     });
 
-    if let Some(info) = info_from_current_span()
-        && let Ok(value) = HeaderValue::from_str(&info.request_id)
-    {
-        headers.insert(REQUEST_ID_HEADER, value);
-    }
-
-    headers
-}
-
-/// Returns the `tracing_headers()` and the integrator of the current span.
-/// Use it only for requests to our own services: external services must not
-/// get the integrator.
-pub fn tracing_headers_with_integrator() -> HeaderMap {
-    let mut headers = tracing_headers();
-
-    if let Some(Ok(value)) = info_from_current_span()
-        .and_then(|info| info.integrator)
-        .map(|integrator| HeaderValue::from_str(&integrator))
-    {
-        headers.insert(INTEGRATOR_HEADER, value);
+    let values = propagated_values_from_current_span().unwrap_or_default();
+    for (header, value) in values.0 {
+        if header.confidential && destination == Destination::External {
+            continue;
+        }
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            headers.insert(header.header, value);
+        }
     }
 
     headers
@@ -46,56 +44,74 @@ pub fn tracing_headers_with_integrator() -> HeaderMap {
 mod tests {
     use {
         super::*,
-        crate::{config::Config, tracing::distributed::axum::make_span},
+        crate::{
+            config::Config,
+            tracing::distributed::{axum::make_span, request_id::PROPAGATED_HEADERS},
+        },
         tracing::Instrument,
     };
 
-    #[tokio::test]
-    async fn tracing_headers_skip_integrator() {
+    fn init_tracing() {
         let obs_config = Config::new("error", tracing::Level::ERROR.into(), false, None);
         crate::tracing::init::initialize_reentrant(&obs_config);
-        let request = axum::http::Request::builder()
-            .header("X-Request-ID", "abc123")
-            .header("X-Integrator", "acme")
-            .body(())
-            .unwrap();
+    }
 
-        let headers = async { tracing_headers() }
-            .instrument(make_span(&request))
-            .await;
-
-        assert_eq!(headers.get("X-Request-ID").unwrap(), "abc123");
-        assert!(headers.get("X-Integrator").is_none());
+    /// Makes a request that has a value for each propagated header.
+    fn request_with_all_propagated_headers() -> axum::http::Request<()> {
+        let mut request = axum::http::Request::builder();
+        for header in PROPAGATED_HEADERS {
+            request = request.header(header.header, format!("{}-value", header.span_field));
+        }
+        request.body(()).unwrap()
     }
 
     #[tokio::test]
-    async fn tracing_headers_with_integrator_forward_integrator() {
-        let obs_config = Config::new("error", tracing::Level::ERROR.into(), false, None);
-        crate::tracing::init::initialize_reentrant(&obs_config);
-        let request = axum::http::Request::builder()
-            .header("X-Request-ID", "abc123")
-            .header("X-Integrator", "acme")
-            .body(())
-            .unwrap();
+    async fn tracing_headers_forward_all_headers_to_internal() {
+        init_tracing();
+        let request = request_with_all_propagated_headers();
 
-        let headers = async { tracing_headers_with_integrator() }
+        let headers = async { tracing_headers(Destination::Internal) }
             .instrument(make_span(&request))
             .await;
 
-        assert_eq!(headers.get("X-Request-ID").unwrap(), "abc123");
-        assert_eq!(headers.get("X-Integrator").unwrap(), "acme");
+        for header in PROPAGATED_HEADERS {
+            assert_eq!(
+                headers.get(header.header).unwrap(),
+                &format!("{}-value", header.span_field)
+            );
+        }
     }
 
     #[tokio::test]
-    async fn tracing_headers_with_integrator_skip_missing_integrator() {
-        let obs_config = Config::new("error", tracing::Level::ERROR.into(), false, None);
-        crate::tracing::init::initialize_reentrant(&obs_config);
+    async fn tracing_headers_skip_confidential_headers_to_external() {
+        init_tracing();
+        let request = request_with_all_propagated_headers();
+
+        let headers = async { tracing_headers(Destination::External) }
+            .instrument(make_span(&request))
+            .await;
+
+        for header in PROPAGATED_HEADERS {
+            if header.confidential {
+                assert!(headers.get(header.header).is_none());
+            } else {
+                assert_eq!(
+                    headers.get(header.header).unwrap(),
+                    &format!("{}-value", header.span_field)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tracing_headers_skip_missing_integrator() {
+        init_tracing();
         let request = axum::http::Request::builder()
             .header("X-Request-ID", "abc123")
             .body(())
             .unwrap();
 
-        let headers = async { tracing_headers_with_integrator() }
+        let headers = async { tracing_headers(Destination::Internal) }
             .instrument(make_span(&request))
             .await;
 

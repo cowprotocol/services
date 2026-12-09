@@ -8,7 +8,10 @@ use {
     itertools::Itertools,
     observe::{
         redact::PartiallyRedactedUrl,
-        tracing::{distributed::headers::tracing_headers, lazy::Lazy},
+        tracing::{
+            distributed::headers::{Destination, tracing_headers},
+            lazy::Lazy,
+        },
     },
     reqwest::{Client, RequestBuilder, StatusCode},
     std::{borrow::Cow, collections::HashSet, time::Duration},
@@ -165,7 +168,7 @@ impl Driver {
             .post(url)
             .json(request)
             .timeout(timeout)
-            .headers(tracing_headers())
+            .headers(tracing_headers(Destination::External))
             .header("X-REQUEST-ID", auction_id.to_string())
             .send()
             .await
@@ -198,7 +201,10 @@ impl Driver {
             "solver request",
         );
 
-        let request = self.client.post(url).headers(tracing_headers());
+        let request = self
+            .client
+            .post(url)
+            .headers(tracing_headers(Destination::External));
         let request = payload.inject(request);
 
         let mut response = request.send().await.context("send")?;

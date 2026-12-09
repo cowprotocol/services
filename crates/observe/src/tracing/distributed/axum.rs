@@ -1,5 +1,5 @@
 use {
-    crate::request_id::{INTEGRATOR_HEADER, SPAN_NAME, request_id},
+    crate::request_id::{INTEGRATOR, REQUEST_ID, SPAN_NAME, request_id},
     axum::http::Request,
     opentelemetry::{global, trace::TraceContextExt},
     opentelemetry_http::HeaderExtractor,
@@ -23,17 +23,19 @@ pub fn make_span<B>(request: &Request<B>) -> Span {
     let parent_context = global::get_text_map_propagator(|propagator| {
         propagator.extract(&HeaderExtractor(request.headers()))
     });
-    let request_id = request_id(request.headers());
-    // The span records the integrator only when the request has the header.
-    let integrator = request
-        .headers()
-        .get(INTEGRATOR_HEADER)
-        .map(|header| String::from_utf8_lossy(header.as_bytes()).into_owned());
+    // The span records an optional header only when the request has it.
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+    };
 
+    // Each entry of `PROPAGATED_HEADERS` must have a field here.
     let span = info_span!(
         SPAN_NAME,
-        request_id = request_id,
-        integrator = integrator.as_deref(),
+        { REQUEST_ID.span_field } = request_id(request.headers()),
+        { INTEGRATOR.span_field } = header(INTEGRATOR.header).as_deref(),
         trace_id = field::Empty
     );
     if let Err(err) = span.set_parent(parent_context) {
