@@ -790,7 +790,7 @@ impl TryFrom<OrderRow> for Order {
                 row.quote_solver,
             ),
             protocol_fees: Vec::new(),
-            partner_fees: row
+            requested_partner_fees: row
                 .full_app_data
                 .as_deref()
                 .map(fee::partner_fees)
@@ -1017,13 +1017,15 @@ mod tests {
             ..conversion_row()
         };
         assert_eq!(
-            super::Order::try_from(asking).unwrap().partner_fees,
+            super::Order::try_from(asking)
+                .unwrap()
+                .requested_partner_fees,
             vec![PartnerFee::Volume { bps: 50 }]
         );
         assert_eq!(
             super::Order::try_from(conversion_row())
                 .unwrap()
-                .partner_fees,
+                .requested_partner_fees,
             vec![]
         );
     }

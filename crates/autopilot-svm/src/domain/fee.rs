@@ -71,7 +71,7 @@ impl ProtocolFees {
             });
         let partner = self
             .max_partner_fee
-            .map(|cap| fee_engine::partner_fees(&order.partner_fees, cap))
+            .map(|cap| fee_engine::partner_fees(&order.requested_partner_fees, cap))
             .unwrap_or_default()
             .into_iter()
             .map(|fee| PolicyWithOrigin {
@@ -233,14 +233,14 @@ mod tests {
             sell_balance: None,
             quote,
             protocol_fees: Vec::new(),
-            partner_fees: Vec::new(),
+            requested_partner_fees: Vec::new(),
         }
     }
 
     /// An unlinked sell order whose app data asks for `partner_fees`.
     fn asking(partner_fees: &[PartnerFee]) -> Order {
         Order {
-            partner_fees: partner_fees.to_vec(),
+            requested_partner_fees: partner_fees.to_vec(),
             ..order(OrderKind::Sell, None)
         }
     }

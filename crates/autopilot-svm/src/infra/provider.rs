@@ -752,7 +752,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
-            partner_fees: Vec::new(),
+            requested_partner_fees: Vec::new(),
         }
     }
 

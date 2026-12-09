@@ -62,7 +62,7 @@ pub struct Order {
     /// the protocol's, then the partners'.
     pub protocol_fees: Vec<PolicyWithOrigin>,
     /// The partner fees the order's app data asks for, before the cap.
-    pub partner_fees: Vec<PartnerFee>,
+    pub requested_partner_fees: Vec<PartnerFee>,
 }
 
 impl Order {
@@ -216,7 +216,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
-            partner_fees: Vec::new(),
+            requested_partner_fees: Vec::new(),
         }
     }
 
