@@ -483,6 +483,8 @@ struct Competition {
 #[serde(rename_all = "camelCase")]
 struct CompetitionRequest {
     #[serde_as(as = "DisplayFromStr")]
+    from: Pubkey,
+    #[serde_as(as = "DisplayFromStr")]
     sell_token: Pubkey,
     #[serde_as(as = "DisplayFromStr")]
     buy_token: Pubkey,
@@ -552,6 +554,7 @@ fn competition(
 ) -> Competition {
     Competition {
         request: CompetitionRequest {
+            from: request.from,
             sell_token: request.sell_token,
             buy_token: request.buy_token,
             amount,
@@ -1747,6 +1750,7 @@ mod tests {
             &ranked,
         ))
         .unwrap();
+        assert_eq!(json["request"]["from"], request.from.to_string());
         assert_eq!(json["request"]["kind"], "sell");
         assert_eq!(json["request"]["amount"], "1000");
         assert_eq!(json["request"]["sellToken"], request.sell_token.to_string());
