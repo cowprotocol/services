@@ -93,56 +93,10 @@ struct Config {
     #[serde(default)]
     balance_cache: configs::balance_cache::BalanceCacheConfig,
 
-    /// Settings for the Ethereum RPC client.
+    /// Settings for the Ethereum RPC client. The driver uses only `timeout`.
+    /// The CLI arguments set the batch size and the concurrency limit.
     #[serde(default)]
-    ethrpc: EthRpcConfig,
-}
-
-/// Settings for the Ethereum RPC client. The driver uses only `timeout`. It
-/// accepts the other keys but does not use them yet. The CLI arguments set
-/// the batch size and the concurrency limit.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct EthRpcConfig {
-    /// Maximum number of RPC calls in one batch request. Not used yet.
-    #[serde(default = "default_ethrpc_max_batch_size")]
-    pub max_batch_size: usize,
-
-    /// Maximum number of concurrent batch requests to the node. Not used yet.
-    #[serde(default = "default_ethrpc_max_concurrent_requests")]
-    pub max_concurrent_requests: usize,
-
-    /// Time to wait for more calls before the driver sends an incomplete
-    /// batch. Not used yet.
-    #[serde(with = "humantime_serde", default)]
-    pub batch_delay: Duration,
-
-    /// Maximum time for one HTTP request to the node. A batch is one request.
-    #[serde(with = "humantime_serde", default = "default_ethrpc_timeout")]
-    pub timeout: Duration,
-}
-
-impl Default for EthRpcConfig {
-    fn default() -> Self {
-        Self {
-            max_batch_size: default_ethrpc_max_batch_size(),
-            max_concurrent_requests: default_ethrpc_max_concurrent_requests(),
-            batch_delay: Duration::ZERO,
-            timeout: default_ethrpc_timeout(),
-        }
-    }
-}
-
-fn default_ethrpc_max_batch_size() -> usize {
-    20
-}
-
-fn default_ethrpc_max_concurrent_requests() -> usize {
-    10
-}
-
-fn default_ethrpc_timeout() -> Duration {
-    ethrpc::DEFAULT_TIMEOUT
+    ethrpc: configs::shared::EthRpcConfig,
 }
 
 #[serde_as]
@@ -1235,35 +1189,6 @@ mod tests {
         assert_eq!(config.refresh_cooldown, Duration::from_millis(500));
         assert_eq!(config.max_recent_block_age, 10);
         assert_eq!(config.max_auto_updated_pairs.get(), 2000);
-    }
-
-    #[test]
-    fn ethrpc_config() {
-        for config in [
-            EthRpcConfig::default(),
-            toml::from_str::<EthRpcConfig>("").unwrap(),
-        ] {
-            assert_eq!(config.max_batch_size, 20);
-            assert_eq!(config.max_concurrent_requests, 10);
-            assert_eq!(config.batch_delay, Duration::ZERO);
-            assert_eq!(config.timeout, Duration::from_secs(10));
-        }
-
-        let config: EthRpcConfig = toml::from_str(
-            r#"
-            max-batch-size = 100
-            max-concurrent-requests = 5
-            batch-delay = "5ms"
-            timeout = "5s"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(config.max_batch_size, 100);
-        assert_eq!(config.max_concurrent_requests, 5);
-        assert_eq!(config.batch_delay, Duration::from_millis(5));
-        assert_eq!(config.timeout, Duration::from_secs(5));
-
-        assert!(toml::from_str::<EthRpcConfig>("unknown = 1").is_err());
     }
 
     #[test]
