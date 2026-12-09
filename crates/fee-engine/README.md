@@ -17,9 +17,10 @@ caller.
 
 `RuleSet::validate_on_sample_order` is a separate pass over two sample
 orders, so one run shows all the mistakes. On the full sample (every
-optional field present) both expressions of every rule run, whatever `when`
-says, and every `when` that does not return a bool and every `fee` that does
-not return valid fees is reported. This catches a misspelt name or a bad fee
+optional field present, run once for each partner fee kind with that fee
+alone) both expressions of every rule run, whatever `when` says, and every
+`when` that does not return a bool and every `fee` that does not return
+valid fees is reported. This catches a misspelt name or a bad fee
 argument such as `volume(0.001)` at load time instead of on the first order.
 On the bare sample (no optional field present) the rules run as on a real
 order, and every rule that is skipped is reported. This catches a rule that
@@ -232,8 +233,8 @@ order.
 The fields of the API order that a fee can depend on, under the API names
 except for the app data (see `order.appData`), built field by field in
 `order_view/mod.rs`. Amounts are doubles, whole numbers
-(`validTo`, `validFrom`, `ethflowData.userValidTo`) are `uint`s and hex is
-lowercase. An order with every field set looks like this (hashes shortened):
+(`validTo`, `validFrom`, `ethflowData.userValidTo` and the basis points of
+`appData.metadata.partnerFee`) are `uint`s and hex is lowercase. An order with every field set looks like this (hashes shortened):
 
 ```json
 {
@@ -362,9 +363,10 @@ the app-data schema's names, without the `recipient`:
 - surplus: `surplusBps` and `maxVolumeBps`
 - price improvement: `priceImprovementBps` and `maxVolumeBps`
 
-Guard a key with `has` when the list can hold more than one kind. These
-are the fees as the document asks for them; the engine caps them apart (see
-`partner_fees` under Outcome).
+Guard each key with `has`: a document can hold any kind. The keys are
+`uint`s, so arithmetic needs `uint` operands (`fee.volumeBps * 2u`) or a
+conversion. These are the fees as the document asks for them; the engine
+caps them apart (see `partner_fees` under Outcome).
 
 `metadata.enableFastPath`, `metadata.enableWaitForCow` and
 `metadata.validFrom` are not here: read `order.fastPath`, `order.waitForCow`
