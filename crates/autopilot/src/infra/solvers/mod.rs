@@ -8,6 +8,7 @@ use {
     itertools::Itertools,
     observe::{
         redact::PartiallyRedactedUrl,
+        request_id::REQUEST_ID,
         tracing::{
             distributed::headers::{Destination, tracing_headers},
             lazy::Lazy,
@@ -169,7 +170,7 @@ impl Driver {
             .json(request)
             .timeout(timeout)
             .headers(tracing_headers(Destination::External))
-            .header("X-REQUEST-ID", auction_id.to_string())
+            .header(REQUEST_ID.header, auction_id.to_string())
             .send()
             .await
             .context("send")?;

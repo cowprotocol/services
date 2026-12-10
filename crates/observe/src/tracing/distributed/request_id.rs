@@ -42,7 +42,6 @@ pub(crate) fn request_id(headers: &HeaderMap<HeaderValue>) -> String {
 /// Name of the span/field that stores the id used to associated logs
 /// across processes. Must match the ones used in `make_span`
 pub const SPAN_NAME: &str = "http_request";
-pub const SPAN_FIELD: &str = "request_id";
 
 pub fn info_span(request_id: String) -> Span {
     tracing::info_span!(SPAN_NAME, request_id = request_id)
@@ -50,16 +49,16 @@ pub fn info_span(request_id: String) -> Span {
 
 /// A request header that our services forward to the next service.
 /// `make_span` records it in the span field, `tracing_headers` reads it back.
-pub(crate) struct PropagatedHeader {
+pub struct PropagatedHeader {
     pub header: &'static str,
     pub span_field: &'static str,
     /// When true, only requests to our own services get the header.
     pub confidential: bool,
 }
 
-pub(crate) static REQUEST_ID: PropagatedHeader = PropagatedHeader {
+pub static REQUEST_ID: PropagatedHeader = PropagatedHeader {
     header: "x-request-id",
-    span_field: SPAN_FIELD,
+    span_field: "request_id",
     confidential: false,
 };
 
