@@ -35,6 +35,7 @@ pub struct Config {
     pub flashloan_gas_cost: eth::Gas,
     pub native_token_price_estimation_amount: eth::U256,
     pub uni_v3_node_url: Option<Url>,
+    pub ethrpc: ethrpc::Config,
 }
 
 struct Inner {
@@ -81,7 +82,7 @@ impl Solver {
     pub async fn new(config: Config) -> Self {
         let uni_v3_quoter_v2 = match config.uni_v3_node_url {
             Some(url) => {
-                let web3 = ethrpc::web3(Default::default(), &url, Some("baseline"));
+                let web3 = ethrpc::web3(config.ethrpc, &url, Some("baseline"));
                 contracts::UniswapV3QuoterV2::Instance::deployed(&web3.provider)
                     .await
                     .map(Arc::new)
