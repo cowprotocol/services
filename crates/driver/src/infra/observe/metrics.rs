@@ -96,9 +96,9 @@ pub struct Metrics {
     )]
     pub quote_deadline_remaining_on_arrival: prometheus::HistogramVec,
 
-    /// Time a quote spends in the driver before the driver calls the solver.
-    /// This includes the liquidity fetch, the auction setup and the risk
-    /// detector. `result` is `success`, `error` or `cancelled`.
+    /// Time a quote spends in the driver before `Solver::solve`: the liquidity
+    /// fetch, the auction setup and the risk detector. The solver DTO build is
+    /// not included. `result` is `success`, `error` or `cancelled`.
     #[metric(
         labels("solver", "result"),
         buckets(
