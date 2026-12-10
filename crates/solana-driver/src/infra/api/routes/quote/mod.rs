@@ -120,6 +120,7 @@ fn quote_auction(request: &dto::QuoteRequest, side: auction::Side) -> Auction {
             app_data: [0; 32],
             executed: 0,
             sell_balance: None,
+            penalty_cap: None,
         }],
         deadline_slot: Slot(0),
         deadline: request.deadline,

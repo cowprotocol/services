@@ -104,6 +104,11 @@ pub struct Order {
     /// mint's token program.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub missing_buy_token_account: bool,
+    /// The order's penalty cap in lamports. Absent when the autopilot sent
+    /// no cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<serde_with::DisplayFromStr>")]
+    pub penalty_cap_native: Option<u64>,
 }
 
 impl Order {
@@ -194,6 +199,7 @@ impl Order {
             side: order.side,
             partially_fillable: order.partially_fillable,
             missing_buy_token_account,
+            penalty_cap_native: order.penalty_cap,
         }
     }
 }
@@ -321,6 +327,7 @@ mod tests {
                 side: Side::Sell,
                 partially_fillable: false,
                 missing_buy_token_account: false,
+                penalty_cap_native: None,
             }],
             deadline: chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
                 .unwrap()
@@ -356,6 +363,7 @@ mod tests {
             app_data: [0x77; 32],
             executed: 0,
             sell_balance: None,
+            penalty_cap: None,
         }
     }
 
@@ -551,6 +559,23 @@ mod tests {
         };
         let sent = Auction::new(&auction, pubkey(3), pubkey(0xaa), &Charge::default(), None);
         assert_eq!(sent.orders[0].buy_amount, 1_001);
+    }
+
+    #[test]
+    fn the_auctions_penalty_cap_is_sent_with_its_order() {
+        let order = domain::Order {
+            penalty_cap: Some(400_000),
+            ..domain_order(Side::Sell)
+        };
+        let uncapped = domain::Order {
+            uid: OrderUid([9; 32]),
+            ..domain_order(Side::Sell)
+        };
+        let auction = domain_auction(vec![order, uncapped]);
+        let sent = Auction::new(&auction, pubkey(3), pubkey(0xaa), &Charge::default(), None);
+        let json = serde_json::to_value(&sent).unwrap();
+        assert_eq!(json["orders"][0]["penaltyCapNative"], "400000");
+        assert!(json["orders"][1].get("penaltyCapNative").is_none());
     }
 
     fn domain_auction(orders: Vec<domain::Order>) -> domain::Auction {

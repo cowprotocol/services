@@ -294,6 +294,10 @@ pub struct Order {
     /// it at the cut. `None` when unknown: a pending sponsored order, a
     /// quote, an autopilot that predates balance scaling.
     pub sell_balance: Option<u64>,
+    /// The most the solver can be penalized for winning this order but
+    /// failing to execute it (CIP-87), in lamports. `None` when the
+    /// autopilot sent no cap.
+    pub penalty_cap: Option<u64>,
 }
 
 impl Order {
@@ -449,6 +453,7 @@ mod tests {
             app_data: [0; 32],
             executed: 0,
             sell_balance: None,
+            penalty_cap: None,
         }
     }
 

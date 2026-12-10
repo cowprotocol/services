@@ -90,6 +90,11 @@ pub struct Order {
     /// An empty list is omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protocol_fees: Vec<FeePolicy>,
+    /// The order's penalty cap in lamports. Absent when penalty caps are not
+    /// configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    pub penalty_cap_native: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +213,7 @@ impl From<&auction::Order> for Order {
             creation: order.creation.clone(),
             sell_balance: order.sell_balance,
             protocol_fees: order.protocol_fees.iter().map(FeePolicy::from).collect(),
+            penalty_cap_native: order.penalty_cap,
         }
     }
 }
@@ -379,6 +385,19 @@ mod tests {
         );
         // An order without policies sends none.
         assert!(json["orders"][0].get("protocolFees").is_none());
+        assert!(json["orders"][0].get("penaltyCapNative").is_none());
+        let capped = SolveRequest {
+            orders: vec![Order::from(&auction::Order {
+                penalty_cap: Some(u64::MAX),
+                ..order()
+            })],
+            ..received.clone()
+        };
+        let capped_json = serde_json::to_value(&capped).unwrap();
+        assert_eq!(
+            capped_json["orders"][0]["penaltyCapNative"],
+            "18446744073709551615"
+        );
         assert_eq!(
             serde_json::from_value::<SolveRequest>(json).unwrap(),
             received
