@@ -3,7 +3,12 @@
 
 use {
     crate::{
-        domain::{arbitrator::SolanaArbitrator, cycle::SolanaCycle, fee::ProtocolFees},
+        domain::{
+            arbitrator::SolanaArbitrator,
+            cycle::SolanaCycle,
+            fee::ProtocolFees,
+            penalty_cap::PenaltyCapCalculator,
+        },
         infra::{
             competition::DriverCompetition,
             driver::{Driver, dto},
@@ -165,10 +170,17 @@ fn mock_rpc() -> SolanaRPC {
     SolanaRPC::new_mock_with_mocks(Mocks::from([(RpcRequest::GetMultipleAccounts, response)]))
 }
 
+/// The penalty cap USD reference token, outside the seeded order's pair.
+const USD_REFERENCE_TOKEN: [u8; 32] = [0xAC; 32];
+
 /// Native prices for the seeded order's pair, at the denominator so scores
-/// stay raw surplus.
-fn test_prices() -> [(solana_sdk::pubkey::Pubkey, Option<u64>); 2] {
+/// stay raw surplus, and for the USD reference token at two lamports an atom.
+fn test_prices() -> [(solana_sdk::pubkey::Pubkey, Option<u64>); 3] {
     [
+        (
+            solana_sdk::pubkey::Pubkey::new_from_array(USD_REFERENCE_TOKEN),
+            Some(2_000_000_000),
+        ),
         (
             solana_sdk::pubkey::Pubkey::new_from_array([0xAA; 32]),
             Some(1_000_000_000),
@@ -234,6 +246,21 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         )
         .unwrap(),
     );
+    // Half the order's 1000 lamports of sell volume is 500, over the bound
+    // of 100 reference atoms. The bound is 200 lamports only at the price
+    // the cut fetches, the calculator starts at half of it.
+    let penalty_cap_config = crate::infra::config::PenaltyCap {
+        default_factor: 0.5.try_into().unwrap(),
+        absolute_cap_usd: 100.,
+        usd_reference_token: solana_sdk::pubkey::Pubkey::new_from_array(USD_REFERENCE_TOKEN),
+        overrides: Vec::new(),
+    };
+    let penalty_caps = Arc::new(PenaltyCapCalculator::new(
+        &penalty_cap_config,
+        Pubkey([0xFE; 32]),
+        0,
+        1_000_000_000,
+    ));
     let solution = dto::Solution {
         solution_id: 7,
         solver: Pubkey([0xCC; 32]),
@@ -271,11 +298,17 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
             solana_sdk::pubkey::Pubkey::new_from_array(STATE_PDA),
             fees.clone(),
             Arc::new(BannedUsers::none()),
+            Some(Arc::clone(&penalty_caps)),
         );
         let NextAuction::Auction(auction) = provider.cut_auction(&tip).await else {
             panic!("auction cut");
         };
         assert_eq!(auction.orders.len(), 1, "open order in the auction");
+        assert_eq!(
+            auction.orders[0].penalty_cap,
+            Some(200),
+            "cap bound by the USD price the cut fetched"
+        );
         let competition =
             DriverCompetition::new(vec![Arc::clone(&driver)], Duration::from_secs(6), true);
         let solutions = competition.solve(&auction).await;
@@ -307,6 +340,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
             solana_sdk::pubkey::Pubkey::new_from_array(STATE_PDA),
             fees.clone(),
             Arc::new(BannedUsers::none()),
+            Some(Arc::clone(&penalty_caps)),
         )),
         Box::new(DriverCompetition::new(
             vec![Arc::clone(&driver)],
@@ -426,13 +460,20 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         solana_sdk::pubkey::Pubkey::new_from_array(STATE_PDA),
         fees,
         Arc::new(BannedUsers::none()),
+        Some(Arc::clone(&penalty_caps)),
     );
+    penalty_caps.set_usd_price(1_000_000_000);
     assert!(
         matches!(
             held_provider.cut_auction(&(tip + 25)).await,
             NextAuction::Empty
         ),
         "in-flight order excluded from the cut"
+    );
+    assert_eq!(
+        penalty_caps.absolute_cap(),
+        200,
+        "a cut without orders still refreshes the USD price"
     );
     // The dispatch task times the window out once the tip reaches the
     // deadline and the indexer has processed it. The same watermark releases
@@ -513,6 +554,7 @@ async fn solana_db_cut_holds_an_order_until_its_quote_grace_period_passes() {
             solana_sdk::pubkey::Pubkey::new_from_array(STATE_PDA),
             ProtocolFees::default(),
             Arc::new(BannedUsers::none()),
+            None,
         )
     };
     assert!(

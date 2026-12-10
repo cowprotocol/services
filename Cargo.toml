@@ -103,6 +103,7 @@ price-estimation = { path = "crates/price-estimation" }
 prometheus = "0.14"
 prometheus-client = "0.25"
 prometheus-metric-storage = "0.6"
+proptest = "1.9.0"
 protocol-fees = { path = "crates/protocol-fees" }
 rand = "0.9.4"
 rate-limit = { path = "crates/rate-limit" }

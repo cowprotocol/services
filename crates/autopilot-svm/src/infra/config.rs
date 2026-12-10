@@ -2,15 +2,16 @@
 
 use {
     configs::{
-        autopilot::fee_policy::FeePoliciesConfig,
+        autopilot::{fee_policy::FeePoliciesConfig, penalty_cap::PenaltyFactor},
         database::DatabasePoolConfig,
         shared::LoggingConfig,
     },
     cow_settlement_interface::pda::state::STATE_PDA_SEEDS,
     serde::Deserialize,
     serde_ext::{Env, deserialize_nonempty_vec, deserialize_solana_pubkey_b58},
+    serde_with::{DisplayFromStr, serde_as},
     solana_sdk::pubkey::Pubkey,
-    std::{net::SocketAddr, num::NonZero, path::Path, time::Duration},
+    std::{collections::HashSet, net::SocketAddr, num::NonZero, path::Path, time::Duration},
     tokio::fs,
 };
 
@@ -55,6 +56,9 @@ pub struct Config {
     /// unused: Solana orders carry no partner fee.
     #[serde(default)]
     pub fee_policies: FeePoliciesConfig,
+    /// Per-order penalty caps (CIP-87). Without it no order carries a cap
+    /// and the competition stores none.
+    pub penalty_cap: Option<PenaltyCap>,
     /// Port the metrics and probes server binds to, on every interface.
     #[serde(default = "default_metrics_port")]
     pub metrics_port: u16,
@@ -102,6 +106,40 @@ pub struct Config {
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
+}
+
+/// Per-order penalty caps (CIP-87), the EVM autopilot's `[penalty-cap]`
+/// section with mints for tokens. The cap is a fraction of the order's
+/// volume, bounded by an absolute USD amount.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct PenaltyCap {
+    /// Fraction of an order's volume used as its cap unless a bucket
+    /// override applies.
+    pub default_factor: PenaltyFactor,
+    /// Upper bound for any order's cap, in USD.
+    pub absolute_cap_usd: f64,
+    /// Mint whose native price converts the USD bound into lamports (e.g.
+    /// USDC). With no native price estimators it prices at the denominator
+    /// like every token, so the bound is not a USD amount.
+    #[serde(deserialize_with = "deserialize_solana_pubkey_b58")]
+    pub usd_reference_token: Pubkey,
+    /// Factor overrides for orders trading within a token bucket (e.g.
+    /// correlated tokens). The first matching bucket wins, so list specific
+    /// buckets before broader ones.
+    #[serde(default)]
+    pub overrides: Vec<PenaltyCapOverride>,
+}
+
+/// Penalty cap factor for orders whose sell and buy mints are both in
+/// `tokens`. A native SOL buy counts as buying the wrapped native mint.
+#[serde_as]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct PenaltyCapOverride {
+    #[serde_as(as = "HashSet<DisplayFromStr>")]
+    pub tokens: HashSet<Pubkey>,
+    pub factor: PenaltyFactor,
 }
 
 /// Periodic deletion of expired quotes and old order events.
@@ -365,6 +403,35 @@ mod tests {
             contracts.settlement_program_id,
             cow_settlement_interface::ID
         );
+    }
+
+    #[test]
+    fn deserializes_the_penalty_cap_section() {
+        let penalty_cap: PenaltyCap = toml::de::from_str(
+            r#"
+            default-factor = 0.0004
+            absolute-cap-usd = 20
+            usd-reference-token = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+            [[overrides]]
+            factor = 0.00001
+            tokens = [
+                "So11111111111111111111111111111111111111112",
+                "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn",
+            ]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(penalty_cap.default_factor.get(), 0.0004);
+        assert_eq!(penalty_cap.absolute_cap_usd, 20.);
+        assert_eq!(
+            penalty_cap.usd_reference_token,
+            "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+                .parse()
+                .unwrap()
+        );
+        assert_eq!(penalty_cap.overrides[0].factor.get(), 0.00001);
+        assert_eq!(penalty_cap.overrides[0].tokens.len(), 2);
     }
 
     #[tokio::test]

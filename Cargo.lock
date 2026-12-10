@@ -1604,6 +1604,7 @@ dependencies = [
  "observe",
  "prometheus",
  "prometheus-metric-storage",
+ "proptest",
  "protocol-fees",
  "request-sharing",
  "reqwest 0.13.4",
