@@ -386,7 +386,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(caps, [0]);
+    assert_eq!(caps, [200]);
     let (solution_uid, solver_id, is_winner, filtered_out, score): (i64, i64, bool, bool, String) =
         sqlx::query_as(
             "SELECT uid, id, is_winner, filtered_out, score::text FROM solana.proposed_solutions",
