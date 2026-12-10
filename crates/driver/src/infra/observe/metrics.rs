@@ -79,8 +79,7 @@ pub struct Metrics {
     )]
     pub solve_request_body_time: prometheus::HistogramVec,
 
-    /// Quote requests currently in the handler. Nothing bounds this, so it is
-    /// also the queue depth.
+    /// Quote requests currently in the handler.
     #[metric(labels("solver"))]
     pub quote_in_flight: prometheus::IntGaugeVec,
 
