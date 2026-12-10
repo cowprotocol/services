@@ -165,34 +165,11 @@ impl Order {
             return Err(Error::QuotingFailed(QuotingFailed::FastPathNotSupported));
         }
 
-        let liquidity = match solver.liquidity() {
-            solver::Liquidity::Fetch => {
-                liquidity
-                    .fetch(
-                        &self.token_liquidity(),
-                        infra::liquidity::AtBlock::Recent {
-                            schedule_update: false,
-                        },
-                    )
-                    .await
-            }
-            solver::Liquidity::Skip => Default::default(),
-        };
-
-        let auction = self.single_order_auction(eth, tokens).await?;
-        // Inject the solver fee like the competition does, so it is applied
-        // by the regular protocol fee machinery when the solution is formed.
-        let auction = match solver.solver_fee() {
-            Some(policy) => auction.with_solver_fee(&policy),
-            None => auction,
-        };
-        let auction = competition
-            .risk_detector
-            .filter_unsupported_orders_in_auction(auction)
-            .await;
-        if auction.orders.is_empty() {
-            return Err(QuotingFailed::UnsupportedToken.into());
-        }
+        let timer = infra::observe::quote_pre_solve_timer(solver.name());
+        let liquidity = self.fetch_liquidity(solver, liquidity).await;
+        let auction = self.prepare_auction(eth, solver, tokens, competition).await;
+        timer.finish(&auction);
+        let auction = auction?;
         let solutions = solver.solve(&auction, &liquidity).await?;
         // TODO(#1468): choose the best solution in the future, but for now just
         // pick the first solution.
@@ -226,6 +203,55 @@ impl Order {
         }
 
         Ok(quote)
+    }
+
+    /// Fetch the liquidity of the order's token pairs, if the solver uses it.
+    #[tracing::instrument(skip_all)]
+    async fn fetch_liquidity(
+        &self,
+        solver: &Solver,
+        liquidity: &infra::liquidity::Fetcher,
+    ) -> Vec<liquidity::Liquidity> {
+        match solver.liquidity() {
+            solver::Liquidity::Fetch => {
+                liquidity
+                    .fetch(
+                        &self.token_liquidity(),
+                        infra::liquidity::AtBlock::Recent {
+                            schedule_update: false,
+                        },
+                    )
+                    .await
+            }
+            solver::Liquidity::Skip => Default::default(),
+        }
+    }
+
+    /// Build the single-order auction that the solver gets, with the solver
+    /// fee and without unsupported orders.
+    #[tracing::instrument(skip_all)]
+    async fn prepare_auction(
+        &self,
+        eth: &Ethereum,
+        solver: &Solver,
+        tokens: &infra::tokens::Fetcher,
+        competition: &Competition,
+    ) -> Result<competition::Auction, Error> {
+        let auction = self.single_order_auction(eth, tokens).await?;
+        // Inject the solver fee like the competition does, so it is applied
+        // by the regular protocol fee machinery when the solution is formed.
+        let auction = match solver.solver_fee() {
+            Some(policy) => auction.with_solver_fee(&policy),
+            None => auction,
+        };
+        let auction = competition
+            .risk_detector
+            .filter_unsupported_orders_in_auction(auction)
+            .await;
+        if auction.orders.is_empty() {
+            return Err(QuotingFailed::UnsupportedToken.into());
+        }
+        Ok(auction)
     }
 
     /// The single-order auction a quote is solved in. Token prices are unset

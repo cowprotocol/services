@@ -85,14 +85,24 @@ pub struct Metrics {
     pub quote_in_flight: prometheus::IntGaugeVec,
 
     /// Time left against the quote deadline when the request reached the
-    /// handler. The gap to the full deadline is what was spent upstream of the
-    /// driver; the gap to `remaining_solve_time` is what the driver spends
-    /// before solving.
+    /// handler. Callers set different deadlines, so this does not show the
+    /// time spent upstream; `quote_pre_solve_time` measures the driver part.
     #[metric(
         labels("solver"),
         buckets(0., 0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3., 3.5)
     )]
     pub quote_deadline_remaining_on_arrival: prometheus::HistogramVec,
+
+    /// Time a quote spends in the driver before the driver calls the solver.
+    /// This includes the liquidity fetch, the auction setup and the risk
+    /// detector. `result` is `success`, `error` or `cancelled`.
+    #[metric(
+        labels("solver", "result"),
+        buckets(
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1., 1.5, 2., 2.5, 3., 4., 5.
+        )
+    )]
+    pub quote_pre_solve_time: prometheus::HistogramVec,
 }
 
 impl Metrics {
