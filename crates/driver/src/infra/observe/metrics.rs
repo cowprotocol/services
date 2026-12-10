@@ -89,7 +89,10 @@ pub struct Metrics {
     /// time spent upstream; `quote_pre_solve_time` measures the driver part.
     #[metric(
         labels("solver"),
-        buckets(0., 0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3., 3.5)
+        buckets(
+            0., 0.25, 0.5, 0.75, 1., 1.5, 2., 2.5, 3., 3.5, 4., 4.5, 5., 5.5, 6., 7., 8., 9., 10.,
+            11.
+        )
     )]
     pub quote_deadline_remaining_on_arrival: prometheus::HistogramVec,
 
