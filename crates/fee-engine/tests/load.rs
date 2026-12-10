@@ -2,6 +2,7 @@
 
 use {
     alloy_primitives::{Address, U256, address},
+    chain::Chain,
     chrono::Utc,
     fee_engine::{
         AppData,
@@ -27,6 +28,7 @@ const RULES: &str = include_str!("mainnet.toml");
 const USDC: Address = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
 const USDT: Address = address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
 const WETH: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+const STETH: Address = address!("0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84");
 
 fn order(sell: Address, buy: Address) -> Order {
     Order {
@@ -55,6 +57,7 @@ fn mainnet_sample_loads_in_file_order() {
         [
             "JIT makers pay no protocol fee",
             "Same token (incl. WETH -> ETH): no volume fee",
+            "Wait for CoW: no volume fee",
             "Stablecoin bucket: 0.3 bps",
             "ETH-correlated bucket: 0.3 bps",
             "Default: 2 bps",
@@ -72,6 +75,8 @@ fn mainnet_sample_lists_reach_the_rules() {
         app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
+        canonical_batches: false,
+        native_prices: Default::default(),
     });
     assert!(evaluation.skipped.is_empty());
     let Match { rule, fees } = evaluation.matched.first().unwrap();
@@ -88,6 +93,8 @@ fn mainnet_sample_lists_reach_the_rules() {
         app_data: &AppData::default(),
         partner_fees: &[],
         in_market: true,
+        canonical_batches: false,
+        native_prices: Default::default(),
     });
     let Match { fees, .. } = evaluation.matched.first().unwrap();
     assert!(matches!(
@@ -100,9 +107,56 @@ fn mainnet_sample_lists_reach_the_rules() {
         app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
+        canonical_batches: false,
+        native_prices: Default::default(),
     });
     let Match { rule, .. } = evaluation.matched.first().unwrap();
     assert_eq!(rule.name(), "Default: 2 bps");
+}
+
+#[test]
+fn mainnet_sample_waives_only_the_volume_fee_of_wait_for_cow_orders_in_canonical_batches() {
+    let rules = load_rules_from_str(RULES).unwrap();
+    let evaluator = rules.evaluator(Utc::now());
+    let fees = |sell, buy, wait_for_cow, canonical_batches| {
+        let mut order = order(sell, buy);
+        order.metadata.wait_for_cow = wait_for_cow;
+        let evaluation = evaluator.evaluate(OrderView {
+            order: &order,
+            app_data: &AppData::default(),
+            partner_fees: &[],
+            in_market: false,
+            canonical_batches,
+            native_prices: Default::default(),
+        });
+        assert!(evaluation.skipped.is_empty());
+        evaluation.matched.into_iter().next().unwrap().fees
+    };
+    let factor = |value: f64| FeeFactor::try_from(value).unwrap();
+    let surplus = Fee::Surplus {
+        factor: factor(0.5),
+        max_volume_factor: factor(0.0098),
+    };
+    let volume = |value| Fee::Volume {
+        factor: factor(value),
+    };
+
+    for (sell, buy, regular) in [
+        (USDC, USDT, vec![surplus, volume(0.00003)]),
+        (WETH, STETH, vec![surplus, volume(0.00003)]),
+        (WETH, USDC, vec![surplus, volume(0.0002)]),
+        (WETH, WETH, vec![surplus]),
+    ] {
+        for canonical_batches in [false, true] {
+            assert_eq!(
+                fees(sell, buy, false, canonical_batches),
+                regular,
+                "{sell} -> {buy}"
+            );
+        }
+        assert_eq!(fees(sell, buy, true, false), regular, "{sell} -> {buy}");
+        assert_eq!(fees(sell, buy, true, true), [surplus], "{sell} -> {buy}");
+    }
 }
 
 /// The partner fees of an order asking for one 2% volume fee, under `source`.
@@ -115,6 +169,8 @@ fn partner_fee_under(source: &str) -> Vec<Fee> {
             app_data: &AppData::default(),
             partner_fees: &[PartnerFee::Volume { bps: 200 }],
             in_market: false,
+            canonical_batches: false,
+            native_prices: Default::default(),
         })
         .partner_fees
 }
@@ -151,7 +207,8 @@ fn loads_the_tables_of_a_host_config() {
             .map(|rule| rule.name().to_owned())
             .collect()
     };
-    let rules = load_rules_toml(tables.clone()).unwrap();
+    let (rules, dropped) = load_rules_toml(tables.clone(), Chain::Mainnet).unwrap();
+    assert!(dropped.is_empty());
     assert_eq!(
         rules.max_partner_fee(),
         Some(FeeFactor::try_from(0.05).unwrap())
@@ -159,8 +216,9 @@ fn loads_the_tables_of_a_host_config() {
     assert_eq!(names(rules), names(load_rules_from_str(RULES).unwrap()));
 
     assert!(
-        load_rules_toml(RulesToml::default())
+        load_rules_toml(RulesToml::default(), Chain::Mainnet)
             .unwrap()
+            .0
             .rules()
             .is_empty()
     );
@@ -168,7 +226,13 @@ fn loads_the_tables_of_a_host_config() {
         rules: None,
         ..tables
     };
-    assert!(load_rules_toml(lists_only).unwrap().rules().is_empty());
+    assert!(
+        load_rules_toml(lists_only, Chain::Mainnet)
+            .unwrap()
+            .0
+            .rules()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -178,14 +242,16 @@ fn a_host_list_reaches_the_rules_and_may_not_be_defined() {
         rules: toml::from_str::<toml::Table>(rule).unwrap().remove("rule"),
         ..Default::default()
     };
-    assert!(load_rules_toml(tables.clone()).is_err());
+    assert!(load_rules_toml(tables.clone(), Chain::Mainnet).is_err());
     tables.add_host_list("host_tokens", [USDC]).unwrap();
-    let rules = load_rules_toml(tables.clone()).unwrap();
+    let (rules, _) = load_rules_toml(tables.clone(), Chain::Mainnet).unwrap();
     let evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
         order: &order(USDC, USDT),
         app_data: &AppData::default(),
         partner_fees: &[],
         in_market: false,
+        canonical_batches: false,
+        native_prices: Default::default(),
     });
     assert_eq!(evaluation.matched.len(), 1);
     assert!(matches!(
@@ -195,14 +261,56 @@ fn a_host_list_reaches_the_rules_and_may_not_be_defined() {
 }
 
 #[test]
+fn the_host_chain_drops_the_rules_for_other_chains_before_they_compile() {
+    // The rule for Base does not compile, so only a host on Base refuses it.
+    let source = "[[rule]]\nname = 'Base'\nwhen = 'true'\nfee = 'volume('\nspecific-to = \
+                  ['base']\n[[rule]]\nname = 'Default'\nwhen = 'true'\nfee = 'volume(2)'";
+    let load = |chain| {
+        let tables = RulesToml {
+            rules: toml::from_str::<toml::Table>(source)
+                .unwrap()
+                .remove("rule"),
+            ..Default::default()
+        };
+        load_rules_toml(tables, chain)
+    };
+    let (rules, dropped) = load(Chain::Mainnet).unwrap();
+    let names: Vec<_> = rules.rules().iter().map(|rule| rule.name()).collect();
+    assert_eq!(names, ["Default"]);
+    let dropped: Vec<_> = dropped.iter().map(|rule| rule.name.as_str()).collect();
+    assert_eq!(dropped, ["Base"]);
+    assert!(matches!(
+        load(Chain::Base),
+        Err(LoadError::Rules(CompileError::Expression { .. }))
+    ));
+
+    let empty = "[[rule]]\nname = 'x'\nwhen = 'true'\nfee = 'volume(1)'\nspecific-to = []";
+    assert!(matches!(
+        load_rules_from_str(empty),
+        Err(LoadError::Toml(_))
+    ));
+    let tables = RulesToml {
+        rules: toml::from_str::<toml::Table>(empty).unwrap().remove("rule"),
+        ..Default::default()
+    };
+    assert!(matches!(
+        load_rules_toml(tables, Chain::Mainnet),
+        Err(LoadError::MalformedRule { number: 1, .. })
+    ));
+}
+
+#[test]
 fn refuses_bad_host_config_tables() {
     let error = |source: &str| {
         let mut config: toml::Table = toml::from_str(source).unwrap();
-        load_rules_toml(RulesToml {
-            lists: config.remove("lists"),
-            rules: config.remove("rule"),
-            partner_fees: config.remove("partner-fees"),
-        })
+        load_rules_toml(
+            RulesToml {
+                lists: config.remove("lists"),
+                rules: config.remove("rule"),
+                partner_fees: config.remove("partner-fees"),
+            },
+            Chain::Mainnet,
+        )
         .unwrap_err()
     };
     let fine = rule("x", "true", "no_fee()");

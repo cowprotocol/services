@@ -3,6 +3,7 @@
 use {
     crate::{
         fee::{self, Fee, FeeError},
+        metrics,
         order_view::{self, OrderView},
         partner_fee,
         rules::{Field, Rule, RuleSet},
@@ -83,24 +84,26 @@ impl<'r> Evaluator<'r> {
     /// Runs every rule against `order`. A rule that fails to evaluate is
     /// skipped and reported; it never blocks the others.
     pub fn evaluate(&self, order: OrderView) -> Evaluation<'r> {
-        let context = self.scope(order);
-        let mut evaluation = Evaluation {
-            matched: Vec::new(),
-            skipped: Vec::new(),
-            partner_fees: self
-                .rules
-                .max_partner_fee()
-                .map(|cap| partner_fee::partner_fees(order.partner_fees, cap))
-                .unwrap_or_default(),
-        };
-        for rule in self.rules.rules() {
-            match Self::evaluate_rule(rule, &context) {
-                Ok(Some(fees)) => evaluation.matched.push(Match { rule, fees }),
-                Ok(None) => {}
-                Err((field, error)) => evaluation.skipped.push(Skipped { rule, field, error }),
+        metrics::time_evaluation(|| {
+            let context = self.scope(order);
+            let mut evaluation = Evaluation {
+                matched: Vec::new(),
+                skipped: Vec::new(),
+                partner_fees: self
+                    .rules
+                    .max_partner_fee()
+                    .map(|cap| partner_fee::partner_fees(order.partner_fees, cap))
+                    .unwrap_or_default(),
+            };
+            for rule in self.rules.rules() {
+                match Self::evaluate_rule(rule, &context) {
+                    Ok(Some(fees)) => evaluation.matched.push(Match { rule, fees }),
+                    Ok(None) => {}
+                    Err((field, error)) => evaluation.skipped.push(Skipped { rule, field, error }),
+                }
             }
-        }
-        evaluation
+            evaluation
+        })
     }
 
     /// Runs both expressions of every rule against `order`, whatever `when`
@@ -183,6 +186,7 @@ mod tests {
             name: name.to_owned(),
             when: when.to_owned(),
             fee: fee.to_owned(),
+            specific_to: Vec::new(),
         }
     }
 
@@ -247,6 +251,8 @@ mod tests {
             app_data: &AppData::default(),
             partner_fees: &[],
             in_market,
+            canonical_batches: false,
+            native_prices: Default::default(),
         })
     }
 
@@ -343,6 +349,36 @@ mod tests {
         let (rule, fees) = matched(&evaluate(&launch, &order(USDC, USDT), false));
         assert_eq!(rule, "Stablecoin launch month");
         assert_eq!(fees, vec![volume(1.)]);
+    }
+
+    #[test]
+    fn fees_depend_on_the_creation_date() {
+        // `creationDate` is the API's RFC 3339 string, milliseconds included;
+        // `timestamp()` parses it.
+        let rules = rule_set(vec![rule(
+            "Default",
+            "true",
+            "surplus(50, timestamp(order.creationDate) < timestamp('2026-11-26T15:00:00Z') ? 98 : \
+             9900)",
+        )]);
+        let evaluator = rules.evaluator(after_launch());
+        let fees = |creation_date: &str| {
+            let mut order = order(WETH, USDT);
+            order.metadata.creation_date = creation_date.parse().unwrap();
+            let evaluation = evaluate(&evaluator, &order, false);
+            assert!(evaluation.skipped.is_empty());
+            matched(&evaluation).1
+        };
+        let surplus = |max_volume_bps: f64| {
+            vec![Fee::Surplus {
+                factor: FeeFactor::try_from(0.5).unwrap(),
+                max_volume_factor: FeeFactor::try_from(max_volume_bps / 10_000.).unwrap(),
+            }]
+        };
+
+        assert_eq!(fees("2026-11-26T14:59:59.999Z"), surplus(98.));
+        assert_eq!(fees("2026-11-26T15:00:00Z"), surplus(9900.));
+        assert_eq!(fees("2026-11-27T09:00:00Z"), surplus(9900.));
     }
 
     #[test]
@@ -480,9 +516,52 @@ mod tests {
             app_data: &app_data,
             partner_fees: &[],
             in_market: false,
+            canonical_batches: false,
+            native_prices: Default::default(),
         });
         assert!(evaluation.skipped.is_empty());
         assert_eq!(names(&evaluation), ["CoW Swap"]);
+    }
+
+    #[test]
+    fn rules_read_the_partner_fees_of_the_app_data() {
+        let rules = rule_set(vec![rule(
+            "Partner volume fee",
+            "order.appData.metadata.partnerFee.exists(fee, has(fee.volumeBps) && fee.volumeBps >= \
+             50)",
+            "volume(1)",
+        )]);
+        let evaluator = rules.evaluator(after_launch());
+        let order = order(WETH, USDT);
+        let names_for = |partner_fee| {
+            let app_data = AppData {
+                partner_fees: vec![partner_fee],
+                ..Default::default()
+            };
+            let evaluation = evaluator.evaluate(OrderView {
+                order: &order,
+                app_data: &app_data,
+                partner_fees: &[],
+                in_market: false,
+                canonical_batches: false,
+                native_prices: Default::default(),
+            });
+            assert!(evaluation.skipped.is_empty());
+            names(&evaluation)
+        };
+
+        assert_eq!(
+            names_for(PartnerFee::Volume { bps: 50 }),
+            ["Partner volume fee"]
+        );
+        assert!(names_for(PartnerFee::Volume { bps: 49 }).is_empty());
+        assert!(
+            names_for(PartnerFee::Surplus {
+                bps: 50,
+                max_volume_bps: 100
+            })
+            .is_empty()
+        );
     }
 
     #[test]
@@ -500,6 +579,8 @@ mod tests {
                 app_data: &AppData::default(),
                 partner_fees: &[PartnerFee::Volume { bps: 60 }],
                 in_market: false,
+                canonical_batches: false,
+                native_prices: Default::default(),
             });
             assert!(evaluation.matched.is_empty());
             evaluation.partner_fees

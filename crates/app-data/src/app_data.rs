@@ -9,6 +9,7 @@ use {
     serde_with::serde_as,
     std::{
         fmt::{self, Display},
+        marker::PhantomData,
         slice::Iter,
     },
 };
@@ -41,7 +42,8 @@ pub struct ProtocolAppData {
 }
 
 /// How an order becomes solvable. The variants are mutually exclusive by
-/// construction, so `enableFastPath` and `validFrom` can never both be set.
+/// construction, so at most one of `enableFastPath`, `validFrom` and
+/// `enableWaitForCow` can be set.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum ExecutionMode {
     /// Join the regular batch auction, solvable immediately.
@@ -51,6 +53,10 @@ pub enum ExecutionMode {
     ValidFrom(u32),
     /// Out-of-competition ("fast path") execution.
     FastPath,
+    /// Hold the order back to give it a chance to be matched with a
+    /// counterparty (a CoW) instead of being settled against on-chain
+    /// liquidity right away.
+    WaitForCow,
 }
 
 /// Contains information to hint at how a solver could make
@@ -99,12 +105,14 @@ pub struct ReplacedOrder {
     pub uid: OrderUid,
 }
 
+/// A fee an integrator asks for, paid to `recipient`. Generic over the
+/// recipient because its address form is the chain's.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[cfg_attr(any(test, feature = "test_helpers"), derive(Serialize))]
-pub struct PartnerFee {
+pub struct PartnerFee<Recipient = Address> {
     #[serde(flatten)]
     pub policy: FeePolicy,
-    pub recipient: Address,
+    pub recipient: Recipient,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -315,11 +323,11 @@ pub fn parse(full_app_data: &[u8]) -> Result<ProtocolAppData, serde_json::Error>
 }
 
 /// The wire form of [`ProtocolAppData`], mirroring the flat JSON `metadata`
-/// object one-to-one. It exists because `enableFastPath` and `validFrom` arrive
-/// as two independent JSON fields but are modelled as one [`ExecutionMode`]:
-/// serde deserializes into this struct, then [`ProtocolAppData::try_from`]
-/// collapses the two fields into the enum and rejects any orders try to set
-/// both fields simultaneously.
+/// object one-to-one. It exists because `enableFastPath`, `validFrom` and
+/// `enableWaitForCow` arrive as independent JSON fields but are modelled as one
+/// [`ExecutionMode`]: serde deserializes into this struct, then
+/// [`ProtocolAppData::try_from`] collapses the fields into the enum and rejects
+/// any order that tries to set more than one of them.
 #[derive(Default, Deserialize)]
 #[cfg_attr(any(test, feature = "test_helpers"), derive(Clone, Serialize))]
 #[serde(rename_all = "camelCase")]
@@ -336,19 +344,28 @@ struct RawProtocolAppData {
     #[serde(default)]
     enable_fast_path: bool,
     valid_from: Option<u32>,
+    #[serde(default)]
+    enable_wait_for_cow: bool,
 }
 
 impl TryFrom<RawProtocolAppData> for ProtocolAppData {
     type Error = &'static str;
 
     fn try_from(raw: RawProtocolAppData) -> Result<Self, Self::Error> {
-        let execution_mode = match (raw.enable_fast_path, raw.valid_from) {
-            (true, Some(_)) => {
-                return Err("`enableFastPath` and `validFrom` are mutually exclusive");
+        let execution_mode = match (
+            raw.enable_fast_path,
+            raw.valid_from,
+            raw.enable_wait_for_cow,
+        ) {
+            (false, None, false) => ExecutionMode::RegularAuction,
+            (true, None, false) => ExecutionMode::FastPath,
+            (false, Some(valid_from), false) => ExecutionMode::ValidFrom(valid_from),
+            (false, None, true) => ExecutionMode::WaitForCow,
+            _ => {
+                return Err(
+                    "`enableFastPath`, `validFrom` and `enableWaitForCow` are mutually exclusive",
+                );
             }
-            (true, None) => ExecutionMode::FastPath,
-            (false, Some(valid_from)) => ExecutionMode::ValidFrom(valid_from),
-            (false, None) => ExecutionMode::RegularAuction,
         };
         Ok(Self {
             hooks: raw.hooks,
@@ -364,10 +381,11 @@ impl TryFrom<RawProtocolAppData> for ProtocolAppData {
 
 impl From<ProtocolAppData> for RawProtocolAppData {
     fn from(protocol: ProtocolAppData) -> Self {
-        let (enable_fast_path, valid_from) = match protocol.execution_mode {
-            ExecutionMode::RegularAuction => (false, None),
-            ExecutionMode::FastPath => (true, None),
-            ExecutionMode::ValidFrom(valid_from) => (false, Some(valid_from)),
+        let (enable_fast_path, valid_from, enable_wait_for_cow) = match protocol.execution_mode {
+            ExecutionMode::RegularAuction => (false, None, false),
+            ExecutionMode::FastPath => (true, None, false),
+            ExecutionMode::ValidFrom(valid_from) => (false, Some(valid_from), false),
+            ExecutionMode::WaitForCow => (false, None, true),
         };
         Self {
             hooks: protocol.hooks,
@@ -378,6 +396,7 @@ impl From<ProtocolAppData> for RawProtocolAppData {
             wrappers: protocol.wrappers,
             enable_fast_path,
             valid_from,
+            enable_wait_for_cow,
         }
     }
 }
@@ -482,12 +501,15 @@ impl WrapperCache {
         if let Some(cached) = self.0.get(hash) {
             return cached;
         }
-        let result = document.is_some_and(|doc| {
-            serde_json::from_str::<Root>(doc)
-                .ok()
-                .and_then(|root| root.metadata)
-                .is_some_and(|m| !m.wrappers.is_empty())
-        });
+        // Without the document nothing is known about the hash yet, so don't
+        // cache: the document may be uploaded later.
+        let Some(doc) = document else {
+            return false;
+        };
+        let result = serde_json::from_str::<Root>(doc)
+            .ok()
+            .and_then(|root| root.metadata)
+            .is_some_and(|m| !m.wrappers.is_empty());
         self.0.insert(*hash, result);
         result
     }
@@ -566,29 +588,35 @@ impl<'de> Deserialize<'de> for OrderUid {
 }
 
 /// A list containing all the partner fees
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(
     any(test, feature = "test_helpers"),
     derive(Serialize),
     serde(transparent)
 )]
-pub struct PartnerFees(Vec<PartnerFee>);
+pub struct PartnerFees<Recipient = Address>(pub(crate) Vec<PartnerFee<Recipient>>);
 
-impl PartnerFees {
-    pub fn iter(&self) -> Iter<'_, PartnerFee> {
+impl<Recipient> PartnerFees<Recipient> {
+    pub fn iter(&self) -> Iter<'_, PartnerFee<Recipient>> {
         self.0.iter()
     }
 }
 
-impl<'de> Deserialize<'de> for PartnerFees {
+impl<Recipient> Default for PartnerFees<Recipient> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, Recipient: Deserialize<'de>> Deserialize<'de> for PartnerFees<Recipient> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        struct PartnerFeesVisitor;
+        struct PartnerFeesVisitor<Recipient>(PhantomData<Recipient>);
 
-        impl<'de> de::Visitor<'de> for PartnerFeesVisitor {
-            type Value = PartnerFees;
+        impl<'de, Recipient: Deserialize<'de>> de::Visitor<'de> for PartnerFeesVisitor<Recipient> {
+            type Value = PartnerFees<Recipient>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a single partner fee object or an array of partner fees")
@@ -606,13 +634,14 @@ impl<'de> Deserialize<'de> for PartnerFees {
             where
                 A: de::SeqAccess<'de>,
             {
-                let fees =
-                    Vec::<PartnerFee>::deserialize(de::value::SeqAccessDeserializer::new(seq))?;
+                let fees = Vec::<PartnerFee<Recipient>>::deserialize(
+                    de::value::SeqAccessDeserializer::new(seq),
+                )?;
                 Ok(PartnerFees(fees))
             }
         }
 
-        deserializer.deserialize_any(PartnerFeesVisitor)
+        deserializer.deserialize_any(PartnerFeesVisitor(PhantomData))
     }
 }
 
@@ -670,6 +699,43 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn wait_for_cow() {
+        assert_app_data!(
+            r#"{ "metadata": { "enableWaitForCow": true } }"#,
+            ProtocolAppData {
+                execution_mode: ExecutionMode::WaitForCow,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn explicitly_disabled_flags_are_regular_auction() {
+        assert_app_data!(
+            r#"{ "metadata": { "enableFastPath": false, "enableWaitForCow": false } }"#,
+            ProtocolAppData::default(),
+        );
+    }
+
+    #[test]
+    fn execution_mode_round_trips_through_serialization() {
+        for execution_mode in [
+            ExecutionMode::RegularAuction,
+            ExecutionMode::FastPath,
+            ExecutionMode::ValidFrom(1_700_000_000),
+            ExecutionMode::WaitForCow,
+        ] {
+            let protocol = ProtocolAppData {
+                execution_mode,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&protocol).unwrap();
+            let parsed: ProtocolAppData = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, protocol);
+        }
     }
 
     #[test]
@@ -1034,5 +1100,38 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn validate_rejects_wait_for_cow_with_other_execution_modes() {
+        let validator = Validator::default();
+
+        validator
+            .validate(r#"{ "metadata": { "enableWaitForCow": true } }"#.as_bytes())
+            .unwrap();
+
+        for conflicting in [
+            r#"{ "metadata": { "enableWaitForCow": true, "enableFastPath": true } }"#,
+            r#"{ "metadata": { "enableWaitForCow": true, "validFrom": 1700000000 } }"#,
+            r#"{ "metadata": { "enableWaitForCow": true, "enableFastPath": true, "validFrom": 1700000000 } }"#,
+        ] {
+            let err = validator.validate(conflicting.as_bytes()).unwrap_err();
+            assert!(
+                err.to_string().contains("mutually exclusive"),
+                "{conflicting}: {err}",
+            );
+        }
+    }
+
+    #[test]
+    fn missing_document_does_not_poison_the_cache() {
+        let cache = WrapperCache::new(100);
+        let h = AppDataHash([1; 32]);
+        let doc = r#"{"metadata": {"wrappers": [{"address": "0x0000000000000000000000000000000000000001", "data": "0x"}]}}"#;
+        assert!(!cache.has_wrappers(&h, None));
+        assert!(
+            cache.has_wrappers(&h, Some(doc)),
+            "cache returned false for a document that has wrappers"
+        );
     }
 }

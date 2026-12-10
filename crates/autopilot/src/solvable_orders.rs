@@ -2,7 +2,7 @@ use {
     crate::{
         boundary::{self, SolvableOrders},
         domain::{self, auction::Price},
-        fee_engine::FeeEngineFees,
+        fee_engine::{FeeEngineFees, warn_skipped_rules},
         infra::{self},
     },
     account_balances::{BalanceFetching, Query},
@@ -21,6 +21,7 @@ use {
             UnsupportedToken,
         },
     },
+    fee_engine::NativePrices,
     futures::FutureExt,
     model::{
         order::{Order, OrderUid},
@@ -29,7 +30,7 @@ use {
     },
     price_estimation::{native::to_normalized_price, native_price_cache::NativePriceUpdater},
     prometheus::{Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec},
-    shared::remaining_amounts,
+    shared::{fee_engine::auction_native_price, remaining_amounts},
     std::{
         collections::{BTreeMap, HashMap, HashSet},
         future::Future,
@@ -55,9 +56,7 @@ pub struct Metrics {
     /// Time spent on auction update individual stage.
     #[metric(
         labels("stage"),
-        buckets(
-            0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0
-        )
+        buckets(0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0)
     )]
     auction_update_stage_time: HistogramVec,
 
@@ -75,24 +74,6 @@ pub struct Metrics {
 impl Metrics {
     fn get() -> &'static Self {
         Metrics::instance(observe::metrics::get_storage_registry()).unwrap()
-    }
-
-    #[instrument(skip_all)]
-    fn track_filtered_orders(reason: OrderFilterReason, invalid_orders: &[OrderUid]) {
-        if invalid_orders.is_empty() {
-            return;
-        }
-
-        Metrics::get()
-            .auction_filtered_orders
-            .with_label_values(&[reason.as_str()])
-            .set(i64::try_from(invalid_orders.len()).unwrap_or(i64::MAX));
-
-        tracing::debug!(
-            %reason,
-            count = invalid_orders.len(),
-            orders = ?invalid_orders, "filtered orders"
-        );
     }
 
     #[instrument(skip_all)]
@@ -128,6 +109,8 @@ pub struct SolvableOrdersCache {
     settlement_contract: Address,
     disable_order_balance_filter: bool,
     wrapper_cache: app_data::WrapperCache,
+    /// Orders each filter reason removed in the previous update.
+    filtered_orders: std::sync::Mutex<HashMap<OrderFilterReason, HashSet<OrderUid>>>,
 }
 
 type Balances = HashMap<Query, U256>;
@@ -170,6 +153,7 @@ impl SolvableOrdersCache {
             settlement_contract,
             disable_order_balance_filter,
             wrapper_cache: app_data::WrapperCache::new(20_000),
+            filtered_orders: Default::default(),
         })
     }
 
@@ -194,7 +178,9 @@ impl SolvableOrdersCache {
         let _timer = observe::metrics::metrics()
             .on_auction_overhead_start("autopilot", "update_solvabe_orders");
 
-        let db_solvable_orders = self.get_solvable_orders().await?;
+        let db_solvable_orders = self
+            .timed_future("get_solvable_orders", self.get_solvable_orders())
+            .await?;
         tracing::trace!("fetched solvable orders from db");
 
         let orders: Vec<&Order> = db_solvable_orders
@@ -206,57 +192,65 @@ impl SolvableOrdersCache {
         let mut invalid_order_uids = HashMap::new();
         let mut filtered_order_events: Vec<(OrderUid, OrderFilterReason)> = Vec::new();
 
-        let balance_filter_exempt_orders: HashSet<_> = orders
-            .iter()
-            .filter(|order| {
-                self.wrapper_cache.has_wrappers(
-                    &order.data.app_data,
-                    order.metadata.full_app_data.as_deref(),
+        let balance_filter_exempt_orders: HashSet<_> =
+            self.timed("balance_filter_exemptions", || {
+                orders
+                    .iter()
+                    .filter(|order| {
+                        self.wrapper_cache.has_wrappers(
+                            &order.data.app_data,
+                            order.metadata.full_app_data.as_deref(),
+                        )
+                    })
+                    .map(|order| order.metadata.uid)
+                    .collect()
+            });
+
+        let (balances, orders, in_flight) = self
+            .timed_future("fetch_and_filter", async {
+                let queries = orders
+                    .iter()
+                    .map(|o| Query::from_order(o))
+                    .collect::<Vec<_>>();
+                tokio::join!(
+                    self.fetch_balances(queries),
+                    self.filter_invalid_orders(orders, &mut invalid_order_uids),
+                    self.timed_future("in_flight_orders", self.fetch_in_flight_orders(block)),
                 )
             })
-            .map(|order| order.metadata.uid)
-            .collect();
+            .await;
 
-        let (balances, orders, in_flight) = {
-            let queries = orders
-                .iter()
-                .map(|o| Query::from_order(o))
-                .collect::<Vec<_>>();
-            tokio::join!(
-                self.fetch_balances(queries),
-                self.filter_invalid_orders(orders, &mut invalid_order_uids),
-                self.fetch_in_flight_orders(block),
-            )
-        };
+        let orders = self.timed("order_filtering", || {
+            // Remove in-flight orders - already won a previous auction, being
+            // settled on-chain.
+            let (orders, removed) = filter_out_in_flight_orders(orders, &in_flight);
+            self.track_filtered_orders(InFlight, &removed);
+            filtered_order_events.extend(removed.into_iter().map(|uid| (uid, InFlight)));
+            // It's possible that some orders got marked as invalid due to
+            // missing balance or so, but the order is perfectly fine if it's
+            // in-flight
+            invalid_order_uids.retain(|uid, _| !in_flight.contains(uid));
 
-        // Remove in-flight orders - already won a previous auction, being
-        // settled on-chain.
-        let (orders, removed) = filter_out_in_flight_orders(orders, &in_flight);
-        Metrics::track_filtered_orders(InFlight, &removed);
-        filtered_order_events.extend(removed.into_iter().map(|uid| (uid, InFlight)));
-        // It's possible that some orders got marked as invalid due to missing
-        // balance or so, but the order is perfectly fine if it's
-        // in-flight
-        invalid_order_uids.retain(|uid, _| !in_flight.contains(uid));
+            if self.disable_order_balance_filter {
+                orders
+            } else {
+                let (orders, removed) = orders_with_balance(
+                    orders,
+                    &balances,
+                    self.settlement_contract,
+                    &balance_filter_exempt_orders,
+                );
+                self.track_filtered_orders(InsufficientBalance, &removed);
+                invalid_order_uids
+                    .extend(removed.into_iter().map(|uid| (uid, InsufficientBalance)));
 
-        let orders = if self.disable_order_balance_filter {
-            orders
-        } else {
-            let (orders, removed) = orders_with_balance(
-                orders,
-                &balances,
-                self.settlement_contract,
-                &balance_filter_exempt_orders,
-            );
-            Metrics::track_filtered_orders(InsufficientBalance, &removed);
-            invalid_order_uids.extend(removed.into_iter().map(|uid| (uid, InsufficientBalance)));
+                let (orders, removed) = filter_dust_orders(orders, &balances);
+                self.track_filtered_orders(DustOrder, &removed);
+                filtered_order_events.extend(removed.into_iter().map(|uid| (uid, DustOrder)));
 
-            let (orders, removed) = filter_dust_orders(orders, &balances);
-            Metrics::track_filtered_orders(DustOrder, &removed);
-            filtered_order_events.extend(removed.into_iter().map(|uid| (uid, DustOrder)));
-
-            orders
-        };
+                orders
+            }
+        });
 
         // create auction
         let (orders, removed, mut prices) = self
@@ -268,7 +262,9 @@ impl SolvableOrdersCache {
                     self.native_price_timeout,
                     self.penalty_cap_calculator
                         .as_ref()
-                        .map(|calculator| calculator.usd_reference_token()),
+                        .map(|calculator| calculator.usd_reference_token())
+                        .into_iter()
+                        .chain([self.protocol_fees.usd_reference_token().address]),
                 ),
             )
             .await;
@@ -283,14 +279,16 @@ impl SolvableOrdersCache {
         {
             calculator.set_usd_price(*price);
         }
-        Metrics::track_filtered_orders(MissingNativePrice, &removed);
+        self.track_filtered_orders(MissingNativePrice, &removed);
         filtered_order_events.extend(removed.into_iter().map(|uid| (uid, MissingNativePrice)));
 
         Metrics::track_orders_in_final_auction(&orders);
 
         if store_events {
-            self.store_events_by_reason(invalid_order_uids, OrderEventLabel::Invalid);
-            self.store_events_by_reason(filtered_order_events, OrderEventLabel::Filtered);
+            self.timed("store_events", || {
+                self.store_events_by_reason(invalid_order_uids, OrderEventLabel::Invalid);
+                self.store_events_by_reason(filtered_order_events, OrderEventLabel::Filtered);
+            });
         }
 
         // Exclude any owner that already has an order in-flight (i.e. won a
@@ -311,39 +309,59 @@ impl SolvableOrdersCache {
         // One time for the whole auction, so time-dependent fees are
         // consistent.
         let now = chrono::Utc::now();
-        let auction = domain::RawAuctionData {
-            block,
-            orders: tracing::info_span!("assemble_orders").in_scope(|| {
-                // TODO: evaluate the fees of the orders in parallel; the fee
-                // engine takes about 4 µs per order on one thread.
-                orders
-                    .into_iter()
-                    .map(|order| {
-                        let quote = db_solvable_orders
-                            .quotes
-                            .get(&order.metadata.uid.into())
-                            .map(|quote| quote.as_ref().clone());
-                        let penalty_cap_native = self
-                            .penalty_cap_calculator
-                            .as_ref()
-                            .map(|calculator| calculator.calculate(order, &prices));
-                        let protocol_fees =
-                            self.protocol_fees.auction_fees(order, quote.as_ref(), now);
-                        boundary::order::to_domain(order, protocol_fees, quote, penalty_cap_native)
-                    })
-                    .collect()
-            }),
-            prices: prices
-                .into_iter()
-                .map(|(key, value)| Price::try_new(value.into()).map(|price| (key.into(), price)))
-                .collect::<Result<_, _>>()?,
-            surplus_capturing_jit_order_owners,
+        let usd_reference_token = self.protocol_fees.usd_reference_token();
+        let usd_native_price = prices
+            .get(&usd_reference_token.address)
+            .map(|price| usd_reference_token.usd_native_price(price));
+        let assemble_order = |order: &Order| {
+            let quote = db_solvable_orders
+                .quotes
+                .get(&order.metadata.uid.into())
+                .map(|quote| quote.as_ref().clone());
+            let penalty_cap_native = self
+                .penalty_cap_calculator
+                .as_ref()
+                .map(|calculator| calculator.calculate(order, &prices));
+            let native_prices = NativePrices {
+                sell_token: prices.get(&order.data.sell_token).map(auction_native_price),
+                buy_token: prices.get(&order.data.buy_token).map(auction_native_price),
+                usd: usd_native_price,
+            };
+            let (protocol_fees, skipped) =
+                self.protocol_fees
+                    .auction_fees(order, quote.as_ref(), native_prices, now);
+            let order = boundary::order::to_domain(order, protocol_fees, quote, penalty_cap_native);
+            (order, skipped)
         };
+        let (orders, skipped): (Vec<_>, Vec<_>) =
+            tracing::info_span!("assemble_orders").in_scope(|| {
+                self.timed("assemble_orders", || {
+                    // TODO: evaluate the fees of the orders in parallel; the
+                    // fee engine takes about 4 µs per order on one thread.
+                    orders.into_iter().map(assemble_order).unzip()
+                })
+            });
+        warn_skipped_rules(skipped.into_iter().flatten());
+        self.timed_future("update_cache", async {
+            let auction = domain::RawAuctionData {
+                block,
+                orders,
+                prices: prices
+                    .into_iter()
+                    .map(|(key, value)| {
+                        Price::try_new(value.into()).map(|price| (key.into(), price))
+                    })
+                    .collect::<Result<_, _>>()?,
+                surplus_capturing_jit_order_owners,
+            };
 
-        *self.cache.lock().await = Some(Inner {
-            auction,
-            solvable_orders: db_solvable_orders,
-        });
+            *self.cache.lock().await = Some(Inner {
+                auction,
+                solvable_orders: db_solvable_orders,
+            });
+            anyhow::Ok(())
+        })
+        .await?;
 
         tracing::debug!(%block, "updated current auction cache");
         Metrics::get()
@@ -450,9 +468,9 @@ impl SolvableOrdersCache {
             .await;
         tracing::trace!("filtered invalid orders");
 
-        Metrics::track_filtered_orders(BannedUser, &banned_user_orders);
-        Metrics::track_filtered_orders(InvalidSignature, &presignature_pending_orders);
-        Metrics::track_filtered_orders(UnsupportedToken, &unsupported_token_orders);
+        self.track_filtered_orders(BannedUser, &banned_user_orders);
+        self.track_filtered_orders(InvalidSignature, &presignature_pending_orders);
+        self.track_filtered_orders(UnsupportedToken, &unsupported_token_orders);
         invalid_order_uids.extend(banned_user_orders.into_iter().map(|uid| (uid, BannedUser)));
         invalid_order_uids.extend(
             presignature_pending_orders
@@ -469,6 +487,30 @@ impl SolvableOrdersCache {
         orders
     }
 
+    /// Sets the gauge of orders filtered for `reason` and logs the orders that
+    /// entered or left `reason` since the previous update.
+    #[instrument(skip_all)]
+    fn track_filtered_orders(&self, reason: OrderFilterReason, orders: &[OrderUid]) {
+        let (entered, left) =
+            update_filtered_orders(&mut self.filtered_orders.lock().unwrap(), reason, orders);
+        if !entered.is_empty() || !left.is_empty() {
+            tracing::debug!(
+                %reason,
+                count = orders.len(),
+                entered_count = entered.len(),
+                left_count = left.len(),
+                ?entered,
+                ?left,
+                "filtered orders"
+            );
+        }
+
+        Metrics::get()
+            .auction_filtered_orders
+            .with_label_values(&[reason.as_str()])
+            .set(i64::try_from(orders.len()).unwrap_or(i64::MAX));
+    }
+
     pub fn track_auction_update(&self, result: &str) {
         Metrics::get()
             .auction_update
@@ -483,6 +525,15 @@ impl SolvableOrdersCache {
             .with_label_values(&[label])
             .start_timer();
         fut.await
+    }
+
+    /// Runs the closure and collects runtime metrics.
+    fn timed<T>(&self, label: &str, f: impl FnOnce() -> T) -> T {
+        let _timer = Metrics::get()
+            .auction_update_stage_time
+            .with_label_values(&[label])
+            .start_timer();
+        f()
     }
 
     fn store_events_by_reason(
@@ -503,6 +554,22 @@ impl SolvableOrdersCache {
             );
         }
     }
+}
+
+/// Stores `orders` as filtered for `reason` and returns the ones that entered
+/// and left `reason` since the previous call.
+fn update_filtered_orders(
+    filtered: &mut HashMap<OrderFilterReason, HashSet<OrderUid>>,
+    reason: OrderFilterReason,
+    orders: &[OrderUid],
+) -> (Vec<OrderUid>, Vec<OrderUid>) {
+    let previous = filtered
+        .insert(reason, orders.iter().copied().collect())
+        .unwrap_or_default();
+    let current = &filtered[&reason];
+    let entered = current.difference(&previous).copied().collect();
+    let left = previous.difference(current).copied().collect();
+    (entered, left)
 }
 
 /// Finds all orders whose owners, receivers or account that placed the order
@@ -673,7 +740,7 @@ async fn get_orders_with_native_prices<'a>(
     orders: Vec<&'a Order>,
     native_price_estimator: &NativePriceUpdater,
     timeout: Duration,
-    extra_token: Option<Address>,
+    extra_tokens: impl IntoIterator<Item = Address>,
 ) -> (
     Vec<&'a Order>,
     Vec<OrderUid>,
@@ -683,7 +750,7 @@ async fn get_orders_with_native_prices<'a>(
         .iter()
         .flat_map(|order| [order.data.sell_token, order.data.buy_token])
         .collect::<HashSet<_>>();
-    traded_tokens.extend(extra_token);
+    traded_tokens.extend(extra_tokens);
 
     let prices = get_native_prices(traded_tokens, native_price_estimator, timeout).await;
 
@@ -757,6 +824,25 @@ mod tests {
         },
         token_info::DenyListedTokens,
     };
+
+    #[test]
+    fn update_filtered_orders_reports_changes_per_reason() {
+        let uids = |bytes: &[u8]| -> Vec<OrderUid> {
+            bytes.iter().map(|byte| OrderUid([*byte; 56])).collect()
+        };
+        let mut filtered = HashMap::new();
+        let mut update = |reason: OrderFilterReason, bytes: &[u8]| {
+            update_filtered_orders(&mut filtered, reason, &uids(bytes))
+        };
+
+        assert_eq!(update(InsufficientBalance, &[1]), (uids(&[1]), vec![]));
+        assert_eq!(update(InsufficientBalance, &[1, 2]), (uids(&[2]), vec![]));
+        assert_eq!(update(InsufficientBalance, &[2]), (vec![], uids(&[1])));
+        assert_eq!(update(DustOrder, &[1]), (uids(&[1]), vec![]));
+        assert_eq!(update(InsufficientBalance, &[]), (vec![], uids(&[2])));
+        assert_eq!(update(InsufficientBalance, &[]), (vec![], vec![]));
+        assert_eq!(update(InsufficientBalance, &[2]), (uids(&[2]), vec![]));
+    }
 
     #[tokio::test]
     async fn get_orders_with_native_prices_with_timeout() {

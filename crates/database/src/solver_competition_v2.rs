@@ -135,10 +135,13 @@ pub async fn load_by_id(
         return Ok(None);
     };
 
+    // A solver can settle its solution more than once. Only the first
+    // settlement is reported, so that later ones can be told apart from it.
     const FETCH_SETTLEMENTS: &str = r#"
-        SELECT s.solution_uid, s.tx_hash
+        SELECT DISTINCT ON (s.solution_uid) s.solution_uid, s.tx_hash
         FROM settlements s
-        WHERE s.auction_id = $1 AND s.solution_uid IS NOT NULL AND s.solver IS NOT NULL;
+        WHERE s.auction_id = $1 AND s.solution_uid IS NOT NULL AND s.solver IS NOT NULL
+        ORDER BY s.solution_uid, s.block_number, s.log_index;
     "#;
     let settlements: Vec<Settlement> = sqlx::query_as(FETCH_SETTLEMENTS)
         .bind(id)
@@ -329,31 +332,47 @@ async fn save_jit_orders(
     auction_id: AuctionId,
     solutions: &[Solution],
 ) -> Result<(), sqlx::Error> {
+    let mut solution_uids = Vec::new();
+    let mut order_uids = Vec::new();
+    let mut sell_tokens = Vec::new();
+    let mut buy_tokens = Vec::new();
+    let mut limit_sells = Vec::new();
+    let mut limit_buys = Vec::new();
+    let mut sides = Vec::new();
     for solution in solutions {
         for order in &solution.orders {
-            // Order data is saved to `proposed_jit_orders` table only if the
-            // order is not already in the `orders` table.
-            const QUERY_JIT: &str = r#"
-                INSERT INTO proposed_jit_orders
-                (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
-                SELECT $1, $2, $3, $4, $5, $6, $7, $8
-                    WHERE NOT EXISTS (SELECT 1 FROM orders WHERE uid = $3)
-                ON CONFLICT (auction_id, solution_uid, order_uid) DO NOTHING
-            "#;
-
-            sqlx::query(QUERY_JIT)
-                .bind(auction_id)
-                .bind(solution.uid)
-                .bind(order.uid)
-                .bind(order.sell_token)
-                .bind(order.buy_token)
-                .bind(order.limit_sell.clone())
-                .bind(order.limit_buy.clone())
-                .bind(order.side)
-                .execute(ex.deref_mut())
-                .await?;
+            solution_uids.push(solution.uid);
+            order_uids.push(order.uid);
+            sell_tokens.push(order.sell_token);
+            buy_tokens.push(order.buy_token);
+            limit_sells.push(&order.limit_sell);
+            limit_buys.push(&order.limit_buy);
+            sides.push(order.side);
         }
     }
+
+    // Order data is saved to `proposed_jit_orders` table only if the
+    // order is not already in the `orders` table.
+    const QUERY: &str = r#"
+        INSERT INTO proposed_jit_orders
+        (auction_id, solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
+        SELECT $1, v.*
+        FROM UNNEST($2::bigint[], $3::bytea[], $4::bytea[], $5::bytea[], $6::numeric[], $7::numeric[], $8::OrderKind[])
+            AS v (solution_uid, order_uid, sell_token, buy_token, limit_sell, limit_buy, side)
+        WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.uid = v.order_uid)
+        ON CONFLICT (auction_id, solution_uid, order_uid) DO NOTHING
+    "#;
+    sqlx::query(QUERY)
+        .bind(auction_id)
+        .bind(solution_uids)
+        .bind(order_uids)
+        .bind(sell_tokens)
+        .bind(buy_tokens)
+        .bind(limit_sells)
+        .bind(limit_buys)
+        .bind(sides)
+        .execute(ex.deref_mut())
+        .await?;
     Ok(())
 }
 
@@ -571,6 +590,38 @@ mod tests {
         },
         sqlx::{Connection, Row},
     };
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_save_jit_orders_exceeding_bind_limit() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        // One more order than would fit into a single statement if each order
+        // bound its 8 values as separate parameters.
+        let num_orders = u16::MAX as usize / 8 + 1;
+        let solution = Solution {
+            orders: (0..num_orders as u64)
+                .map(|i| {
+                    let mut uid = [0u8; 56];
+                    uid[..8].copy_from_slice(&i.to_be_bytes());
+                    Order {
+                        uid: ByteArray(uid),
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        };
+        save_jit_orders(&mut db, 0, &[solution]).await.unwrap();
+
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proposed_jit_orders")
+            .fetch_one(db.deref_mut())
+            .await
+            .unwrap();
+        assert_eq!(stored, i64::try_from(num_orders).unwrap());
+    }
 
     #[tokio::test]
     #[ignore]
@@ -830,6 +881,38 @@ mod tests {
             tx_hash
         );
         assert_eq!(solver_competition.auction.id, 1);
+
+        // a later settlement of the same solution is not reported
+        let later_event = EventIndex {
+            block_number: block_number + 1,
+            log_index,
+        };
+        let later_settlement = Settlement {
+            solver: ByteArray([1u8; 20]),
+            transaction_hash: ByteArray([2u8; 32]),
+        };
+        events::insert_settlement(&mut db, &later_event, &later_settlement)
+            .await
+            .unwrap();
+        settlements::update_settlement_auction(
+            &mut db,
+            later_event.block_number,
+            log_index,
+            auction_id,
+        )
+        .await
+        .unwrap();
+        settlements::update_settlement_solver_and_gas(
+            &mut db,
+            later_event.block_number,
+            log_index,
+            ByteArray([1u8; 20]),
+            0,
+            BigDecimal::from(100_000),
+            BigDecimal::from(1_000_000_000),
+        )
+        .await
+        .unwrap();
 
         // proposed_solutions
         let solutions = vec![Solution {

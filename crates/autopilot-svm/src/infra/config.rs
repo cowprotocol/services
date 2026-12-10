@@ -51,8 +51,9 @@ pub struct Config {
     #[serde(default)]
     pub competition: Competition,
     /// Protocol fee policies by order class, the EVM autopilot's section.
-    /// Without it no order carries a policy. `max-partner-fee` is read but
-    /// unused: Solana orders carry no partner fee.
+    /// Without it no order carries a policy. `max-partner-fee` caps the
+    /// partner fees an order's app data asks for, and without it none is
+    /// charged.
     #[serde(default)]
     pub fee_policies: FeePoliciesConfig,
     /// Port the metrics and probes server binds to, on every interface.
@@ -73,6 +74,11 @@ pub struct Config {
     /// skipped, so a stalled indexer stops feeding stale orders to solvers.
     #[serde(default = "default_max_indexer_lag_slots")]
     pub max_indexer_lag_slots: u64,
+    /// How long an order created on chain may wait for the orderbook to
+    /// decide its quote before a cut takes it without one. Zero holds no
+    /// order, which suits an orderbook that does not quote such orders.
+    #[serde(with = "humantime_serde", default)]
+    pub quote_link_grace_period: Duration,
     /// Take a leader lock in the database, so several instances can run and
     /// only the one holding it cuts auctions.
     #[serde(default)]
@@ -91,6 +97,9 @@ pub struct Config {
     /// Periodic deletion of expired quotes and old order events.
     #[serde(default)]
     pub db_cleanup: DbCleanup,
+    /// Accounts whose orders stay out of every auction.
+    #[serde(default)]
+    pub banned_users: banned_users::Config<Pubkey>,
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -335,6 +344,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn banned_users_addresses_are_base58() {
+        let config: banned_users::Config<Pubkey> =
+            toml::from_str(r#"addresses = ["9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"]"#)
+                .unwrap();
+        assert_eq!(
+            config.addresses,
+            [Pubkey::from_str_const(
+                "9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"
+            )]
+        );
+    }
+
+    #[test]
     fn contracts_default_to_the_interface_program_id() {
         let contracts: Contracts = toml::de::from_str(
             "wrapped-native-mint = \"So11111111111111111111111111111111111111112\"",
@@ -360,11 +382,16 @@ mod tests {
         assert_eq!(config.competition.solve_deadline, Duration::from_secs(6));
         assert_eq!(config.competition.submission_deadline_slots.get(), 25);
         assert_eq!(config.fee_policies.policies.len(), 1);
+        assert_eq!(
+            config.fee_policies.max_partner_fee.map(|cap| cap.get()),
+            Some(0.01)
+        );
         assert!(config.fee_policies.upcoming_policies.policies.is_empty());
         assert_eq!(config.api_address, "0.0.0.0:12088".parse().unwrap());
         assert_eq!(config.max_auction_age, Duration::from_secs(5 * 60));
         assert_eq!(config.min_auction_interval, Duration::from_secs(2));
         assert_eq!(config.max_indexer_lag_slots, 150);
+        assert_eq!(config.quote_link_grace_period, Duration::from_secs(10));
         assert!(config.enable_leader_lock);
         assert_eq!(config.db_cleanup.cleanup_interval, Duration::from_hours(24));
         assert_eq!(
@@ -399,6 +426,16 @@ mod tests {
         assert_eq!(config.drivers.len(), 1);
         assert_eq!(config.drivers[0].name, "baseline");
         assert_eq!(config.logging.filter, "info,autopilot_svm=debug");
+    }
+
+    /// A config without the key holds no order for its quote.
+    #[test]
+    fn quote_link_grace_period_defaults_to_zero() {
+        let example = std::fs::read_to_string("example.toml").unwrap();
+        let without = example.replace("quote-link-grace-period = \"10s\"\n", "");
+        assert_ne!(without, example);
+        let config: Config = toml::de::from_str(&without).unwrap();
+        assert_eq!(config.quote_link_grace_period, Duration::ZERO);
     }
 
     #[test]

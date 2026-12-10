@@ -21,9 +21,10 @@ test = false
 
 [dependencies]
 anyhow = { workspace = true }
-app-data = { workspace = true }
+app-data = { workspace = true, features = ["solana"] }
 async-trait = { workspace = true }
 axum = { workspace = true }
+banned-users = { workspace = true, features = ["solana"] }
 base64 = { workspace = true }
 bigdecimal = { workspace = true }
 bincode = { workspace = true }
@@ -38,6 +39,7 @@ cow-solana-rpc = { workspace = true }
 database = { workspace = true }
 futures = { workspace = true }
 humantime-serde = { workspace = true }
+leader-lock = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
 observe = { workspace = true }
 prometheus = { workspace = true }

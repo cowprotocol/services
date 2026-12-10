@@ -25,6 +25,7 @@ use {
     alloy::primitives::B256,
     anyhow::{Context, Result},
     chrono::{DateTime, Utc},
+    configs::canonical_batch::CanonicalBatchInterval,
     database::order_events::OrderEventLabel,
     eth_domain_types::Address,
     ethrpc::block_stream::{BlockInfo, CurrentBlockWatcher},
@@ -59,6 +60,8 @@ pub struct Config {
     pub max_solutions_per_solver: NonZeroUsize,
     pub enable_leader_lock: bool,
     pub auction_delta_checkpoint_interval: Duration,
+    /// `None` when canonical batches are off.
+    pub canonical_batch_interval: Option<CanonicalBatchInterval>,
 }
 
 impl From<configs::autopilot::run_loop::RunLoopConfig> for Config {
@@ -72,6 +75,7 @@ impl From<configs::autopilot::run_loop::RunLoopConfig> for Config {
             max_solutions_per_solver: value.max_solutions_per_solver,
             enable_leader_lock: value.enable_leader_lock,
             auction_delta_checkpoint_interval: value.auction_delta_checkpoint_interval,
+            canonical_batch_interval: value.canonical_batch_interval,
             sync_solve_deadline_to_blockchain: value.sync_solve_deadline_to_blockchain.map(|cfg| {
                 SlotConfig {
                     slot_length: cfg.slot_length,
@@ -364,6 +368,10 @@ impl RunLoop {
                 .await;
         }
 
+        if is_leader {
+            self.schedule_wait_for_cow_orders().await;
+        }
+
         match self
             .solvable_orders_cache
             .update(auction_block.number, is_leader)
@@ -377,6 +385,42 @@ impl RunLoop {
                 self.solvable_orders_cache.track_auction_update("failure");
                 tracing::warn!(?err, "failed to update auction");
             }
+        }
+    }
+
+    /// Sets `valid_from` of the wait-for-CoW orders this instance sees for the
+    /// first time: to the next canonical batch, or to now when canonical
+    /// batches are off.
+    ///
+    /// It runs right before the solvable orders are read, on the same clock.
+    /// So an order seen before a batch time is in the first auction built
+    /// after it, together with every other order waiting for that batch, and
+    /// an order first seen after the batch was built waits for the next one.
+    async fn schedule_wait_for_cow_orders(&self) {
+        let now = model::time::now_in_epoch_seconds();
+        let (valid_from, schedule) = match self.config.canonical_batch_interval {
+            Some(interval) => (interval.next_batch(now), "canonical_batch"),
+            None => (now, "immediate"),
+        };
+        match self
+            .persistence
+            .set_valid_from_of_pending_wait_for_cow_orders(valid_from)
+            .await
+        {
+            Ok(0) => {}
+            Ok(orders) => {
+                tracing::info!(
+                    orders,
+                    valid_from,
+                    schedule,
+                    "scheduled wait-for-CoW orders"
+                );
+                Metrics::get()
+                    .wait_for_cow_orders_scheduled
+                    .with_label_values(&[schedule])
+                    .inc_by(orders);
+            }
+            Err(err) => tracing::warn!(?err, "failed to schedule wait-for-CoW orders"),
         }
     }
 
@@ -651,7 +695,7 @@ impl RunLoop {
             async {
                 let request = solve::Request::new(auction, &trusted_tokens, deadline).await;
                 let compress = full_body_needs_compression(self.extensions());
-                solve::EncodedRequests::new(request, compress).await
+                solve::EncodedRequests::new(request, compress)
             },
             async {
                 self.build_delta_request(auction, &trusted_tokens, deadline)
@@ -683,8 +727,10 @@ impl RunLoop {
             } else {
                 &request
             };
-            let solve_request = requests.for_driver(driver.extensions.compression);
-            self.solve(driver, solve_request)
+            async move {
+                let solve_request = requests.for_driver(driver.extensions.compression).await;
+                self.solve(driver, solve_request).await
+            }
         }))
         .await
         .into_iter()
@@ -742,7 +788,7 @@ impl RunLoop {
             .advance(Instant::now(), auction)?;
         let request = solve::Request::new_delta(&previous, auction, trusted_tokens, deadline).await;
         let compress = delta_body_needs_compression(self.extensions());
-        Some(solve::EncodedRequests::new(request, compress).await)
+        Some(solve::EncodedRequests::new(request, compress))
     }
 
     /// Sends a `/solve` request to the driver and manages all error cases and
@@ -782,46 +828,46 @@ impl RunLoop {
         driver: Arc<infra::Driver>,
         request: solve::Request,
     ) -> Result<Vec<competition::Solution>, SolveError> {
-        let (can_participate, response) = {
-            let driver = driver.clone();
-            let eth = self.eth.clone();
-            let timeout = request.time_until_deadline();
-            let mut handle = tokio::task::spawn(
-                async move {
-                    let fetch_response = driver.solve(request);
-                    let check_allowed = eth
-                        .contracts()
-                        .authenticator()
-                        .isSolver(driver.submission_address);
-                    tokio::join!(check_allowed.call(), fetch_response)
+        let eth = self.eth.clone();
+        let timeout = request.time_until_deadline();
+        let driver_ = driver.clone();
+        let fetch_response =
+            async move { driver_.solve(request).await.map_err(SolveError::Failure) };
+        let check_allowed = async move {
+            let allowed = eth
+                .contracts()
+                .authenticator()
+                .isSolver(driver.submission_address)
+                .call()
+                .await;
+            match allowed {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(SolveError::SolverDenyListed),
+                Err(err) => {
+                    tracing::error!(
+                        ?err,
+                        driver = %driver.name,
+                        ?driver.submission_address,
+                        "solver participation check failed"
+                    );
+                    Err(SolveError::SolverDenyListed)
                 }
-                .in_current_span(),
-            );
-            tokio::time::timeout(timeout, &mut handle)
-                .await
-                .map_err(|_| {
-                    // Abort the background task to prevent memory leaks
-                    handle.abort();
-                    SolveError::Timeout
-                })?
-                .context("could not finish the task")
-                .map_err(SolveError::Failure)?
-        };
-
-        let response = match (can_participate, response) {
-            (Ok(true), Ok(response)) => response,
-            (Ok(false), _) => return Err(SolveError::SolverDenyListed),
-            (Err(err), _) => {
-                tracing::error!(
-                    ?err,
-                    driver = %driver.name,
-                    ?driver.submission_address,
-                    "solver participation check failed"
-                );
-                return Err(SolveError::SolverDenyListed);
             }
-            (_, Err(err)) => return Err(SolveError::Failure(err)),
         };
+        // Whichever fails first drops the other, so a deny-listed solver can't
+        // hold up the auction.
+        let mut handle = tokio::task::spawn(
+            futures::future::try_join(check_allowed, fetch_response).in_current_span(),
+        );
+        let ((), response) = tokio::time::timeout(timeout, &mut handle)
+            .await
+            .map_err(|_| {
+                // Abort the background task to prevent memory leaks
+                handle.abort();
+                SolveError::Timeout
+            })?
+            .context("could not finish the task")
+            .map_err(SolveError::Failure)??;
 
         if response.solutions.is_empty() {
             return Err(SolveError::NoSolutions);
@@ -1025,6 +1071,12 @@ struct Metrics {
         )
     )]
     solve_request_body_size: prometheus::HistogramVec,
+
+    /// Tracks the wait-for-CoW orders that got their `valid_from`. The
+    /// `schedule` label is `canonical_batch` when they wait for the next
+    /// canonical batch, and `immediate` when canonical batches are off.
+    #[metric(labels("schedule"))]
+    wait_for_cow_orders_scheduled: prometheus::IntCounterVec,
 }
 
 impl Metrics {
@@ -1168,14 +1220,19 @@ impl Metrics {
         });
     }
 
-    fn solve_request_body_sizes(kind: &str, requests: &solve::EncodedRequests) {
+    fn solve_request_body_sizes(kind: &'static str, requests: &solve::EncodedRequests) {
         let metric = &Self::get().solve_request_body_size;
         metric
             .with_label_values(&[kind, "uncompressed"])
             .observe(requests.body_size() as f64);
-        if let Some(size) = requests.compressed_body_size() {
-            metric.with_label_values(&[kind, "br"]).observe(size as f64);
-        }
+        // The compressed copy is built in the background, thus a task waits
+        // for its size.
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            if let Some(size) = requests.compressed_body_size().await {
+                metric.with_label_values(&[kind, "br"]).observe(size as f64);
+            }
+        });
     }
 }
 

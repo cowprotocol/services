@@ -1,4 +1,4 @@
-use {serde::Deserialize, std::time::Duration, url::Url};
+use {observe::redact::PartiallyRedactedUrl, serde::Deserialize, std::time::Duration};
 
 const fn default_eip1271_onchain_quote_validity() -> Duration {
     Duration::from_mins(10)
@@ -19,7 +19,7 @@ const fn default_fast_path_quote_validity() -> Duration {
 #[serde(rename_all = "kebab-case")]
 pub struct ExternalSolver {
     pub name: String,
-    pub url: Url,
+    pub url: PartiallyRedactedUrl,
 }
 
 /// Configuration for the order quoting / creation process.

@@ -15,7 +15,7 @@ use solana_sdk::{account::Account, rent::Rent};
 pub use {
     account::account_orders,
     app_data::{get_app_data, put_app_data, put_app_data_by_hash},
-    create_order::{create_order, initialize_metrics},
+    create_order::{create_order, initialize_metrics, quote_on_chain_orders},
     healthz::healthz,
     order::order,
     quote::quote,
@@ -60,7 +60,13 @@ mod tests {
     #[test]
     fn native_payouts_leave_wallets_rent_exempt() {
         let floor = Rent::default().minimum_balance(0);
-        let funded = |lamports, len| Some(Account::new(lamports, len, &Pubkey::default()));
+        let funded = |lamports, len| {
+            Some(Account::new_with_data(
+                lamports,
+                vec![0; len],
+                &Pubkey::default(),
+            ))
+        };
         for (wallet, buy_amount, partially_fillable, receivable) in [
             (None, floor, false, true),
             (None, floor - 1, false, false),

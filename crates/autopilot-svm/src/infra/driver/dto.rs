@@ -86,10 +86,18 @@ pub struct Order {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub sell_balance: Option<u64>,
-    /// The protocol fee policies the driver takes from the order's fills,
-    /// in order. An empty list is omitted.
+    /// The protocol fees the driver takes from the order's fills, in order.
+    /// An empty list is omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protocol_fees: Vec<FeePolicy>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    #[default]
+    Protocol,
+    Partner,
 }
 
 /// A protocol fee policy, in the EVM driver's wire shape.
@@ -97,15 +105,26 @@ pub struct Order {
 #[serde(rename_all = "camelCase")]
 pub enum FeePolicy {
     #[serde(rename_all = "camelCase")]
-    Surplus { factor: f64, max_volume_factor: f64 },
+    Surplus {
+        factor: f64,
+        max_volume_factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
     #[serde(rename_all = "camelCase")]
     PriceImprovement {
         factor: f64,
         max_volume_factor: f64,
         quote: Quote,
+        #[serde(default)]
+        origin: Origin,
     },
     #[serde(rename_all = "camelCase")]
-    Volume { factor: f64 },
+    Volume {
+        factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
 }
 
 /// The quote a price improvement policy measures the fill against.
@@ -123,15 +142,20 @@ pub struct Quote {
     pub solver: Pubkey,
 }
 
-impl From<&fee::FeePolicy> for FeePolicy {
-    fn from(policy: &fee::FeePolicy) -> Self {
-        match *policy {
+impl From<&fee::PolicyWithOrigin> for FeePolicy {
+    fn from(policy: &fee::PolicyWithOrigin) -> Self {
+        let origin = match policy.origin {
+            fee::Origin::Protocol => Origin::Protocol,
+            fee::Origin::Partner => Origin::Partner,
+        };
+        match policy.policy {
             fee::FeePolicy::Surplus {
                 factor,
                 max_volume_factor,
             } => Self::Surplus {
                 factor,
                 max_volume_factor,
+                origin,
             },
             fee::FeePolicy::PriceImprovement {
                 factor,
@@ -146,8 +170,9 @@ impl From<&fee::FeePolicy> for FeePolicy {
                     fee: quote.fee,
                     solver: quote.solver,
                 },
+                origin,
             },
-            fee::FeePolicy::Volume { factor } => Self::Volume { factor },
+            fee::FeePolicy::Volume { factor } => Self::Volume { factor, origin },
         }
     }
 }
@@ -279,6 +304,7 @@ mod tests {
             sell_balance: Some(500),
             quote: None,
             protocol_fees: Vec::new(),
+            protocol_app_data: Default::default(),
         }
     }
 
@@ -358,27 +384,38 @@ mod tests {
             serde_json::from_value::<SolveRequest>(json).unwrap(),
             received
         );
-        // One with policies sends them externally tagged, amounts as decimal
-        // strings, the quote's solver as base58.
+        // One with policies sends them externally tagged with their origin,
+        // amounts as decimal strings, the quote's solver as base58.
         let charged = SolveRequest {
             orders: vec![Order::from(&auction::Order {
-                protocol_fees: vec![
-                    fee::FeePolicy::Surplus {
-                        factor: 0.5,
-                        max_volume_factor: 0.01,
-                    },
-                    fee::FeePolicy::PriceImprovement {
-                        factor: 0.5,
-                        max_volume_factor: 0.01,
-                        quote: fee::Quote {
-                            sell_amount: 1_000,
-                            buy_amount: 2_000,
-                            fee: 0,
-                            solver: Pubkey([0x22; 32]),
+                protocol_fees: [
+                    (
+                        fee::FeePolicy::Surplus {
+                            factor: 0.5,
+                            max_volume_factor: 0.01,
                         },
-                    },
-                    fee::FeePolicy::Volume { factor: 0.001 },
-                ],
+                        fee::Origin::Protocol,
+                    ),
+                    (
+                        fee::FeePolicy::PriceImprovement {
+                            factor: 0.5,
+                            max_volume_factor: 0.01,
+                            quote: fee::Quote {
+                                sell_amount: 1_000,
+                                buy_amount: 2_000,
+                                fee: 0,
+                                solver: Pubkey([0x22; 32]),
+                            },
+                        },
+                        fee::Origin::Protocol,
+                    ),
+                    (
+                        fee::FeePolicy::Volume { factor: 0.001 },
+                        fee::Origin::Partner,
+                    ),
+                ]
+                .map(|(policy, origin)| fee::PolicyWithOrigin { policy, origin })
+                .to_vec(),
                 ..order()
             })],
             ..received
@@ -387,7 +424,7 @@ mod tests {
         assert_eq!(
             json["orders"][0]["protocolFees"],
             serde_json::json!([
-                {"surplus": {"factor": 0.5, "maxVolumeFactor": 0.01}},
+                {"surplus": {"factor": 0.5, "maxVolumeFactor": 0.01, "origin": "protocol"}},
                 {"priceImprovement": {
                     "factor": 0.5,
                     "maxVolumeFactor": 0.01,
@@ -397,8 +434,9 @@ mod tests {
                         "fee": "0",
                         "solver": "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3",
                     },
+                    "origin": "protocol",
                 }},
-                {"volume": {"factor": 0.001}},
+                {"volume": {"factor": 0.001, "origin": "partner"}},
             ])
         );
         assert_eq!(

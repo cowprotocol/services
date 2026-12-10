@@ -1,6 +1,5 @@
 use {
     crate::{
-        banned_users::BannedUsersConfig,
         database::DatabasePoolConfig,
         fee_engine::FeeEngineConfig,
         fee_factor::FeeFactor,
@@ -81,14 +80,12 @@ pub struct Configuration {
     /// Configuration for the banned users mechanism,
     /// such as their addresses and the size of the banned user's cache.
     #[serde(default)]
-    pub banned_users: BannedUsersConfig,
+    pub banned_users: banned_users::Config<Address>,
 
     /// Configuration for the IPFS gateway, supports token authentication.
     pub ipfs: Option<IpfsConfig>,
 
-    /// Protocol fee rules and the partner fee cap. Absent, no quote or
-    /// fast-path order pays a volume fee.
-    #[serde(default)]
+    /// Protocol fee rules, the partner fee cap and the USD reference token.
     pub fee_engine: FeeEngineConfig,
 
     /// Maximum allowed size (in bytes) for order app-data.
@@ -221,7 +218,7 @@ pub mod test_util {
                 order_validation: Default::default(),
                 banned_users: Default::default(),
                 ipfs: Default::default(),
-                fee_engine: Default::default(),
+                fee_engine: super::FeeEngineConfig::test_default(),
                 app_data_size_limit: default_app_data_size_limit(),
                 app_data_cache_max_bytes: default_app_data_cache_max_bytes(),
                 active_order_competition_threshold: default_active_order_competition_threshold(),
@@ -287,6 +284,9 @@ mod tests {
         [order-quoting]
         price-estimation-drivers = []
 
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
         [fee-engine.partner-fees]
         max-volume-bps = 500
 
@@ -299,6 +299,10 @@ mod tests {
         let config: Configuration = toml::from_str(toml).unwrap();
 
         let fee_engine = config.fee_engine;
+        assert_eq!(
+            fee_engine.usd_reference_token,
+            alloy_primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+        );
         assert_eq!(fee_engine.rules.unwrap().as_array().unwrap().len(), 1);
         assert_eq!(
             fee_engine.partner_fees.unwrap()["max-volume-bps"].as_integer(),
@@ -346,6 +350,9 @@ mod tests {
 
         [order-quoting]
         price-estimation-drivers = []
+
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
         "#;
         let config: Configuration = toml::from_str(toml).unwrap();
 
@@ -385,6 +392,7 @@ mod tests {
                 max_limit_orders_per_user: 5,
                 max_gas_per_order: 6_000_000,
                 same_tokens_policy: SameTokensPolicy::AllowSell,
+                canonical_batch_interval: None,
             },
             ipfs: Some(IpfsConfig {
                 gateway: "https://gateway.pinata.cloud/ipfs/".parse().unwrap(),
@@ -393,7 +401,7 @@ mod tests {
             app_data_size_limit: 4096,
             app_data_cache_max_bytes: 1_048_576,
             active_order_competition_threshold: 10,
-            fee_engine: Default::default(),
+            fee_engine: FeeEngineConfig::test_default(),
             unsupported_tokens: vec![
                 "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
                     .parse()

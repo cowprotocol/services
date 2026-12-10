@@ -6,12 +6,19 @@ use {
     configs::autopilot::solver::{Account, Solver},
     eth_domain_types as eth,
     itertools::Itertools,
-    observe::tracing::{distributed::headers::tracing_headers, lazy::Lazy},
+    observe::{
+        redact::PartiallyRedactedUrl,
+        request_id::REQUEST_ID,
+        tracing::{
+            distributed::headers::{Destination, tracing_headers},
+            lazy::Lazy,
+        },
+    },
     reqwest::{Client, RequestBuilder, StatusCode},
     std::{borrow::Cow, collections::HashSet, time::Duration},
     thiserror::Error,
     tracing::instrument,
-    url::{Origin, Url},
+    url::Origin,
 };
 
 pub mod dto;
@@ -21,7 +28,7 @@ const RESPONSE_TIME_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Driver {
     pub name: String,
-    pub url: Url,
+    pub url: PartiallyRedactedUrl,
     pub submission_address: eth::Address,
     pub extensions: SupportedExtensions,
     /// Whether to log how long `/solve` bodies take to upload. Off when another
@@ -33,8 +40,13 @@ pub struct Driver {
 }
 
 /// Origins that more than one of the URLs point at.
-pub fn shared_origins<'a>(urls: impl IntoIterator<Item = &'a Url>) -> HashSet<Origin> {
-    urls.into_iter().map(Url::origin).duplicates().collect()
+pub fn shared_origins<'a>(
+    urls: impl IntoIterator<Item = &'a PartiallyRedactedUrl>,
+) -> HashSet<Origin> {
+    urls.into_iter()
+        .map(|url| url.origin())
+        .duplicates()
+        .collect()
 }
 
 /// Optional `/solve` request features a driver opted into.
@@ -67,7 +79,7 @@ pub enum Error {
 impl Driver {
     #[instrument(skip_all)]
     pub async fn try_new(
-        url: Url,
+        url: PartiallyRedactedUrl,
         name: String,
         submission_account: Account,
         extensions: SupportedExtensions,
@@ -157,8 +169,8 @@ impl Driver {
             .post(url)
             .json(request)
             .timeout(timeout)
-            .header("X-REQUEST-ID", auction_id.to_string())
-            .headers(tracing_headers())
+            .headers(tracing_headers(Destination::External))
+            .header(REQUEST_ID.header, auction_id.to_string())
             .send()
             .await
             .context("send")?;
@@ -190,12 +202,11 @@ impl Driver {
             "solver request",
         );
 
-        let request = self.client.post(url.clone()).headers(tracing_headers());
-        let mut request = payload.inject(request);
-
-        if let Some(request_id) = observe::tracing::distributed::request_id::from_current_span() {
-            request = request.header("X-REQUEST-ID", request_id);
-        }
+        let request = self
+            .client
+            .post(url)
+            .headers(tracing_headers(Destination::External));
+        let request = payload.inject(request);
 
         let mut response = request.send().await.context("send")?;
         let status = response.status().as_u16();
@@ -204,7 +215,7 @@ impl Driver {
             .context("body")?;
         let text = String::from_utf8_lossy(&body);
         tracing::trace!(%status, body=%text, "solver response");
-        let context = || format!("url {url}, body {text:?}");
+        let context = || format!("driver {}, path /{path}, body {text:?}", self.name);
         if status != StatusCode::OK.as_u16() {
             return Err(anyhow!("bad status {status}, {}", context()));
         }
@@ -285,7 +296,7 @@ mod tests {
             "http://driver:8080/solver",
             "https://user:password@solver.example.com/",
         ]
-        .map(|url| Url::parse(url).unwrap());
+        .map(|url| url.parse::<PartiallyRedactedUrl>().unwrap());
 
         assert_eq!(shared_origins(&urls), HashSet::from([urls[0].origin()]));
     }
@@ -294,7 +305,7 @@ mod tests {
     type Received = Arc<Mutex<Option<(Option<String>, Bytes)>>>;
 
     /// Serves `/solve` on a local port, recording the request it receives.
-    async fn mock_driver() -> (Url, Received) {
+    async fn mock_driver() -> (PartiallyRedactedUrl, Received) {
         let received = Received::default();
         let app = axum::Router::new().route(
             "/solve",
@@ -326,7 +337,7 @@ mod tests {
             surplus_capturing_jit_order_owners: vec![],
         };
         let plain = solve::Request::new(&auction, &HashSet::new(), chrono::Utc::now()).await;
-        solve::EncodedRequests::new(plain, true).await
+        solve::EncodedRequests::new(plain, true)
     }
 
     /// Sends a `/solve` request to a driver that does or doesn't accept
@@ -348,7 +359,8 @@ mod tests {
 
         let request = solve_requests()
             .await
-            .for_driver(driver.extensions.compression);
+            .for_driver(driver.extensions.compression)
+            .await;
         driver.solve(request).await.unwrap();
         received.lock().unwrap().take().unwrap()
     }

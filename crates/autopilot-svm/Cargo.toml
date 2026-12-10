@@ -15,8 +15,10 @@ test = false
 
 [dependencies]
 anyhow = { workspace = true }
+app-data = { workspace = true, features = ["solana"] }
 async-trait = { workspace = true }
 axum = { workspace = true }
+banned-users = { workspace = true, features = ["solana"] }
 bigdecimal = { workspace = true }
 chain-types = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
@@ -27,6 +29,7 @@ cow-settlement-interface = { workspace = true }
 cow-solana-rpc = { workspace = true }
 cow-solana-signer = { workspace = true }
 database = { workspace = true }
+fee-engine = { workspace = true }
 futures = { workspace = true }
 humantime-serde = { workspace = true }
 leader-lock = { workspace = true }

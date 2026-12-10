@@ -95,27 +95,7 @@ struct Config {
 
     /// Settings for the Ethereum RPC client.
     #[serde(default)]
-    ethrpc: EthRpcConfig,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-struct EthRpcConfig {
-    /// Maximum time for one HTTP request to the node. A batch is one request.
-    #[serde(with = "humantime_serde", default = "default_ethrpc_timeout")]
-    timeout: Duration,
-}
-
-impl Default for EthRpcConfig {
-    fn default() -> Self {
-        Self {
-            timeout: default_ethrpc_timeout(),
-        }
-    }
-}
-
-fn default_ethrpc_timeout() -> Duration {
-    ethrpc::DEFAULT_TIMEOUT
+    ethrpc: configs::shared::EthRpcConfig,
 }
 
 #[serde_as]
@@ -170,12 +150,12 @@ struct SubmissionConfig {
 impl SubmissionConfig {
     /// One receiver for each URL, named after the URL host.
     fn to_domain(&self) -> infra::config::Receiver {
-        let mempool = |name, url, revert_protection| infra::mempool::Config {
+        let mempool = |name, url: Url, revert_protection| infra::mempool::Config {
             target_confirm_time: self.target_confirm_time,
             retry_interval: self.retry_interval,
             nonce_block_number: self.nonce_block_number.map(Into::into),
             name,
-            url,
+            url: observe::redact::PartiallyRedactedUrl(url),
             revert_protection,
         };
         match &self.receiver {
@@ -1208,19 +1188,6 @@ mod tests {
         assert_eq!(config.refresh_cooldown, Duration::from_millis(500));
         assert_eq!(config.max_recent_block_age, 10);
         assert_eq!(config.max_auto_updated_pairs.get(), 2000);
-    }
-
-    #[test]
-    fn ethrpc_config() {
-        for config in [
-            EthRpcConfig::default(),
-            toml::from_str::<EthRpcConfig>("").unwrap(),
-        ] {
-            assert_eq!(config.timeout, Duration::from_secs(10));
-        }
-
-        let config: EthRpcConfig = toml::from_str(r#"timeout = "5s""#).unwrap();
-        assert_eq!(config.timeout, Duration::from_secs(5));
     }
 
     #[test]

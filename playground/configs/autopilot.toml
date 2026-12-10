@@ -37,3 +37,7 @@ estimators = [[{ type = "Driver", name = "baseline", url = "http://driver/baseli
 
 [native-price-estimation.cache]
 max-age = "20m"
+
+# The playground forks mainnet: USDC gives the price of USD.
+[fee-engine]
+usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"

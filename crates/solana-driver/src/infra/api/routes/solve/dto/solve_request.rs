@@ -121,20 +121,40 @@ pub struct Order {
     protocol_fees: Vec<FeePolicy>,
 }
 
+/// Who benefits from a protocol fee, in the EVM driver's wire shape.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    #[default]
+    Protocol,
+    Partner,
+}
+
 /// A protocol fee policy, in the EVM driver's wire shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FeePolicy {
     #[serde(rename_all = "camelCase")]
-    Surplus { factor: f64, max_volume_factor: f64 },
+    Surplus {
+        factor: f64,
+        max_volume_factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
     #[serde(rename_all = "camelCase")]
     PriceImprovement {
         factor: f64,
         max_volume_factor: f64,
         quote: Quote,
+        #[serde(default)]
+        origin: Origin,
     },
     #[serde(rename_all = "camelCase")]
-    Volume { factor: f64 },
+    Volume {
+        factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
 }
 
 /// The best quote the order got, which a price improvement policy measures
@@ -155,7 +175,8 @@ pub struct Quote {
 
 impl FeePolicy {
     /// The domain policy, refused when a factor lies outside `[0, 1)`: a
-    /// fee at or past the whole fill, or a negative one, is no fee.
+    /// fee at or past the whole fill, or a negative one, is no fee. The
+    /// origin is dropped: protocol and partner fees take the same math.
     fn into_domain(self) -> Result<protocol_fee::FeePolicy, Error> {
         let factor = |factor: f64| {
             (0.0..1.0)
@@ -167,6 +188,7 @@ impl FeePolicy {
             Self::Surplus {
                 factor: surplus,
                 max_volume_factor,
+                ..
             } => protocol_fee::FeePolicy::Surplus {
                 factor: factor(surplus)?,
                 max_volume_factor: factor(max_volume_factor)?,
@@ -175,6 +197,7 @@ impl FeePolicy {
                 factor: improvement,
                 max_volume_factor,
                 quote,
+                ..
             } => protocol_fee::FeePolicy::PriceImprovement {
                 factor: factor(improvement)?,
                 max_volume_factor: factor(max_volume_factor)?,
@@ -185,7 +208,7 @@ impl FeePolicy {
                     solver: chain_types::solana::Pubkey(quote.solver.to_bytes()),
                 },
             },
-            Self::Volume { factor: volume } => protocol_fee::FeePolicy::Volume {
+            Self::Volume { factor: volume, .. } => protocol_fee::FeePolicy::Volume {
                 factor: factor(volume)?,
             },
         })
@@ -353,6 +376,24 @@ mod tests {
                     },
                 },
                 protocol_fee::FeePolicy::Volume { factor: 0.001 },
+            ]
+        );
+    }
+
+    #[test]
+    fn fee_origin_is_read_per_policy() {
+        let request = request_with_policies(serde_json::json!([
+            {"volume": {"factor": 0.001}},
+            {"volume": {"factor": 0.002, "origin": "protocol"}},
+            {"volume": {"factor": 0.003, "origin": "partner"}},
+        ]));
+        let auction = request.into_domain().unwrap();
+        assert_eq!(
+            auction.fee_policies[&OrderUid([0x11; 32])],
+            vec![
+                protocol_fee::FeePolicy::Volume { factor: 0.001 },
+                protocol_fee::FeePolicy::Volume { factor: 0.002 },
+                protocol_fee::FeePolicy::Volume { factor: 0.003 },
             ]
         );
     }

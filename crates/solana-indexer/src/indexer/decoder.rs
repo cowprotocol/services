@@ -41,6 +41,7 @@ use {
             cancel_order::CancelOrderInput,
             create_buffer::CreateBufferInput,
             create_order::CreateOrderInput,
+            create_settlement_owned_order::CreateSettlementOwnedOrderInput,
             settle::{BeginSettleInput, FinalizeSettleInput},
         },
         recover_discriminator,
@@ -50,6 +51,18 @@ use {
     std::collections::BTreeMap,
     tokio::sync::mpsc::{self, Receiver},
 };
+
+/// The SPL Memo programs, v1, v3 and v4. All three carry the memo as UTF-8
+/// instruction data.
+const MEMO_PROGRAMS: [Pubkey; 3] = [
+    Pubkey::from_str_const("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"),
+    Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"),
+    Pubkey::from_str_const("Memo4c2pN8afCj432Lb7RMVKi9PbQnnW7ewFFaV3oAH"),
+];
+
+/// What a memo naming the quote of the order created next to it starts with.
+/// The quote id follows in decimal, as in `cow:quote:42`.
+const QUOTE_MEMO_PREFIX: &str = "cow:quote:";
 
 /// Decoder component.
 pub(crate) struct Decoder {
@@ -327,10 +340,12 @@ impl Decoder {
         // `relevant_instructions` reconstructs the account list internally to
         // resolve program ids; rebuild it once here so the decode can resolve
         // account indices to pubkeys too.
+        let account_keys = build_account_keys(&tx);
+        let quote_id = memo_quote_id(&tx, &account_keys);
         let ctx = TxContext {
             slot,
             signature,
-            account_keys: build_account_keys(&tx),
+            account_keys,
             post_token_balances: tx
                 .meta
                 .map(|meta| meta.post_token_balances)
@@ -342,7 +357,16 @@ impl Decoder {
                 .into_iter()
                 .partition(|instruction| instruction.program_id == self.settlement_program);
 
-        let events = decode_settlement(&settlement, &ctx)?;
+        let mut events = decode_settlement(&settlement, &ctx)?;
+        // The memo names no order, so it counts only next to a single
+        // creation.
+        let mut creations = events.iter_mut().filter_map(|event| match event {
+            SettlementEvent::OrderCreated(created) => Some(created),
+            _ => None,
+        });
+        if let (Some(created), None) = (creations.next(), creations.next()) {
+            created.quote_id = quote_id;
+        }
 
         for instruction in &solflow {
             self.decode_solflow(instruction);
@@ -413,6 +437,9 @@ fn decode_settlement(
             SettlementInstruction::CreateOrder => {
                 decode_order_created(instruction, ctx).map(|event| vec![event])
             }
+            SettlementInstruction::CreateSettlementOwnedOrder => {
+                decode_settlement_owned_order_created(instruction, ctx).map(|event| vec![event])
+            }
             SettlementInstruction::CancelOrder => decode_order_cancelled(instruction, ctx),
             SettlementInstruction::CreateBuffer => {
                 decode_buffers_created(instruction, &ctx.account_keys)
@@ -422,19 +449,18 @@ fn decode_settlement(
                 Ok(Vec::new())
             }
             // No domain event: `Initialize` bootstraps program state,
-            // `ReclaimBuffer` recovers rent, and `TransferAuthority` plus
+            // `ReclaimBuffer` recovers rent, `WithdrawNativeSol` withdraws
+            // lamports from the native SOL buffer, and `TransferAuthority` plus
             // `AddSolver`/`RemoveSolver` manage program governance, none
             // touching order state.
             // TODO: map `ReclaimOrder` to `OrderClosed`.
-            // TODO: index `CreateSelfOrder` (fee-withdrawal orders) once fee
-            // handling lands.
             SettlementInstruction::Initialize
             | SettlementInstruction::ReclaimOrder
             | SettlementInstruction::ReclaimBuffer
+            | SettlementInstruction::WithdrawNativeSol
             | SettlementInstruction::TransferAuthority
             | SettlementInstruction::AddSolver
-            | SettlementInstruction::RemoveSolver
-            | SettlementInstruction::CreateSettlementOwnedOrder => Ok(Vec::new()),
+            | SettlementInstruction::RemoveSolver => Ok(Vec::new()),
         };
         match decoded {
             Ok(decoded_events) => events.extend(decoded_events),
@@ -472,6 +498,24 @@ fn decode_order_created(
 ) -> Result<SettlementEvent, DecodeError> {
     let accounts = instruction_account_keys(instruction, &ctx.account_keys)?;
     let input = CreateOrderInput::parse(&instruction.data, &accounts)
+        .map_err(|_| DecodeError::SchemaMismatch)?;
+    order_created(
+        &input.intent_bytes,
+        *input.created_by,
+        *input.order_pda,
+        ctx,
+    )
+}
+
+/// `CreateSettlementOwnedOrder` -> `OrderCreated`, like `CreateOrder`. The
+/// program forces the intent's owner to the settlement state PDA: these orders
+/// sell fees held in a buffer.
+fn decode_settlement_owned_order_created(
+    instruction: &ResolvedInstruction,
+    ctx: &TxContext,
+) -> Result<SettlementEvent, DecodeError> {
+    let accounts = instruction_account_keys(instruction, &ctx.account_keys)?;
+    let input = CreateSettlementOwnedOrderInput::parse(&instruction.data, &accounts)
         .map_err(|_| DecodeError::SchemaMismatch)?;
     order_created(
         &input.intent_bytes,
@@ -536,6 +580,7 @@ fn order_created(
         },
         partially_fillable: intent.flags.partially_fillable,
         app_data: intent.app_data,
+        quote_id: None,
     })))
 }
 
@@ -797,6 +842,46 @@ impl RawInstruction<'_> {
             inner_ix_path: self.inner_ix_path,
         })
     }
+}
+
+/// The quote id the transaction's memo names: the id of its one memo
+/// starting with [`QUOTE_MEMO_PREFIX`], top-level or emitted through a CPI.
+/// `None` without such a memo, with several, or when no decimal id that fits
+/// follows the prefix.
+fn memo_quote_id(tx: &SubscribeUpdateTransactionInfo, account_keys: &[Pubkey]) -> Option<i64> {
+    let top_level = tx
+        .transaction
+        .as_ref()
+        .and_then(|transaction| transaction.message.as_ref())
+        .map(|message| message.instructions.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|instruction| (instruction.program_id_index, &instruction.data));
+    let inner = tx
+        .meta
+        .as_ref()
+        .map(|meta| meta.inner_instructions.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|group| &group.instructions)
+        .map(|instruction| (instruction.program_id_index, &instruction.data));
+    let mut ids = top_level
+        .chain(inner)
+        .filter(|(program, _)| {
+            account_keys
+                .get(*program as usize)
+                .is_some_and(|key| MEMO_PROGRAMS.contains(key))
+        })
+        .filter_map(|(_, data)| {
+            std::str::from_utf8(data)
+                .ok()?
+                .strip_prefix(QUOTE_MEMO_PREFIX)
+        });
+    let id = ids.next()?;
+    if ids.next().is_some() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
 }
 
 /// Solana caps the instruction stack at height 5 (top-level = height 1), so a

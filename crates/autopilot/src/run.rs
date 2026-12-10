@@ -38,7 +38,6 @@ use {
     futures::channel::mpsc,
     http_client::HttpClientFactory,
     model::DomainSeparator,
-    num::ToPrimitive,
     observe::{config::EventBusConfig, metrics::LivenessChecking},
     price_estimation::{
         config::price_estimation::BalanceOverridesConfigExt,
@@ -440,6 +439,12 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         skip_event_sync_start,
     );
 
+    let usd_reference_token = shared::fee_engine::UsdReferenceToken::fetch(
+        &config.fee_engine,
+        token_info_fetcher.as_ref(),
+    )
+    .await
+    .expect("fee engine USD reference token must load");
     let quoter = Arc::new(OrderQuoter::new(
         price_estimator,
         api_native_price_estimator.clone(),
@@ -465,22 +470,10 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         },
         config.price_estimation.quote_timeout,
         config.price_estimation.max_quote_timeout,
+        usd_reference_token.address,
     ));
 
-    let banned_users =
-        Arc::new(order_validation::banned::Users::new(
-            config.banned_users.hermod.clone().map(|hermod| {
-                order_validation::banned::HermodConfig {
-                    url: hermod.url,
-                    hmac_key: hermod.hmac_key.into_inner(),
-                    api_key: hermod.api_key.map(|key| key.into_inner()),
-                    refresh_interval: hermod.refresh_interval,
-                    max_idle: hermod.max_idle,
-                }
-            }),
-            config.banned_users.addresses,
-            config.banned_users.max_cache_size.get().to_u64().unwrap(),
-        ));
+    let banned_users = Arc::new(order_validation::banned::Users::new(config.banned_users));
 
     // New-order notifications from the DB fan out to two subscribers: the run
     // loop wakes on any new order to consider it for the next auction cycle,
@@ -507,8 +500,11 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     let protocol_fees = Arc::new(
         fee_engine::FeeEngineFees::new(
             &config.fee_engine,
+            usd_reference_token,
+            chain,
             *eth.contracts().weth().address(),
             &config.surplus_capturing_jit_order_owners,
+            config.run_loop.canonical_batch_interval.is_some(),
         )
         .expect("fee engine rules must load"),
     );

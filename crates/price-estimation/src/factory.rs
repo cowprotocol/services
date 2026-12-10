@@ -28,8 +28,8 @@ use {
     gas_price_estimation::GasPriceEstimating,
     http_client::HttpClientFactory,
     number::nonzero::NonZeroU256,
+    observe::redact::PartiallyRedactedUrl,
     rate_limit::RateLimiter,
-    reqwest::Url,
     simulator::{self, simulation_builder::SettlementSimulator, tenderly},
     std::{collections::HashMap, num::NonZeroUsize, sync::Arc},
     token_info::{DenyListedTokens, TokenInfoFetching},
@@ -571,7 +571,7 @@ trait PriceEstimatorCreating: Sized {
 
 #[derive(Debug, Clone)]
 struct ExternalEstimatorParams {
-    driver: Url,
+    driver: PartiallyRedactedUrl,
 }
 
 impl PriceEstimatorCreating for ExternalPriceEstimator {

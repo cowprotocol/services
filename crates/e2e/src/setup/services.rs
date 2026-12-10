@@ -23,6 +23,7 @@ use {
             native_price::NativePriceConfig,
             run_loop::RunLoopConfig,
         },
+        fee_engine::FeeEngineConfig,
         native_price_estimators::{NativePriceEstimator, NativePriceEstimators},
         order_quoting::{ExternalSolver, OrderQuoting},
         shared::{GasEstimatorType, SharedConfig},
@@ -165,6 +166,15 @@ impl<'a> Services<'a> {
         }
     }
 
+    /// `fee_engine` with the USDC of the test chain as the USD reference
+    /// token if it names the zero address of `FeeEngineConfig::test_default`.
+    fn fee_engine_config(&self, mut fee_engine: FeeEngineConfig) -> FeeEngineConfig {
+        if fee_engine.usd_reference_token.is_zero() {
+            fee_engine.usd_reference_token = self.contracts.usdc;
+        }
+        fee_engine
+    }
+
     /// Start the autopilot service in a background task.
     /// Uses [`Self::min_solve_deadline`] as the per-auction solve deadline.
     /// Allows to externally control the shutdown of autopilot.
@@ -182,6 +192,7 @@ impl<'a> Services<'a> {
 
         let config = configs::autopilot::Configuration {
             shared: self.shared_config(),
+            fee_engine: self.fee_engine_config(config.fee_engine),
             ethflow: EthflowConfig {
                 contracts: ethflow_contracts,
                 ..config.ethflow
@@ -217,6 +228,7 @@ impl<'a> Services<'a> {
     pub async fn start_api(&self, config: configs::orderbook::Configuration) {
         let config = configs::orderbook::Configuration {
             shared: self.shared_config(),
+            fee_engine: self.fee_engine_config(config.fee_engine),
             ..config
         };
 
@@ -829,6 +841,26 @@ impl<'a> Services<'a> {
 
         match status {
             StatusCode::OK => Ok(body),
+            code => Err((code, body)),
+        }
+    }
+
+    /// Get when the next canonical batch starts.
+    pub async fn get_canonical_batch_schedule(
+        &self,
+    ) -> Result<serde_json::Value, (StatusCode, String)> {
+        let response = self
+            .http
+            .get(format!("{API_HOST}/api/v1/canonical_batch_schedule"))
+            .send()
+            .await
+            .unwrap();
+
+        let status = response.status();
+        let body = response.text().await.unwrap();
+
+        match status {
+            StatusCode::OK => Ok(serde_json::from_str(&body).unwrap()),
             code => Err((code, body)),
         }
     }

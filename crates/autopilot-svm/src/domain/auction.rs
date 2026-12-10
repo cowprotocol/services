@@ -3,9 +3,10 @@
 
 use {
     crate::{
-        domain::fee::{FeePolicy, Quote},
+        domain::fee::{PolicyWithOrigin, Quote},
         run_loop::AuctionInfo,
     },
+    app_data::solana::ProtocolAppData,
     chain_types::solana::{AppData, IntentHash, NATIVE_SOL, Pubkey},
     std::collections::HashMap,
 };
@@ -57,9 +58,12 @@ pub struct Order {
     /// The quote the orderbook linked the order to at placement, if any. It
     /// decides the order's class for the fee policies.
     pub quote: Option<Quote>,
-    /// The protocol fee policies the driver applies to the order's fills, in
-    /// order.
-    pub protocol_fees: Vec<FeePolicy>,
+    /// The fee policies the driver applies to the order's fills, in order:
+    /// the protocol's, then the partners'.
+    pub protocol_fees: Vec<PolicyWithOrigin>,
+    /// The order's app data document, parsed. Empty when the document is
+    /// missing or does not parse.
+    pub protocol_app_data: ProtocolAppData,
 }
 
 impl Order {
@@ -213,6 +217,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
+            protocol_app_data: Default::default(),
         }
     }
 

@@ -58,6 +58,7 @@ fn with_fast_path_exclusivity(
 /// needs the cap too: its placement-time limit-price check sizes partner fees
 /// the way the autopilot charges them at settle time.
 fn fee_engine_with_partner_fee_room(
+    usd_reference_token: Address,
     protocol_volume_factor: Option<f64>,
 ) -> configs::fee_engine::FeeEngineConfig {
     let rule = protocol_volume_factor
@@ -68,7 +69,10 @@ fn fee_engine_with_partner_fee_room(
             )
         })
         .unwrap_or_default();
-    fee_engine_config(&format!("[partner-fees]\nmax-volume-bps = 500\n{rule}"))
+    fee_engine_config(
+        usd_reference_token,
+        &format!("[partner-fees]\nmax-volume-bps = 500\n{rule}"),
+    )
 }
 
 /// Fetches the competition a settlement tx belongs to.
@@ -537,12 +541,15 @@ async fn fast_path_executed_amounts_match_quote(web3: Web3, side: OrderKind) {
     let autopilot_config = AutopilotConfiguration {
         drivers: vec![Solver::test("test_solver", solver.address())],
         // Room for the partner factor (2%).
-        fee_engine: fee_engine_with_partner_fee_room(Some(protocol_volume_factor)),
+        fee_engine: fee_engine_with_partner_fee_room(
+            onchain.contracts().usdc,
+            Some(protocol_volume_factor),
+        ),
         ..AutopilotConfiguration::test_no_drivers()
     };
     let autopilot_config = with_fast_path_exclusivity(autopilot_config, exclusivity);
     let orderbook_config = configs::orderbook::Configuration {
-        fee_engine: fee_engine_with_partner_fee_room(None),
+        fee_engine: fee_engine_with_partner_fee_room(onchain.contracts().usdc, None),
         ..configs::orderbook::Configuration::test_default()
     };
     services
@@ -717,9 +724,7 @@ async fn fast_path_penalty_cap(web3: Web3) {
         penalty_cap: Some(PenaltyCapConfig {
             default_factor: 0.0004.try_into().unwrap(),
             absolute_cap_usd: 20.,
-            // WETH as the USD reference: its native price is 1 by definition,
-            // so the bound is 20 ETH. The test only cares about the plumbing.
-            usd_reference_token: *onchain.contracts().weth.address(),
+            usd_reference_token: onchain.contracts().usdc,
             overrides: vec![],
         }),
         // Opt the fast path into penalties (off by default).
@@ -1561,12 +1566,18 @@ async fn fast_path_records_filtered_out_solutions(web3: Web3) {
             quoter_bad.clone(),
         ]),
         // Room for the 1% partner factor.
-        fee_engine: fee_engine_with_partner_fee_room(Some(protocol_volume_factor)),
+        fee_engine: fee_engine_with_partner_fee_room(
+            onchain.contracts().usdc,
+            Some(protocol_volume_factor),
+        ),
         ..AutopilotConfiguration::test_no_drivers()
     };
     let orderbook_config = configs::orderbook::Configuration {
         order_quoting: OrderQuoting::test_with_drivers(vec![quoter_good, quoter_bad]),
-        fee_engine: fee_engine_with_partner_fee_room(Some(protocol_volume_factor)),
+        fee_engine: fee_engine_with_partner_fee_room(
+            onchain.contracts().usdc,
+            Some(protocol_volume_factor),
+        ),
         ..configs::orderbook::Configuration::test_default()
     };
     let autopilot_config = with_fast_path_exclusivity(autopilot_config, exclusivity);
@@ -1719,12 +1730,15 @@ async fn fast_path_volume_fees_captured(web3: Web3) {
     let autopilot_config = AutopilotConfiguration {
         drivers: vec![Solver::test("test_solver", solver.address())],
         // Room for the partner factor (2%).
-        fee_engine: fee_engine_with_partner_fee_room(Some(protocol_volume_factor)),
+        fee_engine: fee_engine_with_partner_fee_room(
+            onchain.contracts().usdc,
+            Some(protocol_volume_factor),
+        ),
         ..AutopilotConfiguration::test_no_drivers()
     };
     let autopilot_config = with_fast_path_exclusivity(autopilot_config, exclusivity);
     let orderbook_config = configs::orderbook::Configuration {
-        fee_engine: fee_engine_with_partner_fee_room(None),
+        fee_engine: fee_engine_with_partner_fee_room(onchain.contracts().usdc, None),
         ..configs::orderbook::Configuration::test_default()
     };
     services
@@ -2051,13 +2065,13 @@ async fn fast_path_limit_too_tight_rejected(web3: Web3) {
     let exclusivity = Duration::from_secs(300);
     let orderbook_config = configs::orderbook::Configuration {
         // 1% protocol volume fee
-        fee_engine: fee_engine_with_partner_fee_room(Some(0.01)),
+        fee_engine: fee_engine_with_partner_fee_room(onchain.contracts().usdc, Some(0.01)),
         ..configs::orderbook::Configuration::test_default()
     };
     // 5% max partner fee budget — comfortably above the 2% we'll declare in
     // the partner-fee scenario further down.
     let autopilot_config = AutopilotConfiguration {
-        fee_engine: fee_engine_with_partner_fee_room(None),
+        fee_engine: fee_engine_with_partner_fee_room(onchain.contracts().usdc, None),
         ..AutopilotConfiguration::test("test_solver", solver.address())
     };
     let autopilot_config = with_fast_path_exclusivity(autopilot_config, exclusivity);

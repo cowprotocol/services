@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 alloy-primitives = { workspace = true }
 serde = { workspace = true }
+strum = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

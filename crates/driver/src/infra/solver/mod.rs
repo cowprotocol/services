@@ -28,7 +28,7 @@ use {
     derive_more::{From, Into},
     eth_domain_types as eth,
     num::BigRational,
-    observe::tracing::distributed::headers::tracing_headers,
+    observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::header::HeaderName,
     std::{collections::HashMap, time::Duration},
     thiserror::Error,
@@ -184,7 +184,7 @@ impl From<AwsSigner> for Account {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(derive_more::Debug, Clone)]
 pub struct Config {
     /// The endpoint of the solver, including the path (commonly "/solve").
     pub endpoint: url::Url,
@@ -197,7 +197,9 @@ pub struct Config {
     pub account: Account,
     /// How much time to spend for each step of the solving and competition.
     pub timeouts: Timeouts,
-    /// HTTP headers that should be added to every request.
+    /// HTTP headers that should be added to every request. `Debug` shows only
+    /// their names, because the values often hold API keys.
+    #[debug("{:?}", request_headers.keys().collect::<Vec<_>>())]
     pub request_headers: HashMap<String, String>,
     /// Whether this solver supports fast-path (out-of-competition) execution.
     pub fast_path_enabled: bool,
@@ -472,11 +474,11 @@ impl Solver {
                 return Ok(Default::default());
             }
         };
-        let mut req = self
+        let req = self
             .client
             .post(url.clone())
             .body(body)
-            .headers(tracing_headers())
+            .headers(tracing_headers(Destination::External))
             // Using the driver timeout here gives solvers a little grace period so that
             // they don't necessarily **have to** add a buffer on their end as well. They
             // are still supposed to respond before `solver_timeout`.
@@ -484,10 +486,6 @@ impl Solver {
             // post-processing but in that case enforcing the `solver_timeout` here would
             // produce the same result (no solution).
             .timeout(driver_timeout);
-
-        if let Some(id) = observe::tracing::distributed::request_id::from_current_span() {
-            req = req.header("X-REQUEST-ID", id);
-        }
         super::observe::sending_solve_request(
             self.config.name.as_str(),
             solver_timeout,
@@ -526,7 +524,7 @@ impl Solver {
                     weth,
                     self.clone(),
                     &flashloan_hints,
-                )?;
+                );
 
                 super::observe::solutions(&solutions, auction.surplus_capturing_jit_order_owners());
                 Ok(solutions)
@@ -585,10 +583,11 @@ impl Solver {
             serde_json::to_string(&dto::notification::new(auction_id, solution_id, kind)).unwrap();
         let url = shared::url::join(&self.config.endpoint, "notify");
         super::observe::solver_request(&url, &body);
-        let mut req = self.client.post(url).body(body).headers(tracing_headers());
-        if let Some(id) = observe::tracing::distributed::request_id::from_current_span() {
-            req = req.header("X-REQUEST-ID", id);
-        }
+        let req = self
+            .client
+            .post(url)
+            .body(body)
+            .headers(tracing_headers(Destination::External));
         let response_size = self.config.response_size_limit_max_bytes;
         let future = async move {
             if let Err(error) = util::http::send(response_size, req).await
@@ -715,8 +714,6 @@ pub enum Error {
     Http(#[from] util::http::Error),
     #[error("JSON deserialization error: {0:?}")]
     Deserialize(#[from] serde_json::Error),
-    #[error("solver dto error: {0}")]
-    Dto(#[from] dto::Error),
     #[error("solver returned custom error: {0:?}")]
     CustomError(solvers_dto::solution::SolverError),
 }

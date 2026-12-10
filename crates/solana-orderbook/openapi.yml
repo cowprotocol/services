@@ -388,12 +388,21 @@ paths:
             owner signature (`InvalidSignature`), a validTo below the minimum
             or above the maximum validity (`InsufficientValidTo`,
             `ExcessiveValidTo`), an `appData` document that is not a JSON
-            object or exceeds the size limit, or a hash with no registered
+            object, exceeds the size limit or has a malformed `partnerFee`, or
+            a hash with no registered
             document (`InvalidAppData`), an `appData` document or hash
             disagreeing with its `appDataHash` or the intent's `app_data`
             (`AppDataHashMismatch`), a mint the settlement program
             cannot move (`UnsupportedToken`), a dead blockhash
             (`BlockhashExpired`), or a known uid (`DuplicatedOrder`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: |
+            The order owner, the `receiver`, the buy token account, or the
+            wallet that gets the payout is deny-listed (`Forbidden`).
           content:
             application/json:
               schema:
@@ -412,8 +421,9 @@ paths:
       description: |
         What one order would trade for right now. Indicative: the amounts
         are not a commitment, `verified` says whether a simulated settlement
-        delivered them. The execution cost is `feeAmount` as the sell token
-        and `costs` in the token the driver takes it from.
+        delivered them. The execution cost is `feeAmount` as the sell token.
+        The volume fee is already in the amounts, at `protocolFeeBps`.
+        `costs` holds both in the token the driver takes them from.
       requestBody:
         required: true
         content:
@@ -432,8 +442,9 @@ paths:
             The body could not be parsed (`InvalidRequestBody`), buy and sell
             token are the same, wSOL for native SOL included
             (`SameBuyAndSellToken`), the amount is zero
-            (`ZeroAmount`), an `appData` document that is not a JSON object
-            or exceeds the size limit, or a hash with no registered document
+            (`ZeroAmount`), an `appData` document that is not a JSON object,
+            exceeds the size limit or has a malformed `partnerFee`, or a hash
+            with no registered document
             (`InvalidAppData`), an `appDataHash` the document does not hash
             to (`AppDataHashMismatch`), a native SOL buy would leave its
             wallet under the
@@ -447,6 +458,14 @@ paths:
             frozen, another mint's, or refusing plain credits
             (`InvalidBuyTokenAccount`), or no quoted amount covers the
             execution cost (`SellAmountDoesNotCoverFee`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: |
+            The `from` account, the `receiver`, or the wallet that owns the
+            `receiver` token account is deny-listed (`Forbidden`).
           content:
             application/json:
               schema:
@@ -523,7 +542,8 @@ paths:
                 $ref: "#/components/schemas/AppDataHash"
         "400":
           description: |
-            A document that is not a JSON object or exceeds the size limit
+            A document that is not a JSON object, exceeds the size limit or
+            has a malformed `partnerFee`
             (`AppDataInvalid`), a document not hashing to the path's hash
             (`AppDataHashMismatch`), a different document already stored
             under the hash (`AppDataMismatch`), a malformed hash
@@ -562,7 +582,8 @@ paths:
                 $ref: "#/components/schemas/AppDataHash"
         "400":
           description: |
-            A document that is not a JSON object or exceeds the size limit
+            A document that is not a JSON object, exceeds the size limit or
+            has a malformed `partnerFee`
             (`AppDataInvalid`), a different document already stored under
             its hash (`AppDataMismatch`), or a body that is not an
             `AppDataObject` (`InvalidRequestBody`).
@@ -601,8 +622,10 @@ components:
       description: |
         The string encoding of a JSON object representing some `appData`. The
         format of the JSON expected in the `appData` field is defined
-        [here](https://github.com/cowprotocol/app-data). The protocol
-        `metadata` is stored, not interpreted.
+        [here](https://github.com/cowprotocol/app-data). Of the protocol
+        `metadata` only `partnerFee` is read: a fee, or an array of fees, in
+        the forms of that schema, with a base58 Solana address as its
+        `recipient`. The rest is stored, not interpreted.
       type: string
       example: '{"version":"0.9.0","metadata":{}}'
     AppDataHash:
@@ -1241,6 +1264,13 @@ components:
           allOf:
             - $ref: "#/components/schemas/Pubkey"
           nullable: true
+        protocolFeeBps:
+          description: >-
+            The volume fee in basis points (e.g. "2" for 0.02%), already in
+            the amounts: off `buyAmount` for a sell order, on `sellAmount`
+            for a buy order. Absent when no volume fee is charged.
+          type: string
+          example: "2"
     Quote:
       description: The quoted order.
       type: object
@@ -1267,16 +1297,16 @@ components:
         sellAmount:
           description: >-
             Net of `feeAmount` for a `sellAmountBeforeFee` request, the
-            requested amount for `sellAmountAfterFee`, the sell amount the
-            winning driver quoted for a buy order.
+            requested amount for `sellAmountAfterFee`. For a buy order, the
+            sell amount the winning driver quoted plus `costs.protocolFee`.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
         buyAmount:
           description: >-
-            Net of `costs.total` for a `sellAmountBeforeFee` request. The buy
-            amount the winning driver quoted for `sellAmountAfterFee`, since
-            `feeAmount` on top covers it. The requested amount for a buy
-            order.
+            Net of `costs.total` for a `sellAmountBeforeFee` request. For
+            `sellAmountAfterFee`, the buy amount the winning driver quoted
+            net of `costs.protocolFee`, since `feeAmount` on top covers the
+            rest. The requested amount for a buy order.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
         validTo:
@@ -1295,10 +1325,11 @@ components:
             - $ref: "#/components/schemas/AppDataHash"
         feeAmount:
           description: >-
-            `costs.total` as the sell token, the EVM `feeAmount`: as is for
-            a buy order, converted from the buy token at the native prices
-            and rounded up for a sell order. An order placed on the quote
-            sells `sellAmount + feeAmount`.
+            The execution cost, `costs.networkFees + costs.buyTokenAtaCosts`,
+            as the sell token: as is for a buy order, converted from the buy
+            token at the native prices and rounded up for a sell order. The
+            protocol fee is in the amounts instead. An order placed on the
+            quote sells `sellAmount + feeAmount`.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
         costs:
@@ -1311,8 +1342,8 @@ components:
       description: >-
         The execution cost and the protocol fee in the token the driver
         takes them from at settlement: the buy token of a sell order, the
-        sell token of a buy order. `feeAmount` is the same total as the sell
-        token. Each cost
+        sell token of a buy order. `feeAmount` is the execution cost as the
+        sell token. Each cost
         converts from lamports at the autopilot's native price on its own,
         rounded up against the trader. Drivers are ranked on the amounts
         after the cut.
@@ -1349,9 +1380,8 @@ components:
           description: >-
             The volume protocol fee the driver takes at settlement, at the
             orderbook's configured factor: its share of the quoted amount
-            after the two costs above, or for a `sellAmountAfterFee` quote
-            of the leg whose remainder after the fee is the quoted buy
-            amount. Zero without a configured factor.
+            after the two costs above, or of the route's buy amount for a
+            `sellAmountAfterFee` quote. Zero without a configured factor.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
         total:
