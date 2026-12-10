@@ -43,6 +43,11 @@ submission-deadline-slots = 25
 # [fee-policies]. A policy applies to market orders (the linked quote meets
 # the order's limit), to limit orders, or to any order. Without the section
 # no order carries a policy.
+[fee-policies]
+# The share of an order's volume that the partner fees its app data asks for
+# may take together. Without it no partner fee is charged.
+max-partner-fee = 0.01
+
 [[fee-policies.policies]]
 kind.volume = { factor = 0.001 }
 order-class = "any"

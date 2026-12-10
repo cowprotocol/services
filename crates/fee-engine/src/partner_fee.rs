@@ -21,7 +21,7 @@ pub enum PartnerFee {
 /// The order's partner fees in app-data order, capped together at `cap` of
 /// the volume. A fee past the cap stays, with a zero volume share or volume
 /// cap.
-pub(crate) fn partner_fees(fees: &[PartnerFee], cap: FeeFactor) -> Vec<Fee> {
+pub fn partner_fees(fees: &[PartnerFee], cap: FeeFactor) -> Vec<Fee> {
     let mut budget = PartnerFeeBudget::new(cap);
     let mut volume_share =
         |bps: u64| budget.capped_fee_factor(Decimal::from(bps) / Decimal::from(MAX_BPS));

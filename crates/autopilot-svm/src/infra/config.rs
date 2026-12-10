@@ -51,8 +51,9 @@ pub struct Config {
     #[serde(default)]
     pub competition: Competition,
     /// Protocol fee policies by order class, the EVM autopilot's section.
-    /// Without it no order carries a policy. `max-partner-fee` is read but
-    /// unused: Solana orders carry no partner fee.
+    /// Without it no order carries a policy. `max-partner-fee` caps the
+    /// partner fees an order's app data asks for, and without it none is
+    /// charged.
     #[serde(default)]
     pub fee_policies: FeePoliciesConfig,
     /// Port the metrics and probes server binds to, on every interface.
@@ -381,6 +382,10 @@ mod tests {
         assert_eq!(config.competition.solve_deadline, Duration::from_secs(6));
         assert_eq!(config.competition.submission_deadline_slots.get(), 25);
         assert_eq!(config.fee_policies.policies.len(), 1);
+        assert_eq!(
+            config.fee_policies.max_partner_fee.map(|cap| cap.get()),
+            Some(0.01)
+        );
         assert!(config.fee_policies.upcoming_policies.policies.is_empty());
         assert_eq!(config.api_address, "0.0.0.0:12088".parse().unwrap());
         assert_eq!(config.max_auction_age, Duration::from_secs(5 * 60));

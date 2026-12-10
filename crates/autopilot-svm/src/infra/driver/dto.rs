@@ -142,12 +142,13 @@ pub struct Quote {
     pub solver: Pubkey,
 }
 
-impl From<&fee::FeePolicy> for FeePolicy {
-    fn from(policy: &fee::FeePolicy) -> Self {
-        // Solana orders carry no partner fee (see `max-partner-fee` in
-        // config.rs), so every fee is protocol.
-        let origin = Origin::Protocol;
-        match *policy {
+impl From<&fee::PolicyWithOrigin> for FeePolicy {
+    fn from(policy: &fee::PolicyWithOrigin) -> Self {
+        let origin = match policy.origin {
+            fee::Origin::Protocol => Origin::Protocol,
+            fee::Origin::Partner => Origin::Partner,
+        };
+        match policy.policy {
             fee::FeePolicy::Surplus {
                 factor,
                 max_volume_factor,
@@ -303,6 +304,7 @@ mod tests {
             sell_balance: Some(500),
             quote: None,
             protocol_fees: Vec::new(),
+            protocol_app_data: Default::default(),
         }
     }
 
@@ -382,27 +384,38 @@ mod tests {
             serde_json::from_value::<SolveRequest>(json).unwrap(),
             received
         );
-        // One with policies sends them externally tagged, amounts as decimal
-        // strings, the quote's solver as base58.
+        // One with policies sends them externally tagged with their origin,
+        // amounts as decimal strings, the quote's solver as base58.
         let charged = SolveRequest {
             orders: vec![Order::from(&auction::Order {
-                protocol_fees: vec![
-                    fee::FeePolicy::Surplus {
-                        factor: 0.5,
-                        max_volume_factor: 0.01,
-                    },
-                    fee::FeePolicy::PriceImprovement {
-                        factor: 0.5,
-                        max_volume_factor: 0.01,
-                        quote: fee::Quote {
-                            sell_amount: 1_000,
-                            buy_amount: 2_000,
-                            fee: 0,
-                            solver: Pubkey([0x22; 32]),
+                protocol_fees: [
+                    (
+                        fee::FeePolicy::Surplus {
+                            factor: 0.5,
+                            max_volume_factor: 0.01,
                         },
-                    },
-                    fee::FeePolicy::Volume { factor: 0.001 },
-                ],
+                        fee::Origin::Protocol,
+                    ),
+                    (
+                        fee::FeePolicy::PriceImprovement {
+                            factor: 0.5,
+                            max_volume_factor: 0.01,
+                            quote: fee::Quote {
+                                sell_amount: 1_000,
+                                buy_amount: 2_000,
+                                fee: 0,
+                                solver: Pubkey([0x22; 32]),
+                            },
+                        },
+                        fee::Origin::Protocol,
+                    ),
+                    (
+                        fee::FeePolicy::Volume { factor: 0.001 },
+                        fee::Origin::Partner,
+                    ),
+                ]
+                .map(|(policy, origin)| fee::PolicyWithOrigin { policy, origin })
+                .to_vec(),
                 ..order()
             })],
             ..received
@@ -423,7 +436,7 @@ mod tests {
                     },
                     "origin": "protocol",
                 }},
-                {"volume": {"factor": 0.001, "origin": "protocol"}},
+                {"volume": {"factor": 0.001, "origin": "partner"}},
             ])
         );
         assert_eq!(
