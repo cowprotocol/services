@@ -7,7 +7,7 @@ use {
     price_estimation::gas::SETTLEMENT_OVERHEAD,
     reqwest::Url,
     serde::Deserialize,
-    std::{path::Path, time::Duration},
+    std::path::Path,
     tokio::fs,
 };
 
@@ -55,23 +55,11 @@ struct Config {
     /// sources that rely on RPC request.
     uni_v3_node_url: Option<Url>,
 
-    /// Maximum number of `eth_call`s packed into a single RPC batch when
-    /// quoting Uniswap V3 pools. Defaults to the `ethrpc` crate's default.
-    ethrpc_max_batch_size: Option<usize>,
-
-    /// Maximum number of RPC batches in flight at once when quoting Uniswap V3
-    /// pools. Together with `ethrpc-max-batch-size` this caps how many quotes
-    /// the solver can serve concurrently. Defaults to the `ethrpc` crate's
-    /// default.
-    ethrpc_max_concurrent_requests: Option<usize>,
-
-    /// How long to wait for further requests before sending out an incomplete
-    /// RPC batch. The default of zero dispatches a batch as soon as anything
-    /// is queued, which keeps batches small and so costs one HTTP request per
-    /// handful of `eth_call`s. A few milliseconds lets batches fill up and
-    /// trades a little latency for far fewer requests.
-    #[serde(with = "humantime_serde", default)]
-    ethrpc_batch_delay: Option<Duration>,
+    /// Settings for the RPC client that quotes Uniswap V3 pools. A quote
+    /// sends one `eth_call` per candidate pool, so these limits cap how many
+    /// quotes the solver can serve at the same time.
+    #[serde(default)]
+    ethrpc: configs::shared::EthRpcConfig,
 }
 
 /// Load the driver configuration from a TOML file.
@@ -110,10 +98,11 @@ pub async fn load(path: &Path) -> solver::Config {
         flashloan_gas_cost: eth::Gas(eth::U256::from(config.flashloan_gas_cost)),
         native_token_price_estimation_amount: config.native_token_price_estimation_amount,
         uni_v3_node_url: config.uni_v3_node_url,
-        ethrpc: solver::EthrpcConfig {
-            max_batch_size: config.ethrpc_max_batch_size,
-            max_concurrent_requests: config.ethrpc_max_concurrent_requests,
-            batch_delay: config.ethrpc_batch_delay,
+        ethrpc: ethrpc::Config {
+            ethrpc_max_batch_size: config.ethrpc.max_batch_size,
+            ethrpc_max_concurrent_requests: config.ethrpc.max_concurrent_requests,
+            ethrpc_batch_delay: config.ethrpc.batch_delay,
+            ethrpc_timeout: config.ethrpc.timeout,
         },
     }
 }
