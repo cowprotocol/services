@@ -153,8 +153,7 @@ pub struct NativePrices {
     /// on what one whole unit of the priced token is worth.
     #[serde(default = "default_driver_probe_lamports")]
     pub driver_probe_lamports: u64,
-    /// Ceiling on one driver probe quote, also sent to the driver as the
-    /// quote deadline.
+    /// How long a driver has to answer one probe quote before it fails.
     #[serde(with = "humantime_serde", default = "default_driver_probe_timeout")]
     pub driver_probe_timeout: Duration,
     /// The CoinGecko source behind the `CoinGecko` stage entries.

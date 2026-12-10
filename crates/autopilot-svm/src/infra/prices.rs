@@ -41,6 +41,12 @@ const API_KEY_HEADER: &str = "x-cg-pro-api-key";
 /// the auction cut.
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Time reserved out of a driver probe's timeout for the driver to finish
+/// its answer and for the response to travel back. The driver spends
+/// everything up to the deadline it is given, so without a reserve a
+/// near-deadline answer races the probe's own timeout.
+const RESPONSE_RESERVE: Duration = Duration::from_millis(500);
+
 /// Driver quotes in flight at once, bounding the load one lookup puts on a
 /// single driver.
 const DRIVER_CONCURRENCY: usize = 10;
@@ -143,7 +149,7 @@ enum Source {
         endpoint: Url,
         /// Lamports sold per probe quote.
         probe_amount: u64,
-        /// Ceiling on one probe quote.
+        /// Timeout of one probe quote.
         probe_timeout: Duration,
     },
 }
@@ -517,10 +523,16 @@ impl Inner {
         for token in priceable {
             match found.get(&token) {
                 Some((price, _)) => self.prices.insert(token, (now, Some(*price))),
-                // A token no source priced is cached as unpriced even when
-                // a source failed, so cuts read the verdict instead of
-                // waiting on the sources again. The refresher keeps asking
-                // them in the background.
+                // A live price outlasts a pass where a source failed, so one
+                // blip cannot wipe it before it expires.
+                None if failures > 0
+                    && self.prices.get(&token).is_some_and(|(fetched, price)| {
+                        price.is_some() && now.duration_since(fetched) < self.ttl
+                    }) => {}
+                // Any other token no source priced is cached as unpriced,
+                // even when a source failed, so cuts read the verdict
+                // instead of waiting on the sources again. The refresher
+                // keeps asking them in the background.
                 None => self.prices.insert(token, (now, None)),
             }
         }
@@ -816,7 +828,7 @@ async fn quote(
         buy_token: token,
         amount: probe_amount,
         kind: "sell",
-        deadline: chrono::Utc::now() + probe_timeout,
+        deadline: chrono::Utc::now() + probe_timeout.saturating_sub(RESPONSE_RESERVE),
     };
     let response = client
         .post(url)
@@ -1751,5 +1763,63 @@ mod tests {
             assert!(result.is_empty());
         }
         assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+
+    /// A pass where the only source pricing a token fails keeps its live
+    /// price.
+    #[tokio::test]
+    async fn a_failed_pass_keeps_live_prices() {
+        let token = Pubkey::new_unique();
+        let (coingecko, _) = coingecko_server(serde_json::json!({})).await;
+        // Quotes once, then fails every probe.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let app = axum::Router::new().route(
+            "/quote",
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let first = counter.fetch_add(1, Ordering::Relaxed) == 0;
+                async move {
+                    if !first {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "sellAmount": request["amount"],
+                            "buyAmount": "20000000",
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let prices = NativePrices::new(
+            &native_prices(
+                Some(coingecko),
+                vec![
+                    vec![COINGECKO],
+                    vec![driver("flaky", format!("http://{addr}/").parse().unwrap())],
+                ],
+                1,
+            ),
+            SolanaRPC::new_mock_with_mocks(mint_mocks(1)),
+            Pubkey::new_unique(),
+        );
+        let result = prices.prices(HashSet::from([token])).await.unwrap();
+        assert_eq!(result.get(&token), Some(&5_000_000_000));
+
+        // A refresher pass while the driver is down.
+        let NativePrices::Configured(inner) = &prices else {
+            unreachable!("the config has sources");
+        };
+        inner.fetch_into_cache(&[token]).await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let result = prices.prices(HashSet::from([token])).await.unwrap();
+        assert_eq!(result.get(&token), Some(&5_000_000_000));
     }
 }
