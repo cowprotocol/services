@@ -72,6 +72,8 @@ ttl = "30s"
 results-required = 2
 # Lamports a driver source sells per probe quote.
 driver-probe-lamports = 10000000
+# How long a driver source may take to answer one probe quote.
+driver-probe-timeout = "5s"
 # Entries read like the EVM autopilot's. A Driver is quoted through its
 # regular /quote route, its url includes the solver path like the [[drivers]]
 # entries, and its solver must answer sell orders: the probe sells a fixed
