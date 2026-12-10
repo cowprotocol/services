@@ -55,8 +55,6 @@ urls = ["https://your.custom.rpc.endpoint", "https://your.backup.rpc.endpoint"]
 # urls = ["https://rpc.titanbuilder.xyz", "https://rpc.buildernet.org"]
 
 [ethrpc]  # Optional
-# The driver accepts the three values below but does not use them yet.
-# Set the first two with --ethrpc-max-batch-size and --ethrpc-max-concurrent-requests.
 max-batch-size = 100  # Maximum number of RPC calls in one batch request.
 max-concurrent-requests = 10  # Maximum number of concurrent batch requests to the node.
 batch-delay = "0s"  # Time to wait for more calls before the driver sends an incomplete batch.

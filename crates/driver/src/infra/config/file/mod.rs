@@ -93,8 +93,7 @@ struct Config {
     #[serde(default)]
     balance_cache: configs::balance_cache::BalanceCacheConfig,
 
-    /// Settings for the Ethereum RPC client. The driver uses only `timeout`.
-    /// The CLI arguments set the batch size and the concurrency limit.
+    /// Settings for the Ethereum RPC client.
     #[serde(default)]
     ethrpc: configs::shared::EthRpcConfig,
 }
