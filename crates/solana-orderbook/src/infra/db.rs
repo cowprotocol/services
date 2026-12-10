@@ -10,6 +10,7 @@ use {
         solana::{OrderEventLabel, OrderKind, PolicyKind},
     },
     sqlx::{Connection, PgExecutor, PgPool},
+    std::collections::HashMap,
 };
 
 /// One order joined with its fill state.
@@ -226,6 +227,34 @@ ORDER BY k.auction_id, k.order_uid, p.position
         .fetch_all(ex)
         .await
         .context("read solana.order_execution")
+}
+
+/// The penalty caps recorded for the given `(auction_id, order_uid)`
+/// executions, in lamports. An execution is absent when its auction stored no
+/// competition, the order was not part of that auction, or the auction
+/// computed no caps.
+pub async fn penalty_caps(
+    ex: impl PgExecutor<'_>,
+    executions: &[(i64, ByteArray<32>)],
+) -> Result<HashMap<(i64, ByteArray<32>), BigDecimal>> {
+    let _timer = query_timer("penalty_caps");
+    const QUERY: &str = r#"
+SELECT k.auction_id, k.order_uid,
+       a.penalty_caps_native[array_position(a.order_uids, k.order_uid)] AS penalty_cap
+FROM UNNEST($1::bigint[], $2::bytea[]) AS k(auction_id, order_uid)
+JOIN solana.competition_auctions a ON a.id = k.auction_id
+    "#;
+    let (auction_ids, order_uids): (Vec<_>, Vec<_>) = executions.iter().copied().unzip();
+    let rows: Vec<(i64, ByteArray<32>, Option<BigDecimal>)> = sqlx::query_as(QUERY)
+        .bind(auction_ids)
+        .bind(order_uids)
+        .fetch_all(ex)
+        .await
+        .context("read solana.competition_auctions penalty caps")?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(auction_id, order_uid, cap)| Some(((auction_id, order_uid), cap?)))
+        .collect())
 }
 
 /// A stored quote's amounts net of the order's execution cost, which comes
@@ -1477,6 +1506,57 @@ VALUES ($1, $2, $2, $2, $2, $2, 1000, 500, $3, 'sell'::solana.OrderKind,
             && fee.order_sell_amount == 1000
             && fee.quote_buy_amount == Some(BigDecimal::from(600))
             && fee.quote_execution_cost == Some(BigDecimal::from(50))));
+    }
+
+    /// A cap reads back by auction and order, a stored zero included. An
+    /// auction without caps, an order outside the auction and an auction
+    /// without a competition read as absent.
+    #[tokio::test]
+    #[ignore = "needs the solana.* schema applied to the local database"]
+    async fn solana_db_reads_penalty_caps_by_auction_and_order() {
+        let pool = PgPool::connect("postgresql://").await.unwrap();
+        sqlx::query("TRUNCATE solana.competition_auctions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let [capped, zero_capped, outsider] = [0x11, 0x22, 0x33].map(|byte| ByteArray([byte; 32]));
+        for (auction, caps) in [
+            (7i64, Some(vec![BigDecimal::from(400), BigDecimal::from(0)])),
+            (8, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO solana.competition_auctions (id, tip_slot, deadline_slot, \
+                 order_uids, price_tokens, price_values, penalty_caps_native) VALUES ($1, 0, 25, \
+                 $2, '{}', '{}', $3)",
+            )
+            .bind(auction)
+            .bind(vec![capped, zero_capped])
+            .bind(caps)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let caps = penalty_caps(
+            &pool,
+            &[
+                (7, capped),
+                (7, zero_capped),
+                (7, outsider),
+                (8, capped),
+                (9, capped),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            caps,
+            HashMap::from([
+                ((7, capped), BigDecimal::from(400)),
+                ((7, zero_capped), BigDecimal::from(0)),
+            ])
+        );
+        assert!(penalty_caps(&pool, &[]).await.unwrap().is_empty());
     }
 
     /// A competition reads back once the indexer passes its deadline slot:
