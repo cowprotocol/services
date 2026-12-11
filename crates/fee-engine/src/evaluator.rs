@@ -10,23 +10,67 @@ use {
     },
     cel::{Context, Value, objects::ValueType},
     chrono::{DateTime, Utc},
-    std::fmt,
+    std::{
+        fmt,
+        slice,
+        time::{Duration, Instant},
+    },
 };
 
-/// What the rules said about one order. The evaluator only matches: the
-/// caller picks which matches to act on (e.g. the first) and how to report
-/// `skipped`.
-#[derive(Debug)]
+/// The rules on one order, as an iterator over the rules whose `when` holds,
+/// in rule order. A rule runs only when the caller asks for the next match,
+/// so `next()` gives the first match and runs no rule after it.
 pub struct Evaluation<'r> {
-    /// Every rule whose `when` held, in rule order, with its fees. Empty means
-    /// no protocol fee applies (check `skipped` to ensure none was ignored).
-    pub matched: Vec<Match<'r>>,
-    /// Rules that failed to evaluate, in rule order.
+    /// The rules that did not run yet.
+    rules: slice::Iter<'r, Rule>,
+    /// The rule set's context with `now` and `order` bound.
+    context: Context<'r, 'static>,
+    /// The time spent on this order. It goes to the metric on drop.
+    elapsed: Duration,
+    /// The rules that failed to evaluate, in rule order. It grows as the
+    /// iteration runs, so read it after the last match the caller needs.
     pub skipped: Vec<Skipped<'r>>,
     /// The order's partner fees, capped; none when the rule set has no cap.
     /// They come after the fees of the match the caller picks, and apply when
     /// no rule matched too.
     pub partner_fees: Vec<Fee>,
+}
+
+impl<'r> Iterator for Evaluation<'r> {
+    type Item = Match<'r>;
+
+    fn next(&mut self) -> Option<Match<'r>> {
+        let start = Instant::now();
+        let mut matched = None;
+        for rule in self.rules.by_ref() {
+            match Evaluator::evaluate_rule(rule, &self.context) {
+                Ok(Some(fees)) => {
+                    matched = Some(Match { rule, fees });
+                    break;
+                }
+                Ok(None) => {}
+                Err((field, error)) => self.skipped.push(Skipped { rule, field, error }),
+            }
+        }
+        self.elapsed += start.elapsed();
+        matched
+    }
+}
+
+impl Drop for Evaluation<'_> {
+    fn drop(&mut self) {
+        metrics::observe_evaluation_time(self.elapsed);
+    }
+}
+
+impl fmt::Debug for Evaluation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Evaluation")
+            .field("remaining_rules", &self.rules.len())
+            .field("skipped", &self.skipped)
+            .field("partner_fees", &self.partner_fees)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A rule whose `when` held for an order, and its fees.
@@ -70,40 +114,32 @@ pub enum RuleError {
 /// A [`RuleSet`] at a fixed `now`, ready to evaluate orders.
 pub struct Evaluator<'r> {
     rules: &'r RuleSet,
-    /// The rule set's context with `now` bound.
-    context: Context<'r, 'static>,
+    now: DateTime<Utc>,
 }
 
 impl<'r> Evaluator<'r> {
     pub(crate) fn new(rules: &'r RuleSet, now: DateTime<Utc>) -> Self {
-        let mut context = rules.context.new_inner_scope();
-        context.add_variable_from_value("now", now.fixed_offset());
-        Self { rules, context }
+        Self { rules, now }
     }
 
-    /// Runs every rule against `order`. A rule that fails to evaluate is
-    /// skipped and reported; it never blocks the others.
+    /// Prepares the rules to run against `order`; the returned iterator runs
+    /// them. A rule that fails to evaluate is skipped and reported; it never
+    /// blocks the others.
     pub fn evaluate(&self, order: OrderView) -> Evaluation<'r> {
-        metrics::time_evaluation(|| {
-            let context = self.scope(order);
-            let mut evaluation = Evaluation {
-                matched: Vec::new(),
-                skipped: Vec::new(),
-                partner_fees: self
-                    .rules
-                    .max_partner_fee()
-                    .map(|cap| partner_fee::partner_fees(order.partner_fees, cap))
-                    .unwrap_or_default(),
-            };
-            for rule in self.rules.rules() {
-                match Self::evaluate_rule(rule, &context) {
-                    Ok(Some(fees)) => evaluation.matched.push(Match { rule, fees }),
-                    Ok(None) => {}
-                    Err((field, error)) => evaluation.skipped.push(Skipped { rule, field, error }),
-                }
-            }
-            evaluation
-        })
+        let start = Instant::now();
+        let context = self.scope(order);
+        let partner_fees = self
+            .rules
+            .max_partner_fee()
+            .map(|cap| partner_fee::partner_fees(order.partner_fees, cap))
+            .unwrap_or_default();
+        Evaluation {
+            rules: self.rules.rules().iter(),
+            context,
+            elapsed: start.elapsed(),
+            skipped: Vec::new(),
+            partner_fees,
+        }
     }
 
     /// Runs both expressions of every rule against `order`, whatever `when`
@@ -123,8 +159,9 @@ impl<'r> Evaluator<'r> {
         skipped
     }
 
-    fn scope(&self, order: OrderView) -> Context<'_, 'static> {
-        let mut context = self.context.new_inner_scope();
+    fn scope(&self, order: OrderView) -> Context<'r, 'static> {
+        let mut context = self.rules.context.new_inner_scope();
+        context.add_variable_from_value("now", self.now.fixed_offset());
         context.add_variable_as_val("order", order_view::order_view(order));
         context
     }
@@ -260,13 +297,15 @@ mod tests {
         Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap()
     }
 
-    fn names<'r>(evaluation: &Evaluation<'r>) -> Vec<&'r str> {
-        evaluation.matched.iter().map(|m| m.rule.name()).collect()
+    /// The names of every matching rule.
+    fn names(evaluation: Evaluation<'_>) -> Vec<&str> {
+        evaluation.map(|m| m.rule.name()).collect()
     }
 
-    fn matched<'r>(evaluation: &Evaluation<'r>) -> (&'r str, Vec<Fee>) {
-        let Match { rule, fees } = evaluation.matched.first().expect("expected a match");
-        (rule.name(), fees.clone())
+    /// The name and the fees of the first matching rule.
+    fn matched(mut evaluation: Evaluation<'_>) -> (&str, Vec<Fee>) {
+        let Match { rule, fees } = evaluation.next().expect("expected a match");
+        (rule.name(), fees)
     }
 
     fn volume(bps: f64) -> Fee {
@@ -280,15 +319,18 @@ mod tests {
         let rules = rule_set(sample_rules());
         let evaluator = rules.evaluator(after_launch());
 
-        let evaluation = evaluate(&evaluator, &order(USDC, USDT), false);
-        assert_eq!(names(&evaluation), ["Stablecoin swaps", "Default"]);
-        let (rule, fees) = matched(&evaluation);
+        let stable = order(USDC, USDT);
+        assert_eq!(
+            names(evaluate(&evaluator, &stable, false)),
+            ["Stablecoin swaps", "Default"]
+        );
+        let (rule, fees) = matched(evaluate(&evaluator, &stable, false));
         assert_eq!(rule, "Stablecoin swaps");
         assert_eq!(fees, vec![volume(10.)]);
 
-        let evaluation = evaluate(&evaluator, &order(WETH, USDT), false);
-        assert_eq!(names(&evaluation), ["Default"]);
-        let (rule, fees) = matched(&evaluation);
+        let other = order(WETH, USDT);
+        assert_eq!(names(evaluate(&evaluator, &other, false)), ["Default"]);
+        let (rule, fees) = matched(evaluate(&evaluator, &other, false));
         assert_eq!(rule, "Default");
         assert_eq!(
             fees,
@@ -300,12 +342,11 @@ mod tests {
 
         let mut jit = order(USDC, USDT);
         jit.metadata.owner = MAKER;
-        let evaluation = evaluate(&evaluator, &jit, false);
         assert_eq!(
-            names(&evaluation),
+            names(evaluate(&evaluator, &jit, false)),
             ["JIT makers", "Stablecoin swaps", "Default"]
         );
-        let (rule, fees) = matched(&evaluation);
+        let (rule, fees) = matched(evaluate(&evaluator, &jit, false));
         assert_eq!(rule, "JIT makers");
         assert_eq!(fees, vec![]);
     }
@@ -327,7 +368,7 @@ mod tests {
 
         let sequence: Vec<_> = [&large, &small, &jit, &small, &large, &jit]
             .into_iter()
-            .map(|order| names(&evaluate(&evaluator, order, false)))
+            .map(|order| names(evaluate(&evaluator, order, false)))
             .collect();
         assert_eq!(
             sequence,
@@ -343,10 +384,31 @@ mod tests {
     }
 
     #[test]
+    fn threads_share_one_evaluator() {
+        let rules = rule_set(sample_rules());
+        let evaluator = rules.evaluator(after_launch());
+        let orders = [order(USDC, USDT), order(WETH, USDT)];
+        let matches: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = orders
+                .iter()
+                .map(|order| scope.spawn(|| names(evaluate(&evaluator, order, false))))
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        assert_eq!(
+            matches,
+            [vec!["Stablecoin swaps", "Default"], vec!["Default"]]
+        );
+    }
+
+    #[test]
     fn now_is_the_evaluator_time() {
         let rules = rule_set(sample_rules());
         let launch = rules.evaluator(Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap());
-        let (rule, fees) = matched(&evaluate(&launch, &order(USDC, USDT), false));
+        let (rule, fees) = matched(evaluate(&launch, &order(USDC, USDT), false));
         assert_eq!(rule, "Stablecoin launch month");
         assert_eq!(fees, vec![volume(1.)]);
     }
@@ -365,9 +427,10 @@ mod tests {
         let fees = |creation_date: &str| {
             let mut order = order(WETH, USDT);
             order.metadata.creation_date = creation_date.parse().unwrap();
-            let evaluation = evaluate(&evaluator, &order, false);
+            let mut evaluation = evaluate(&evaluator, &order, false);
+            let Match { fees, .. } = evaluation.next().expect("expected a match");
             assert!(evaluation.skipped.is_empty());
-            matched(&evaluation).1
+            fees
         };
         let surplus = |max_volume_bps: f64| {
             vec![Fee::Surplus {
@@ -398,7 +461,7 @@ mod tests {
         })
         .unwrap();
         let evaluator = rules.evaluator(after_launch());
-        let (rule, _) = matched(&evaluate(&evaluator, &order(USDC, WETH), false));
+        let (rule, _) = matched(evaluate(&evaluator, &order(USDC, WETH), false));
         assert_eq!(rule, "Stable sells");
     }
 
@@ -416,16 +479,30 @@ mod tests {
             rule("Broken below", "true", "volume(0.001)"),
         ]);
         let evaluator = rules.evaluator(after_launch());
-        let evaluation = evaluate(&evaluator, &order(WETH, USDT), false);
-        assert_eq!(names(&evaluation), ["Default"]);
-        let (_, fees) = matched(&evaluation);
+        let mut evaluation = evaluate(&evaluator, &order(WETH, USDT), false);
+        let Match { rule, fees } = evaluation.next().expect("expected a match");
+        assert_eq!(rule.name(), "Default");
         assert_eq!(fees, vec![volume(2.)]);
 
-        let skipped: Vec<_> = evaluation
-            .skipped
-            .iter()
-            .map(|skipped| (skipped.rule.name(), skipped.field, skipped.to_string()))
-            .collect();
+        fn skipped<'r>(evaluation: &Evaluation<'r>) -> Vec<(&'r str, Field, String)> {
+            evaluation
+                .skipped
+                .iter()
+                .map(|skipped| (skipped.rule.name(), skipped.field, skipped.to_string()))
+                .collect()
+        }
+        // The first match runs no rule after it.
+        let before_match = skipped(&evaluation);
+        assert!(matches!(
+            before_match[..],
+            [
+                ("Broken when", Field::When, _),
+                ("Not a bool", Field::When, _),
+                ("Broken fee", Field::Fee, _),
+            ]
+        ));
+        assert!(evaluation.next().is_none());
+        let skipped = skipped(&evaluation);
         assert!(matches!(
             skipped[..],
             [
@@ -457,7 +534,7 @@ mod tests {
             "volume(math.greatest(1.0, math.least(10.0, order.sellAmount / 1e5)))",
         )]);
         let evaluator = rules.evaluator(after_launch());
-        let (_, fees) = matched(&evaluate(&evaluator, &order(WETH, USDT), false));
+        let (_, fees) = matched(evaluate(&evaluator, &order(WETH, USDT), false));
         assert_eq!(fees, vec![volume(10.)]);
     }
 
@@ -469,7 +546,7 @@ mod tests {
             "volume(1)",
         )]);
         let evaluator = rules.evaluator(after_launch());
-        let (rule, _) = matched(&evaluate(&evaluator, &order(USDC, WETH), false));
+        let (rule, _) = matched(evaluate(&evaluator, &order(USDC, WETH), false));
         assert_eq!(rule, "Checksummed literal");
     }
 
@@ -482,15 +559,18 @@ mod tests {
         ]);
         let evaluator = rules.evaluator(after_launch());
 
-        let evaluation = evaluate(&evaluator, &order(WETH, USDT), false);
-        assert_eq!(names(&evaluation), ["Default"]);
+        let mut evaluation = evaluate(&evaluator, &order(WETH, USDT), false);
+        assert_eq!(evaluation.next().unwrap().rule.name(), "Default");
+        assert!(evaluation.next().is_none());
         assert!(evaluation.skipped.is_empty());
 
         let mut ethflow = order(WETH, USDT);
         ethflow.metadata.ethflow_data = Some(Default::default());
         ethflow.metadata.fast_path = true;
-        let evaluation = evaluate(&evaluator, &ethflow, false);
-        assert_eq!(names(&evaluation), ["Ethflow", "Fast path", "Default"]);
+        assert_eq!(
+            names(evaluate(&evaluator, &ethflow, false)),
+            ["Ethflow", "Fast path", "Default"]
+        );
     }
 
     #[test]
@@ -503,15 +583,15 @@ mod tests {
         let evaluator = rules.evaluator(after_launch());
 
         let order = order(WETH, USDT);
-        let evaluation = evaluate(&evaluator, &order, false);
-        assert!(evaluation.matched.is_empty());
+        let mut evaluation = evaluate(&evaluator, &order, false);
+        assert!(evaluation.next().is_none());
         assert!(evaluation.skipped.is_empty());
 
         let app_data = AppData {
             app_code: Some("CoW Swap".to_owned()),
             ..Default::default()
         };
-        let evaluation = evaluator.evaluate(OrderView {
+        let mut evaluation = evaluator.evaluate(OrderView {
             order: &order,
             app_data: &app_data,
             partner_fees: &[],
@@ -519,8 +599,9 @@ mod tests {
             canonical_batches: false,
             native_prices: Default::default(),
         });
+        assert_eq!(evaluation.next().unwrap().rule.name(), "CoW Swap");
+        assert!(evaluation.next().is_none());
         assert!(evaluation.skipped.is_empty());
-        assert_eq!(names(&evaluation), ["CoW Swap"]);
     }
 
     #[test]
@@ -538,7 +619,7 @@ mod tests {
                 partner_fees: vec![partner_fee],
                 ..Default::default()
             };
-            let evaluation = evaluator.evaluate(OrderView {
+            let mut evaluation = evaluator.evaluate(OrderView {
                 order: &order,
                 app_data: &app_data,
                 partner_fees: &[],
@@ -546,8 +627,9 @@ mod tests {
                 canonical_batches: false,
                 native_prices: Default::default(),
             });
+            let names: Vec<_> = evaluation.by_ref().map(|m| m.rule.name()).collect();
             assert!(evaluation.skipped.is_empty());
-            names(&evaluation)
+            names
         };
 
         assert_eq!(
@@ -574,7 +656,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-            let evaluation = rules.evaluator(after_launch()).evaluate(OrderView {
+            let mut evaluation = rules.evaluator(after_launch()).evaluate(OrderView {
                 order: &order,
                 app_data: &AppData::default(),
                 partner_fees: &[PartnerFee::Volume { bps: 60 }],
@@ -582,8 +664,8 @@ mod tests {
                 canonical_batches: false,
                 native_prices: Default::default(),
             });
-            assert!(evaluation.matched.is_empty());
-            evaluation.partner_fees
+            assert!(evaluation.next().is_none());
+            evaluation.partner_fees.clone()
         };
 
         let cap = PartnerFees {
@@ -604,16 +686,16 @@ mod tests {
         ]);
         let evaluator = rules.evaluator(after_launch());
         let order = order(WETH, USDT);
-        assert_eq!(names(&evaluate(&evaluator, &order, true)), ["Inside"]);
-        assert_eq!(names(&evaluate(&evaluator, &order, false)), ["Outside"]);
+        assert_eq!(names(evaluate(&evaluator, &order, true)), ["Inside"]);
+        assert_eq!(names(evaluate(&evaluator, &order, false)), ["Outside"]);
     }
 
     #[test]
     fn no_rules_means_no_fee() {
         let rules = rule_set(vec![]);
         let evaluator = rules.evaluator(after_launch());
-        let evaluation = evaluate(&evaluator, &order(WETH, USDT), false);
-        assert!(evaluation.matched.is_empty());
+        let mut evaluation = evaluate(&evaluator, &order(WETH, USDT), false);
+        assert!(evaluation.next().is_none());
         assert!(evaluation.skipped.is_empty());
     }
 }
