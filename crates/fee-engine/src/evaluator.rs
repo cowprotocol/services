@@ -111,8 +111,7 @@ pub enum RuleError {
     NotAFee(#[from] FeeError),
 }
 
-/// A [`RuleSet`] at a fixed `now`, ready to evaluate orders. It keeps no
-/// state of an order, so threads can share one evaluator.
+/// A [`RuleSet`] at a fixed `now`, ready to evaluate orders.
 pub struct Evaluator<'r> {
     rules: &'r RuleSet,
     now: DateTime<Utc>,

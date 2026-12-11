@@ -134,9 +134,9 @@ name to the rule text in git, the host must log which rules file it loaded.
 
 ## Names bound once
 
-`RuleSet::evaluator` binds the names in this section once. Each order is
-then evaluated in a child scope on top of them, which adds the names of the
-next section.
+`RuleSet::new` binds the names in this section once, except `now`. Each
+order is then evaluated in a child scope on top of them, which adds `now` and
+the names of the next section.
 
 ### The CEL standard library
 
@@ -227,8 +227,8 @@ when: now > timestamp(order.creationDate) + duration("24h")
 
 ## Names bound per order
 
-`Evaluator::evaluate` binds these in a child scope and drops them after the
-order.
+`Evaluator::evaluate` binds these in a child scope. The `Evaluation` holds
+that scope and drops it with itself.
 
 ### `order`
 
