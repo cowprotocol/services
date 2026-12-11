@@ -21,7 +21,7 @@ jobs:
     steps:
       - id: message
         env:
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_CARGO_AUDIT_BOT_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           CREATED_AT: ${{ github.event.pull_request.created_at }}
         run: |
@@ -39,7 +39,7 @@ jobs:
         uses: slackapi/slack-github-action@45a88b9581bfab2566dc881e2cd66d334e621e2c # v3.0.3
         with:
           method: reactions.add
-          token: ${{ secrets.SLACK_BOT_TOKEN }}
+          token: ${{ secrets.SLACK_CARGO_AUDIT_BOT_TOKEN }}
           errors: true
           payload: |
             channel: ${{ env.SLACK_CHANNEL }}
