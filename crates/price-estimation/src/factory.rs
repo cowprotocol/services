@@ -22,7 +22,7 @@ use {
     },
     alloy::primitives::Address,
     anyhow::{Context as _, Result},
-    configs::price_estimation::PriceEstimation,
+    configs::price_estimation::{PriceEstimation, QuoteVerificationMode},
     contracts::{GPv2Settlement, WETH9},
     ethrpc::{Web3, alloy::ProviderLabelingExt, block_stream::CurrentBlockWatcher},
     gas_price_estimation::GasPriceEstimating,
@@ -414,10 +414,10 @@ impl<'a> PriceEstimatorFactory<'a> {
         gas: Arc<dyn GasPriceEstimating>,
     ) -> Result<Arc<CompetitionEstimator<Arc<dyn PriceEstimating>>>> {
         let estimators = self.get_estimators(solvers, |entry| &entry.unverified)?;
-        Ok(Arc::new(self.sanitized_competition(
-            estimators,
-            PriceRanking::BestBangForBuck { native, gas },
-        )))
+        Ok(Arc::new(
+            self.sanitized_competition(estimators, PriceRanking::BestBangForBuck { native, gas })
+                .with_verification(QuoteVerificationMode::Unverified),
+        ))
     }
 
     pub fn fast_price_estimator(
@@ -430,6 +430,7 @@ impl<'a> PriceEstimatorFactory<'a> {
         let estimators = self.get_estimators(solvers, |entry| &entry.unverified)?;
         Ok(Arc::new(
             self.sanitized_competition(estimators, PriceRanking::BestBangForBuck { native, gas })
+                .with_verification(QuoteVerificationMode::Unverified)
                 .with_early_return(fast_price_estimation_results_required),
         ))
     }

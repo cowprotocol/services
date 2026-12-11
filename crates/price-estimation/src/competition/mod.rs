@@ -49,13 +49,14 @@ impl<T: Send + Sync + 'static> CompetitionEstimator<T> {
             stages,
             usable_results_for_early_return: NonZeroUsize::MAX,
             ranking,
-            verification_mode: QuoteVerificationMode::Unverified,
+            verification_mode: QuoteVerificationMode::default(),
         }
     }
 
     /// Configures if verified price estimates should be ranked higher than
     /// unverified ones even if the price is worse.
-    /// Per default verified quotes do not get preferred.
+    /// Verified quotes are preferred by default; pass
+    /// [`QuoteVerificationMode::Unverified`] to rank purely by price.
     pub fn with_verification(self, mode: QuoteVerificationMode) -> Self {
         Self {
             verification_mode: mode,
