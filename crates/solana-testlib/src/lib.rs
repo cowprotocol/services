@@ -9,6 +9,7 @@ use {
         program_pack::Pack,
         pubkey::Pubkey,
         signer::keypair::{Keypair, write_keypair_file},
+        transaction::VersionedTransaction,
     },
     spl_token_2022_interface::{
         extension::{BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut},
@@ -25,6 +26,17 @@ pub fn temp_keypair() -> NamedTempFile {
     let file = NamedTempFile::new().expect("create temp file");
     write_keypair_file(&Keypair::new(), file.path()).expect("write keypair");
     file
+}
+
+/// Whether each signature slot verifies against its signer and the message.
+pub fn signature_results(transaction: &VersionedTransaction) -> Vec<bool> {
+    let message = transaction.message.serialize();
+    transaction
+        .signatures
+        .iter()
+        .zip(transaction.message.static_account_keys())
+        .map(|(signature, key)| signature.verify(key.as_ref(), &message))
+        .collect()
 }
 
 /// An initialized mint of the classic SPL token program with `decimals`.

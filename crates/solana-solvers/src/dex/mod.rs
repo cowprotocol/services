@@ -7,7 +7,7 @@ pub mod bitget;
 mod dto;
 pub mod jupiter;
 
-use solana_sdk::{instruction::Instruction, pubkey::Pubkey};
+use solana_sdk::{instruction::Instruction, pubkey::Pubkey, transaction::VersionedTransaction};
 
 /// A single order to quote, distilled from the auction.
 #[derive(Debug, Clone)]
@@ -164,6 +164,17 @@ impl Dex {
             Dex::Bitget(bitget) => bitget.swap(quote, user).await,
         }
     }
+
+    /// Add the signatures a swap's other signers owe on `transaction`.
+    pub async fn cosign(
+        &self,
+        transaction: &VersionedTransaction,
+    ) -> Result<VersionedTransaction, Error> {
+        match self {
+            Dex::Jupiter(_) => Err(Error::CosignNotSupported),
+            Dex::Bitget(bitget) => bitget.cosign(transaction).await,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,6 +185,8 @@ pub enum Error {
     NotFound,
     #[error("order type is not supported")]
     OrderNotSupported,
+    #[error("co-signing is not supported")]
+    CosignNotSupported,
     #[error("rate limited")]
     RateLimited,
     #[error("dex api error {status}: {body}")]
@@ -187,7 +200,7 @@ pub enum Error {
     Dex { code: i64, message: String },
     #[error("invalid config: {0}")]
     InvalidConfig(&'static str),
-    #[error("malformed swap response: {0}")]
+    #[error("malformed dex response: {0}")]
     BadResponse(String),
     #[error(transparent)]
     Http(#[from] reqwest::Error),
