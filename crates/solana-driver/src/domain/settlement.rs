@@ -76,11 +76,11 @@ pub struct Settlement {
 /// buy-mint ATAs), then runs `BeginSettle` (pulls sell tokens into the payer's
 /// sell ATAs and the buy orders' protocol fees into their sell-mint buffers),
 /// the solver interactions, the funding of the native SOL buffer for native
-/// SOL buys, and `FinalizeSettle` (pushes buy tokens out of the buy-mint
-/// buffer PDAs and native SOL out of the native SOL buffer). It
-/// is a v1 transaction: no lookup tables, and its compute budget (the
-/// solution's optional unit limit and the driver's priority fee) in the
-/// message config.
+/// SOL buys, `FinalizeSettle` (pushes buy tokens out of the buy-mint
+/// buffer PDAs and native SOL out of the native SOL buffer), and the tip to a
+/// bundle endpoint, if any. It is a v1 transaction: no lookup tables, and its
+/// compute budget (the solution's optional unit limit and the driver's
+/// priority fee) in the message config.
 pub(crate) struct ResolvedSettlement {
     settlement: Settlement,
     /// The fee payer, who also signs `BeginSettle` as the solver.
@@ -96,6 +96,18 @@ pub(crate) struct ResolvedSettlement {
     /// The largest share of the native SOL payouts that the payer's own SOL
     /// covers when the swap output falls short. `None` covers nothing.
     max_native_shortfall: Option<MaxNativeShortfall>,
+    /// What the payer tips a bundle endpoint. `None` tips nothing.
+    tip: Option<Tip>,
+}
+
+/// The payer's tip to a bundle endpoint for landing the settlement: a
+/// transfer inside the settlement, so it is paid only if the settlement
+/// lands, and then whichever way it got there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tip {
+    /// One of the endpoint's tip accounts.
+    pub(crate) account: Pubkey,
+    pub(crate) lamports: u64,
 }
 
 /// The token program of every mint in [`Settlement::mints`].
@@ -186,6 +198,7 @@ impl Settlement {
             missing_atas,
             token_programs,
             max_native_shortfall: None,
+            tip: None,
         })
     }
 
@@ -257,6 +270,12 @@ impl ResolvedSettlement {
     /// Let the payer's own SOL cover native SOL payout shortfalls up to `max`.
     pub(crate) fn with_max_native_shortfall(mut self, max: Option<MaxNativeShortfall>) -> Self {
         self.max_native_shortfall = max;
+        self
+    }
+
+    /// Have the payer tip a bundle endpoint.
+    pub(crate) fn with_tip(mut self, tip: Option<Tip>) -> Self {
+        self.tip = tip;
         self
     }
 
@@ -359,14 +378,24 @@ impl ResolvedSettlement {
             begin_ix_index,
             &settlement_orders,
         ));
+        // The program checks nothing outside the `BeginSettle` and
+        // `FinalizeSettle` pair, and as the last instruction the tip shifts
+        // neither index.
+        if let Some(tip) = self.tip {
+            instructions.push(transfer(&payer, &tip.account, tip.lamports));
+        }
 
         Ok(instructions)
     }
 
     /// The accounts the settlement transaction locks as writable, the fee
     /// payer first: the accounts whose recent prioritization fees price it.
+    /// The tip account is left out: what the endpoint's other users pay to
+    /// write it says nothing about the settlement's route.
     pub(crate) fn writable_accounts(&self) -> Result<Vec<Pubkey>, Error> {
-        Ok(writable_accounts(self.payer, &self.instructions()?))
+        let mut accounts = writable_accounts(self.payer, &self.instructions()?);
+        accounts.retain(|account| self.tip.is_none_or(|tip| tip.account != *account));
+        Ok(accounts)
     }
 
     /// The compute unit limit the settlement declares and prices its priority
@@ -1209,7 +1238,40 @@ mod tests {
             missing_buffers: Vec::new(),
             missing_atas: Vec::new(),
             max_native_shortfall: None,
+            tip: None,
         }
+    }
+
+    /// The tip is a transfer from the payer behind the instructions of the
+    /// settlement without one. The tip account stays out of the accounts that
+    /// price the priority fee.
+    #[test]
+    fn the_tip_is_the_last_instruction() {
+        let program_id = pubkey(0xaa);
+        let payer = pubkey(0xbb);
+        let order = test_order(&program_id);
+        let resolved = || {
+            let settlement =
+                test_settlement(slice::from_ref(&order), &[trade(order.uid, 1_000, 2_000)])
+                    .unwrap();
+            resolve_for_test(settlement, payer)
+        };
+        let tip = Tip {
+            account: pubkey(0xcc),
+            lamports: 1_000_000,
+        };
+        let tipped = resolved().with_tip(Some(tip));
+
+        let mut instructions = tipped.instructions().unwrap();
+        assert_eq!(
+            instructions.pop(),
+            Some(transfer(&payer, &tip.account, tip.lamports))
+        );
+        assert_eq!(instructions, resolved().instructions().unwrap());
+        assert_eq!(
+            tipped.writable_accounts().unwrap(),
+            resolved().writable_accounts().unwrap()
+        );
     }
 
     /// Both settlement instructions name the state PDA of the settlement's
@@ -2077,6 +2139,7 @@ mod tests {
             missing_buffers,
             missing_atas,
             max_native_shortfall: None,
+            tip: None,
         };
 
         let instructions = resolved.instructions().unwrap();
@@ -2192,6 +2255,7 @@ mod tests {
                 mint: order.buy_token,
             }],
             max_native_shortfall: None,
+            tip: None,
         };
 
         let instructions = resolved.instructions().unwrap();
@@ -2513,6 +2577,7 @@ mod tests {
                 (token_2022.buy_token, TokenProgram::Token2022),
             ])),
             max_native_shortfall: None,
+            tip: None,
         };
 
         let instructions = resolved.instructions().unwrap();
@@ -2620,6 +2685,7 @@ mod tests {
                 (native_mint::ID, TokenProgram::SplToken),
             ])),
             max_native_shortfall: None,
+            tip: None,
         };
 
         let instructions = resolved.instructions().unwrap();

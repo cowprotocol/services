@@ -41,6 +41,14 @@ compute-unit-limit-headroom-units = 20000
 # Sent to the endpoints in the `X-Api-Key` header: the key itself, or `%NAME`
 # to read it from that environment variable. Omit for no key.
 # api-key = "%BUNDLES_API_KEY"
+# The endpoints' tip accounts. A settlement tips one of them, picked at
+# random.
+# tip-accounts = ["<tip account address>"]
+# What a settlement tips, in lamports. The tip is an instruction of the
+# settlement, so the solver pays it wherever the settlement lands. The driver
+# cuts it from the fills like the network fee, a solver whose `fee-handler` is
+# "solver" prices it itself.
+# tip-lamports = 1000000
 
 [http]
 bind-address = "0.0.0.0:8080"

@@ -14,6 +14,7 @@ use {
         deserialize_solana_pubkey_b58,
         deserialize_url_with_trailing_slash,
     },
+    serde_with::{DisplayFromStr, serde_as},
     solana_sdk::pubkey::Pubkey,
     std::{net::SocketAddr, num::NonZero, path::Path, time::Duration},
     tokio::fs,
@@ -52,6 +53,12 @@ pub async fn load(path: &Path) -> Config {
         (1..=MAX_COMPUTE_UNIT_LIMIT).contains(&priority_fee.default_compute_unit_limit),
         "priority-fee: default-compute-unit-limit is outside 1..={MAX_COMPUTE_UNIT_LIMIT}"
     );
+    if let Some(bundles) = &config.bundles {
+        assert!(
+            !bundles.tip_accounts.is_empty(),
+            "bundles: tip-accounts is empty"
+        );
+    }
     config
 }
 
@@ -122,7 +129,8 @@ pub struct Rpc {
 
 /// `sendBundle` endpoints, which land the transactions of a bundle in order
 /// within one slot or not at all.
-#[derive(Debug, Deserialize)]
+#[serde_as]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Bundles {
     /// The `sendBundle` endpoints. Every bundle goes to all of them at once.
@@ -133,6 +141,15 @@ pub struct Bundles {
     /// key.
     #[serde(default)]
     pub api_key: Option<Env<String, true>>,
+    /// The endpoints' tip accounts. A settlement tips one of them, picked at
+    /// random so that settlements in flight do not all lock the same one.
+    #[serde_as(as = "Vec<DisplayFromStr>")]
+    pub tip_accounts: Vec<Pubkey>,
+    /// What a settlement tips, in lamports. The tip is an instruction of the
+    /// settlement, so the solver pays it wherever the settlement lands, and
+    /// the fills of a solver whose fee handler is the driver are cut by it
+    /// like by the network fee.
+    pub tip_lamports: u64,
 }
 
 /// HTTP API server configuration.
@@ -232,6 +249,8 @@ mod tests {
             r#"
             endpoints = ["https://bundles.example.com"]
             api-key = "secret"
+            tip-accounts = ["11111111111111111111111111111111"]
+            tip-lamports = 10000
             "#,
         )
         .unwrap();
@@ -239,6 +258,7 @@ mod tests {
             bundles.api_key.as_deref().map(String::as_str),
             Some("secret")
         );
+        assert_eq!(bundles.tip_accounts, [Pubkey::default()]);
         assert!(!format!("{bundles:?}").contains("secret"));
     }
 

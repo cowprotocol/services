@@ -13,19 +13,20 @@ use {
         program_error::ProgramError,
         protocol_fee,
         quote,
-        settlement::{self, ResolveError, writable_accounts},
+        settlement::{self, ResolveError, Tip, writable_accounts},
         slot::Slot,
         solution::{Solution, Trade},
     },
     crate::infra::{
         blockchain::{BundleSimulation, InvalidMintReason, Solana},
-        config::FeeHandler,
+        config::{Bundles, FeeHandler},
         solver::Solver,
     },
     base64::{Engine, prelude::BASE64_STANDARD},
     cow_solana_rpc::{RpcPrioritizationFee, UiTransactionError},
     itertools::Itertools,
     moka::sync::Cache,
+    rand::seq::IndexedRandom,
     solana_sdk::{
         message::{VersionedMessage, v1},
         pubkey::Pubkey,
@@ -83,6 +84,8 @@ pub(crate) struct Competition {
     /// auction.
     buy_token_accounts: BuyTokenAccountCache,
     priority_fee: PriorityFeePolicy,
+    /// The bundle settings. `None` without bundle endpoints.
+    bundles: Option<Bundles>,
     solutions: Cache<Key, CachedSolution>,
 }
 
@@ -92,18 +95,30 @@ impl Competition {
         blockchain: Arc<Solana>,
         buy_token_accounts: BuyTokenAccountCache,
         priority_fee: PriorityFeePolicy,
+        bundles: Option<Bundles>,
     ) -> Self {
         Self {
             solver,
             blockchain,
             buy_token_accounts,
             priority_fee,
+            bundles,
             solutions: Cache::builder().time_to_live(SOLUTION_CACHE_TTL).build(),
         }
     }
 
     pub fn solver_name(&self) -> &str {
         self.solver.name()
+    }
+
+    /// What a settlement tips, to one of the bundle endpoints' tip accounts
+    /// picked at random. `None` without bundle endpoints.
+    fn tip(&self) -> Option<Tip> {
+        let bundles = self.bundles.as_ref()?;
+        Some(Tip {
+            account: *bundles.tip_accounts.choose(&mut rand::rng())?,
+            lamports: bundles.tip_lamports,
+        })
     }
 
     fn count_solution(&self, outcome: &str) {
@@ -404,7 +419,8 @@ impl Competition {
         let resolved = settlement
             .resolve_accounts(&self.blockchain, self.solver.pubkey())
             .await?
-            .with_max_native_shortfall(self.solver.max_native_shortfall());
+            .with_max_native_shortfall(self.solver.max_native_shortfall())
+            .with_tip(self.tip());
         // The simulation skips signature checks and replaces every blockhash,
         // so an unsigned transaction saves the signing and the fetch.
         bundle.push(resolved.unsigned()?);
@@ -567,23 +583,34 @@ impl Competition {
     /// The network fee the limit legs sent to the engine are moved by, before
     /// any route is known: the signature fee plus the priority fee at the
     /// policy's default compute unit limit over the fees lately paid
-    /// cluster-wide, or the budget when that is over it. Cluster-wide fees
-    /// floor what any route's accounts pay, so a fill priced at the same
-    /// units, see [`Self::network_fee_at`], pays at least this much, and a
-    /// fill on the moved limit whose route pays more is dropped. The fees
-    /// also price the cut of a solution whose own fee read failed: such a
-    /// fill is kept when its route pays more, and only `settle` checks the
-    /// route against the budget.
+    /// cluster-wide, or the budget when that is over it, plus the bundle
+    /// tip. Cluster-wide fees floor what any route's accounts pay, so a fill
+    /// priced at the same units, see [`Self::network_fee_at`], pays at least
+    /// this much, and a fill on the moved limit whose route pays more is
+    /// dropped. The fees also price the cut of a solution whose own fee read
+    /// failed: such a fill is kept when its route pays more, and only
+    /// `settle` checks the route against the budget.
     fn network_fee_reserve(&self, fees: &[RpcPrioritizationFee]) -> u64 {
-        self.priority_fee.estimate(fees, None).map_or_else(
-            |_| self.priority_fee.max_network_fee(),
-            |estimate| estimate.network_fee(),
-        )
+        self.priority_fee
+            .estimate(fees, None)
+            .map_or_else(
+                |_| self.priority_fee.max_network_fee(),
+                |estimate| estimate.network_fee(),
+            )
+            .saturating_add(self.tip_lamports())
+    }
+
+    /// The lamports a settlement tips, none without bundle endpoints.
+    fn tip_lamports(&self) -> u64 {
+        self.bundles
+            .as_ref()
+            .map_or(0, |bundles| bundles.tip_lamports)
     }
 
     /// The network fee of settling `solution`, in lamports: the signature fee
     /// plus the priority fee over the accounts its interactions write, at its
-    /// compute unit estimate, or else the policy's default.
+    /// compute unit estimate, or else the policy's default, plus the bundle
+    /// tip. The tip is outside the priority fee budget.
     pub async fn network_fee(&self, solution: &Solution) -> Result<u64, Error> {
         let fees = self.prioritization_fees(solution).await?;
         Ok(self.network_fee_at(&fees, solution)?)
@@ -612,7 +639,7 @@ impl Competition {
         solution: &Solution,
     ) -> Result<u64, priority_fee::OverBudget> {
         let estimate = self.priority_fee.estimate(fees, solution.cu_estimate)?;
-        let network_fee = estimate.network_fee();
+        let network_fee = estimate.network_fee().saturating_add(self.tip_lamports());
         tracing::debug!(
             solution_id = solution.id,
             compute_unit_price = estimate.compute_unit_price,
@@ -661,7 +688,8 @@ impl Competition {
         let resolved = settlement
             .resolve_accounts(&self.blockchain, self.solver.pubkey())
             .await?
-            .with_max_native_shortfall(self.solver.max_native_shortfall());
+            .with_max_native_shortfall(self.solver.max_native_shortfall())
+            .with_tip(self.tip());
         Ok(resolved.unsigned()?)
     }
 
@@ -781,7 +809,8 @@ impl Competition {
         let resolved = settlement
             .resolve_accounts(&self.blockchain, self.solver.pubkey())
             .await?
-            .with_max_native_shortfall(self.solver.max_native_shortfall());
+            .with_max_native_shortfall(self.solver.max_native_shortfall())
+            .with_tip(self.tip());
 
         let compute_unit_limit = resolved.compute_unit_limit()?;
         let (estimate, blockhash) = tokio::try_join!(
