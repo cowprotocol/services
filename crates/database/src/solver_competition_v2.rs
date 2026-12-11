@@ -1130,22 +1130,26 @@ mod tests {
         let solution_uid = 2; // winning solution holding order 2
         let deadline_block = 10; // still ahead of the queried block (5) below
         let solver: Address = Default::default();
+        let start_timestamp = chrono::Utc::now();
         settlement_executions::insert(
             &mut db,
             auction_id,
             solver,
             solution_uid,
-            chrono::Utc::now(), // start_timestamp
-            5,                  // start_block
+            start_timestamp, // start_timestamp
+            5,               // start_block
             deadline_block,
         )
         .await
         .unwrap();
-        settlement_executions::update(
+        settlement_executions::upsert(
             &mut db,
             auction_id,
             solver,
             solution_uid,
+            start_timestamp,
+            5,
+            deadline_block,
             chrono::Utc::now(),                          // end_timestamp
             6,                                           // end_block
             "driver failed: FailedToSubmit".to_string(), // non-success outcome
@@ -1159,5 +1163,103 @@ mod tests {
             "order should be released from in-flight after a failed submission, got \
              {after_failed_submission:?}"
         );
+    }
+
+    /// The end write is an upsert and the start write is `ON CONFLICT DO
+    /// NOTHING`, so their order does not matter: even if the end write lands
+    /// first (or the start insert fails), the row ends up with a non-NULL
+    /// outcome and `fetch_in_flight_orders` releases the order.
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_settlement_execution_writes_are_order_independent() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        let order_uid = ByteArray([2; 56]);
+        let solutions = vec![Solution {
+            uid: 2,
+            id: 1.into(),
+            orders: vec![Order {
+                uid: order_uid,
+                ..Default::default()
+            }],
+            is_winner: true,
+            ..Default::default()
+        }];
+        crate::auction::save(
+            &mut db,
+            crate::auction::Auction {
+                id: 1,
+                block: 5,
+                deadline: 10,
+                order_uids: Default::default(),
+                price_tokens: Default::default(),
+                price_values: Default::default(),
+                surplus_capturing_jit_order_owners: Default::default(),
+                penalty_caps_native: None,
+                fast_path_quote_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        save(&mut db, 1, &solutions).await.unwrap();
+
+        let auction_id = 1;
+        let solution_uid = 2;
+        let solver: Address = Default::default();
+        let start_timestamp = chrono::Utc::now();
+
+        // End write first: creates the row on its own.
+        settlement_executions::upsert(
+            &mut db,
+            auction_id,
+            solver,
+            solution_uid,
+            start_timestamp,
+            5,
+            10,
+            chrono::Utc::now(),
+            6,
+            "driver failed: FailedToSubmit".to_string(),
+        )
+        .await
+        .unwrap();
+        // Start write second: must not clobber the end fields.
+        settlement_executions::insert(
+            &mut db,
+            auction_id,
+            solver,
+            solution_uid,
+            start_timestamp,
+            5,
+            10,
+        )
+        .await
+        .unwrap();
+
+        let released = fetch_in_flight_orders(&mut db, 5).await.unwrap();
+        assert!(
+            released.is_empty(),
+            "order should be released from in-flight regardless of write order, got {released:?}"
+        );
+
+        let executions = settlement_executions::read_by_auction_ids(&mut db, &[auction_id])
+            .await
+            .unwrap();
+        assert_eq!(executions.len(), 1);
+        let execution = &executions[0];
+        assert_eq!(
+            execution.start_timestamp.timestamp(),
+            start_timestamp.timestamp()
+        );
+        assert_eq!(execution.start_block, 5);
+        assert_eq!(execution.deadline_block, 10);
+        assert_eq!(execution.end_block, Some(6));
+        assert_eq!(
+            execution.outcome.as_deref(),
+            Some("driver failed: FailedToSubmit")
+        );
+        assert!(execution.end_timestamp.is_some());
     }
 }

@@ -18,6 +18,9 @@ pub struct SettlementExecution {
     pub outcome: Option<String>,
 }
 
+/// Inserts the start of a settlement execution. `ON CONFLICT DO NOTHING`
+/// keeps this write order independent with respect to [`upsert`]: if the end
+/// write already created the row this is a no-op.
 #[instrument(skip_all)]
 pub async fn insert(
     ex: &mut PgConnection,
@@ -31,6 +34,7 @@ pub async fn insert(
     const QUERY: &str = r#"
 INSERT INTO settlement_executions (auction_id, solver, solution_uid, start_timestamp, start_block, deadline_block)
 VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (auction_id, solver, solution_uid) DO NOTHING
     ;"#;
 
     sqlx::query(QUERY)
@@ -46,26 +50,41 @@ VALUES ($1, $2, $3, $4, $5, $6)
     Ok(())
 }
 
+/// Writes the end of a settlement execution. Implemented as an upsert so the
+/// write is order independent with respect to [`insert`]: if the started
+/// insert has not committed yet (or failed entirely) this creates the row
+/// with the start fields, otherwise it only fills in the end fields.
 #[instrument(skip_all)]
-pub async fn update(
+pub async fn upsert(
     ex: &mut PgConnection,
     auction_id: AuctionId,
     solver: Address,
     solution_uid: i64,
+    start_timestamp: DateTime<Utc>,
+    start_block: i64,
+    deadline_block: i64,
     end_timestamp: DateTime<Utc>,
     end_block: i64,
     outcome: String,
 ) -> Result<(), sqlx::Error> {
     const QUERY: &str = r#"
-UPDATE settlement_executions
-SET end_timestamp = $4, end_block = $5, outcome = $6
-WHERE auction_id = $1 AND solver = $2 AND solution_uid = $3
+INSERT INTO settlement_executions
+    (auction_id, solver, solution_uid, start_timestamp, start_block, deadline_block,
+     end_timestamp, end_block, outcome)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (auction_id, solver, solution_uid) DO UPDATE
+SET end_timestamp = EXCLUDED.end_timestamp,
+    end_block = EXCLUDED.end_block,
+    outcome = EXCLUDED.outcome
     ;"#;
 
     sqlx::query(QUERY)
         .bind(auction_id)
         .bind(solver)
         .bind(solution_uid)
+        .bind(start_timestamp)
+        .bind(start_block)
+        .bind(deadline_block)
         .bind(end_timestamp)
         .bind(end_block)
         .bind(outcome)
@@ -191,22 +210,28 @@ mod tests {
         let end_block_a = 8;
         let success_outcome = "success".to_string();
         let failure_outcome = "failure".to_string();
-        update(
+        upsert(
             &mut db,
             auction_id,
             solver_a,
             1,
+            start_timestamp,
+            start_block,
+            deadline_block,
             end_timestamp_a,
             end_block_a,
             success_outcome.clone(),
         )
         .await
         .unwrap();
-        update(
+        upsert(
             &mut db,
             auction_id,
             solver_a,
             2,
+            start_timestamp,
+            start_block,
+            deadline_block,
             end_timestamp_a,
             end_block_a,
             failure_outcome.clone(),
@@ -216,11 +241,14 @@ mod tests {
 
         let end_timestamp_b = now_truncated_to_microseconds();
         let end_block_b = 10;
-        update(
+        upsert(
             &mut db,
             auction_id,
             solver_b,
             1,
+            start_timestamp,
+            start_block,
+            deadline_block,
             end_timestamp_b,
             end_block_b,
             success_outcome.clone(),
