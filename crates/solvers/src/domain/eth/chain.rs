@@ -11,7 +11,6 @@ pub enum ChainId {
     Avalanche = 43114,
     Optimism = 10,
     Polygon = 137,
-    Linea = 59144,
     Plasma = 9745,
     Ink = 57073,
     Robinhood = 4663,
@@ -28,7 +27,6 @@ impl ChainId {
             43114 => Ok(Self::Avalanche),
             10 => Ok(Self::Optimism),
             137 => Ok(Self::Polygon),
-            59144 => Ok(Self::Linea),
             9745 => Ok(Self::Plasma),
             57073 => Ok(Self::Ink),
             4663 => Ok(Self::Robinhood),
@@ -47,7 +45,6 @@ impl ChainId {
             ChainId::Avalanche => "43114",
             ChainId::Optimism => "10",
             ChainId::Polygon => "137",
-            ChainId::Linea => "59144",
             ChainId::Plasma => "9745",
             ChainId::Ink => "57073",
             ChainId::Robinhood => "4663",
@@ -132,10 +129,6 @@ mod tests {
             ChainId::Polygon
         );
         assert_eq!(
-            serde_json::from_value::<ChainId>(59144.into()).unwrap(),
-            ChainId::Linea
-        );
-        assert_eq!(
             serde_json::from_value::<ChainId>(9745.into()).unwrap(),
             ChainId::Plasma
         );
@@ -179,10 +172,6 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ChainId>("137").unwrap(),
             ChainId::Polygon
-        );
-        assert_eq!(
-            serde_json::from_str::<ChainId>("59144").unwrap(),
-            ChainId::Linea
         );
         assert_eq!(
             serde_json::from_str::<ChainId>("9745").unwrap(),

@@ -70,7 +70,7 @@ fee.
 
 A rule can have `specific-to`, a list of chain names, each as
 `chain::Chain::as_str` gives it: `mainnet`, `gnosis`, `sepolia`,
-`arbitrum-one`, `base`, `bnb`, `avalanche`, `optimism`, `polygon`, `linea`,
+`arbitrum-one`, `base`, `bnb`, `avalanche`, `optimism`, `polygon`,
 `plasma`, `ink`, `robinhood` or `hardhat` (local tests). Gnosis Chain is
 `gnosis`, not `xdai`. Any other name, or an empty list, is refused:
 `load_rules_from_str` gives a `Toml` error, and `load_rules_toml` gives a
