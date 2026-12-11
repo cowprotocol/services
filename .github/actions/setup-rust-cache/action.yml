@@ -40,10 +40,9 @@ runs:
         # Only write to the cache if running on main
         save-if: ${{ github.ref == 'refs/heads/main' }}
 
-    # On main, a new cache key starts from an empty target directory, so the
-    # cache it saves holds only this build. rust-cache prunes artifacts by crate
-    # name, so a target directory restored from an older key would keep every
-    # older build of each crate and grow with each new key.
+    # Main saves a new cache after a change to `Cargo.lock` or a `Cargo.toml`.
+    # Start that cache from an empty target directory, or it also keeps the
+    # builds of the previous cache and grows with every Cargo change.
     - if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
       shell: bash
       run: rm -rf target
