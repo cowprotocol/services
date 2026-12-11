@@ -65,8 +65,8 @@ filter = "info,solana_orderbook=debug"
 # quoted order's creation. Omit the section to leave every quote unverified.
 # Requires the [rpc] section.
 # [quote-verification]
-# Whether a verified quote outranks an unverified one: "unverified" (the
-# default, the amounts alone rank) or "prefer".
+# Whether a verified quote outranks an unverified one: "prefer" (the
+# default) or "unverified" (the amounts alone rank).
 # mode = "prefer"
 # A node with the Jito simulateBundle extension.
 # bundle-endpoint = "https://bundles.example.com"
