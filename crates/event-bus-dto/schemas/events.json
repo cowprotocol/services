@@ -95,7 +95,7 @@
           {
             "properties": {
               "gas": {
-                "description": "Decimal-encoded gas estimate.",
+                "description": "Decimal-encoded gas estimate on EVM chains, the network fee in\nlamports on Solana.",
                 "type": "string"
               },
               "outAmount": {
@@ -145,14 +145,14 @@
             "type": "string"
           },
           "from": {
-            "description": "Caller address (hex-encoded, including the `0x` prefix).",
+            "description": "Caller address: hex with the `0x` prefix on EVM chains, base58 on\nSolana.",
             "type": "string"
           },
           "query": {
             "$ref": "#/$defs/QueryFields"
           },
           "quoteId": {
-            "description": "Absent when the estimator failed, and for estimates no solver produced\n(trivial ETH/WETH quotes).",
+            "description": "Absent when the estimator failed, for estimates no solver produced\n(trivial ETH/WETH quotes), and on Solana, which stores only the winner.",
             "format": "int64",
             "type": [
               "integer",
@@ -163,7 +163,7 @@
             "$ref": "#/$defs/EstimateResult"
           },
           "solver": {
-            "description": "Settlement address of the solver behind `estimator`.\nAbsent when the estimator failed, and for estimates no solver produced\n(trivial ETH/WETH quotes).",
+            "description": "Settlement address of the solver behind `estimator` (base58 on\nSolana). Absent when the estimator failed, and for estimates no solver\nproduced (trivial ETH/WETH quotes).",
             "type": [
               "string",
               "null"
@@ -189,7 +189,7 @@
       "QueryFields": {
         "properties": {
           "buyToken": {
-            "description": "Hex-encoded buy token address.",
+            "description": "Buy token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           },
           "inAmount": {
@@ -200,7 +200,7 @@
             "$ref": "#/$defs/OrderKind"
           },
           "sellToken": {
-            "description": "Hex-encoded sell token address.",
+            "description": "Sell token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           }
         },
@@ -324,7 +324,7 @@
       "QueryFields": {
         "properties": {
           "buyToken": {
-            "description": "Hex-encoded buy token address.",
+            "description": "Buy token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           },
           "inAmount": {
@@ -335,7 +335,7 @@
             "$ref": "#/$defs/OrderKind"
           },
           "sellToken": {
-            "description": "Hex-encoded sell token address.",
+            "description": "Sell token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           }
         },
@@ -365,7 +365,7 @@
             ]
           },
           "from": {
-            "description": "Caller address (hex-encoded, including the `0x` prefix).",
+            "description": "Caller address: hex with the `0x` prefix on EVM chains, base58 on\nSolana.",
             "type": "string"
           },
           "priceQuality": {
@@ -395,6 +395,175 @@
     "properties": {
       "body": {
         "$ref": "#/$defs/QuoteRequestedEvent"
+      },
+      "requestId": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "timestamp": {
+        "description": "RFC3339 timestamp (millisecond precision, UTC) of when the event was\npublished.",
+        "format": "date-time",
+        "type": "string"
+      },
+      "version": {
+        "const": "v1",
+        "type": "string"
+      }
+    },
+    "required": [
+      "version",
+      "timestamp",
+      "body"
+    ],
+    "title": "Envelope",
+    "type": "object"
+  },
+  "simulation": {
+    "$defs": {
+      "OrderKind": {
+        "enum": [
+          "sell",
+          "buy"
+        ],
+        "type": "string"
+      },
+      "QueryFields": {
+        "properties": {
+          "buyToken": {
+            "description": "Buy token address: hex on EVM chains, base58 on Solana.",
+            "type": "string"
+          },
+          "inAmount": {
+            "description": "Decimal-encoded input amount (interpretation depends on `kind`).",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/OrderKind"
+          },
+          "sellToken": {
+            "description": "Sell token address: hex on EVM chains, base58 on Solana.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sellToken",
+          "buyToken",
+          "inAmount",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "SimulationEvent": {
+        "description": "A simulation of a solver's settlement, with what is needed to replay it.\nOnly on Solana. The envelope's `requestId` and `estimator` link a quote's\nsimulation to its [`crate::PriceEstimateEvent`].",
+        "properties": {
+          "error": {
+            "description": "The error of the failed transaction, when one failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "estimator": {
+            "description": "The driver that answered.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/SimulationKind"
+          },
+          "query": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QueryFields"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The quoted order. Only for quotes."
+          },
+          "reason": {
+            "description": "Why the settlement is not verified. Absent when it is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slot": {
+            "description": "The slot the bundle was simulated at.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "solver": {
+            "description": "The solver behind the settlement (base58).",
+            "type": "string"
+          },
+          "transactions": {
+            "description": "The bundle's transactions in order, base64-encoded in the wire format.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unitsConsumed": {
+            "description": "Compute units the settlement consumed, when the node reports them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "verdict": {
+            "$ref": "#/$defs/Verdict"
+          }
+        },
+        "required": [
+          "kind",
+          "estimator",
+          "solver",
+          "slot",
+          "transactions",
+          "verdict"
+        ],
+        "type": "object"
+      },
+      "SimulationKind": {
+        "description": "What was simulated.",
+        "enum": [
+          "quote",
+          "bid"
+        ],
+        "type": "string"
+      },
+      "Verdict": {
+        "description": "What the simulation concluded.",
+        "oneOf": [
+          {
+            "const": "verified",
+            "description": "The settlement delivers the amounts.",
+            "type": "string"
+          },
+          {
+            "const": "unverified",
+            "description": "The simulation proves nothing, so the amounts stand unverified.",
+            "type": "string"
+          },
+          {
+            "const": "inaccurate",
+            "description": "The settlement takes from the buffers, so it is dropped.",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "JSON envelope wrapping every event published to the bus. Consumers can\nrely on `version` to evolve their parsers, on `timestamp` for ordering,\nand on `requestId` to correlate events emitted while serving a single\ninbound request (e.g. all the price estimates and the resulting quote of\none quote request share the same `requestId`).",
+    "properties": {
+      "body": {
+        "$ref": "#/$defs/SimulationEvent"
       },
       "requestId": {
         "type": [
@@ -483,7 +652,7 @@
       "QueryFields": {
         "properties": {
           "buyToken": {
-            "description": "Hex-encoded buy token address.",
+            "description": "Buy token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           },
           "inAmount": {
@@ -494,7 +663,7 @@
             "$ref": "#/$defs/OrderKind"
           },
           "sellToken": {
-            "description": "Hex-encoded sell token address.",
+            "description": "Sell token address: hex on EVM chains, base58 on Solana.",
             "type": "string"
           }
         },
@@ -517,7 +686,7 @@
             "$ref": "#/$defs/QueryFields"
           },
           "quoteId": {
-            "description": "Absent for quotes no solver produced (trivial ETH/WETH quotes), which\nare stored under a freshly allocated id instead.",
+            "description": "Absent for quotes no solver produced (trivial ETH/WETH quotes), which\nare stored under a freshly allocated id instead, and for Solana quotes\nnot stored.",
             "format": "int64",
             "type": [
               "integer",
@@ -525,7 +694,7 @@
             ]
           },
           "solver": {
-            "description": "Settlement address of the solver behind `estimator`.\nAbsent for quotes no solver produced (trivial ETH/WETH quotes).",
+            "description": "Settlement address of the solver behind `estimator` (base58 on\nSolana). Absent for quotes no solver produced (trivial ETH/WETH quotes).",
             "type": [
               "string",
               "null"

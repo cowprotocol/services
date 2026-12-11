@@ -10336,6 +10336,7 @@ dependencies = [
  "cow-settlement-interface",
  "cow-solana-rpc",
  "database",
+ "event-bus-dto",
  "futures",
  "humantime-serde",
  "leader-lock",
