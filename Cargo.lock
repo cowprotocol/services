@@ -10341,6 +10341,7 @@ dependencies = [
  "spl-associated-token-account-interface",
  "spl-token-2022-interface 2.1.0",
  "spl-token-interface 2.0.0",
+ "spl-token-metadata-interface 0.8.0",
  "sqlx",
  "thiserror 1.0.69",
  "tikv-jemallocator",
