@@ -64,6 +64,20 @@ impl Registry {
         hash: Option<AppDataHash>,
         document: &[u8],
     ) -> Result<Register, RegisterError> {
+        // Cached entries are in the database, so an exact match is already
+        // registered.
+        if let Some(hash) = hash
+            && self
+                .cache
+                .get(&hash)
+                .is_some_and(|cached| cached.as_bytes() == document)
+        {
+            return Ok(Register {
+                status: RegistrationStatus::AlreadyExisted,
+                hash,
+            });
+        }
+
         let validated = self
             .validator
             .validate(document)
@@ -75,22 +89,23 @@ impl Registry {
             });
         }
 
-        match self
+        let status = match self
             .database
             .insert_full_app_data(&validated.hash, &validated.document)
             .await
         {
-            Ok(()) => Ok(Register {
-                status: RegistrationStatus::New,
-                hash: validated.hash,
-            }),
-            Err(InsertError::Duplicate) => Ok(Register {
-                status: RegistrationStatus::AlreadyExisted,
-                hash: validated.hash,
-            }),
-            Err(InsertError::Mismatch(existing)) => Err(RegisterError::DataMismatch { existing }),
-            Err(InsertError::Other(err)) => Err(RegisterError::Other(err)),
-        }
+            Ok(()) => RegistrationStatus::New,
+            Err(InsertError::Duplicate) => RegistrationStatus::AlreadyExisted,
+            Err(InsertError::Mismatch(existing)) => {
+                return Err(RegisterError::DataMismatch { existing });
+            }
+            Err(InsertError::Other(err)) => return Err(RegisterError::Other(err)),
+        };
+        self.cache.insert(validated.hash, validated.document);
+        Ok(Register {
+            status,
+            hash: validated.hash,
+        })
     }
 
     /// Returns the full app data stored in the database for the given hash.

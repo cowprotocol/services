@@ -38,7 +38,7 @@ use {
     thiserror::Error,
     token_info::TokenInfoFetching,
     tokio::join,
-    tracing::instrument,
+    tracing::{Instrument, instrument},
 };
 
 /// Adjusted quote amounts after applying volume fee.
@@ -297,6 +297,23 @@ impl QuoteHandler {
         // returned in the response (and, for streaming, shared by all events).
         let valid_to = order.valid_to;
         self.order_validator.partial_validate(order).await?;
+
+        // EthFlow orders only carry the app-data hash on-chain, so keep the
+        // document for when the order gets indexed. Detached, because the user
+        // still has to sign and mine the order after getting the quote.
+        if let OrderCreationAppData::Full { full } | OrderCreationAppData::Both { full, .. } =
+            &request.app_data
+        {
+            let (registry, hash, full) = (self.app_data.clone(), app_data.inner.hash, full.clone());
+            tokio::spawn(
+                async move {
+                    if let Err(err) = registry.register(Some(hash), full.as_bytes()).await {
+                        tracing::warn!(?err, "failed to store quote app data");
+                    }
+                }
+                .in_current_span(),
+            );
+        }
 
         // Emit only after validation succeeds so we don't announce requests
         // that never reach the estimator (invalid app-data / order data return

@@ -127,7 +127,19 @@ async fn local_node_fast_path_volume_fees_captured() {
 #[tokio::test]
 #[ignore]
 async fn local_node_fast_path_ethflow_settle() {
-    run_test(fast_path_ethflow_settle).await;
+    run_test(|web3| fast_path_ethflow_settle(web3, true)).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_node_fast_path_ethflow_settle_app_data_from_quote() {
+    run_test(|web3| fast_path_ethflow_settle(web3, false)).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_node_fast_path_ethflow_unknown_app_data() {
+    run_test(fast_path_ethflow_unknown_app_data).await;
 }
 
 #[tokio::test]
@@ -1890,7 +1902,10 @@ async fn fast_path_volume_fees_captured(web3: Web3) {
 /// contract (an on-chain `OrderPlacement` event) rather than `POST /orders`,
 /// which exercises the autopilot's onchain-event ingestion path into the
 /// fast-path handler. Observed strictly via the orderbook HTTP API.
-async fn fast_path_ethflow_settle(web3: Web3) {
+///
+/// Without `put_app_data`, the app data only reaches the orderbook through the
+/// quote request.
+async fn fast_path_ethflow_settle(web3: Web3, put_app_data: bool) {
     let mut onchain = OnchainComponents::deploy(web3.clone()).await;
 
     let [solver] = onchain.make_solvers(2u64.eth()).await;
@@ -1921,18 +1936,26 @@ async fn fast_path_ethflow_settle(web3: Web3) {
     // ingestion sees `enableFastPath: true` and derives
     // `valid_from = now + fast_path_submission_deadline × block time` itself
     // (same behaviour as the orderbook applies to API-placed orders).
-    tracing::info!("Registering fast-path app data.");
     let fast_path_app_data = r#"{"metadata":{"enableFastPath":true}}"#;
-    let app_data_hex = services
-        .put_app_data(None, fast_path_app_data)
-        .await
-        .unwrap();
-    let app_data_hash = AppDataHash(
-        const_hex::decode(&app_data_hex[2..])
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    );
+    let app_data = if put_app_data {
+        tracing::info!("Registering fast-path app data.");
+        let app_data_hex = services
+            .put_app_data(None, fast_path_app_data)
+            .await
+            .unwrap();
+        OrderCreationAppData::Hash {
+            hash: AppDataHash(
+                const_hex::decode(&app_data_hex[2..])
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            ),
+        }
+    } else {
+        OrderCreationAppData::Full {
+            full: fast_path_app_data.to_string(),
+        }
+    };
 
     // Ethflow orders sign via EIP-1271 (owner is the ethflow contract), so the
     // quote must be requested with that signing scheme.
@@ -1944,9 +1967,7 @@ async fn fast_path_ethflow_settle(web3: Web3) {
         buy_token: *token.address(),
         receiver: trader.address().into(),
         validity: Validity::For(3600),
-        app_data: OrderCreationAppData::Hash {
-            hash: app_data_hash,
-        },
+        app_data,
         signing_scheme: QuoteSigningScheme::Eip1271 {
             onchain_order: true,
             verification_gas_limit: 0,
@@ -1960,6 +1981,15 @@ async fn fast_path_ethflow_settle(web3: Web3) {
         ..Default::default()
     };
     let quote_response = services.submit_quote(&quote_request).await.unwrap();
+    if !put_app_data {
+        // Quoting stores the app data in the background.
+        let hash = quote_response.quote.app_data.hash();
+        wait_for_condition(TIMEOUT, || async {
+            services.get_app_data(hash).await.is_ok()
+        })
+        .await
+        .unwrap();
+    }
 
     tracing::info!("Placing ethflow order on-chain.");
     let valid_to = chrono::offset::Utc::now().timestamp() as u32 + 3600;
@@ -2005,6 +2035,102 @@ async fn fast_path_ethflow_settle(web3: Web3) {
         elapsed < exclusivity / 2,
         "ethflow order settled after {elapsed:?} — regular auction fallback would have taken at \
          least {exclusivity:?}, so this can't be attributed to the fast path",
+    );
+    // An order whose app data never arrived isn't a fast-path order and also
+    // settles quickly, in a regular auction, so check the auction too.
+    let trade = services
+        .get_trades(&order_uid)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        settled_competition(&services, trade.tx_hash.unwrap())
+            .await
+            .fast_path,
+        "expected a fast-path auction"
+    );
+}
+
+/// An ethflow order whose app data opts into the fast path, but whose document
+/// the orderbook never received, settles in a regular auction.
+async fn fast_path_ethflow_unknown_app_data(web3: Web3) {
+    let mut onchain = OnchainComponents::deploy(web3.clone()).await;
+
+    let [solver] = onchain.make_solvers(2u64.eth()).await;
+    let [trader] = onchain.make_accounts(2u64.eth()).await;
+    let [token] = onchain
+        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
+        .await;
+
+    let services = Services::new(&onchain).await;
+    let autopilot_config = with_fast_path_exclusivity(
+        AutopilotConfiguration::test("test_solver", solver.address()),
+        Duration::from_secs(300),
+    );
+    services
+        .start_protocol_with_args(
+            autopilot_config,
+            configs::orderbook::Configuration::test_default(),
+            solver,
+        )
+        .await;
+
+    let quote_response = services
+        .submit_quote(&OrderQuoteRequest {
+            from: trader.address(),
+            sell_token: *onchain.contracts().weth.address(),
+            buy_token: *token.address(),
+            receiver: trader.address().into(),
+            validity: Validity::For(3600),
+            signing_scheme: QuoteSigningScheme::Eip1271 {
+                onchain_order: true,
+                verification_gas_limit: 0,
+            },
+            side: OrderQuoteSide::Sell {
+                sell_amount: SellAmount::AfterFee {
+                    value: NonZeroU256::try_from(1u64.eth()).unwrap(),
+                },
+            },
+            price_quality: PriceQuality::Optimal,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let valid_to = chrono::offset::Utc::now().timestamp() as u32 + 3600;
+    let mut ethflow_order =
+        ExtendedEthFlowOrder::from_quote(&quote_response, valid_to).include_slippage_bps(300);
+    ethflow_order.0.appData =
+        app_data::hash_full_app_data(br#"{"metadata":{"enableFastPath":true}}"#).into();
+    let ethflow_contract = onchain.contracts().ethflows.first().unwrap();
+    ethflow_order
+        .mine_order_creation(trader.address(), ethflow_contract)
+        .await;
+    let order_uid = ethflow_order
+        .uid(onchain.contracts(), ethflow_contract)
+        .await;
+
+    wait_for_condition(TIMEOUT, || async {
+        onchain.mint_block().await;
+        services
+            .get_order(&order_uid)
+            .await
+            .is_ok_and(|order| order.metadata.status == OrderStatus::Fulfilled)
+    })
+    .await
+    .unwrap();
+
+    let trade = services
+        .get_trades(&order_uid)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let tx_hash = trade.tx_hash.expect("settled trade has a transaction");
+    assert!(
+        !settled_competition(&services, tx_hash).await.fast_path,
+        "expected a regular auction"
     );
 }
 
