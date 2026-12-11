@@ -33,6 +33,15 @@ compute-unit-limit-headroom-percent = 15
 # landed transaction.
 compute-unit-limit-headroom-units = 20000
 
+# Optional: `sendBundle` endpoints, which land the transactions of a bundle in
+# order within one slot or not at all.
+# [bundles]
+# Every bundle goes to all of the endpoints at once.
+# endpoints = ["https://bundles.example.com"]
+# Sent to the endpoints in the `X-Api-Key` header: the key itself, or `%NAME`
+# to read it from that environment variable. Omit for no key.
+# api-key = "%BUNDLES_API_KEY"
+
 [http]
 bind-address = "0.0.0.0:8080"
 # Port the metrics and probes server binds to, on every interface. Optional;

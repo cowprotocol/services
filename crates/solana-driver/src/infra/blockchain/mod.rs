@@ -12,6 +12,7 @@ use {
     cow_settlement_interface::token_program::TokenProgram,
     cow_solana_rpc::{
         Error,
+        ErrorKind,
         LatestBlockhash,
         RpcPrioritizationFee,
         RpcSimulateBundleTransactionResult,
@@ -50,6 +51,23 @@ const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// mainnet slots, so a dropped copy delays the landing by at most that.
 const RESEND_INTERVAL: Duration = Duration::from_millis(400);
 
+/// Send the bundle to the endpoint, and again every [`RESEND_INTERVAL`] for
+/// as long as polled. Returns only when the endpoint refuses the first send,
+/// with its error: a failed copy of a bundle the endpoint took is only
+/// logged.
+async fn keep_sending_bundle(endpoint: &SolanaRPC, bundle: &[VersionedTransaction]) -> Error {
+    match endpoint.send_bundle(bundle).await {
+        Ok(bundle_id) => tracing::debug!(bundle_id, "bundle sent"),
+        Err(err) => return err,
+    }
+    loop {
+        tokio::time::sleep(RESEND_INTERVAL).await;
+        if let Err(err) = endpoint.send_bundle(bundle).await {
+            tracing::debug!(?err, "bundle resend failed");
+        }
+    }
+}
+
 /// A simulated transaction's outcome and the slot it ran against.
 pub struct TransactionSimulation {
     pub slot: Slot,
@@ -67,6 +85,8 @@ pub struct BundleSimulation {
 /// The Solana blockchain adapter.
 pub struct Solana {
     rpc: SolanaRPC,
+    /// The `sendBundle` endpoints, if any.
+    bundle_endpoints: Vec<SolanaRPC>,
     program_id: Pubkey,
     /// The facts of each mint looked up so far. Entries never expire: a
     /// mint's owner and extensions change only if the mint is closed and
@@ -78,9 +98,16 @@ impl Solana {
     pub fn new(rpc: SolanaRPC, program_id: Pubkey) -> Self {
         Self {
             rpc,
+            bundle_endpoints: Vec::new(),
             program_id,
             mints: Cache::new(MINT_CACHE_CAPACITY),
         }
+    }
+
+    /// Send bundles to `endpoints`, see [`Self::send_and_confirm_bundle`].
+    pub fn with_bundle_endpoints(mut self, endpoints: Vec<SolanaRPC>) -> Self {
+        self.bundle_endpoints = endpoints;
+        self
     }
 
     /// The settlement program id this driver settles against.
@@ -233,6 +260,51 @@ impl Solana {
         }
     }
 
+    /// Send the transactions to every bundle endpoint as one bundle, see
+    /// [`SolanaRPC::send_bundle`], and wait for the last one to land. An
+    /// endpoint tries a bundle once, so each endpoint that took the bundle
+    /// gets it again every [`RESEND_INTERVAL`] until then. The endpoints only
+    /// take the bundle: its landing shows on the RPC endpoint, like any
+    /// transaction's. No transaction can land twice, see
+    /// [`Self::send_and_confirm_transaction`]. The wait has no end of its
+    /// own, callers bound it.
+    ///
+    /// A bundle no endpoint takes fails at once, with one of their errors.
+    /// An `ErrorKind::TransactionError` means the last transaction landed
+    /// and failed, so it cannot land again.
+    pub async fn send_and_confirm_bundle(
+        &self,
+        bundle: &[VersionedTransaction],
+    ) -> Result<Signature, Error> {
+        let signature = bundle
+            .last()
+            .and_then(|transaction| transaction.signatures.first().copied())
+            .ok_or_else(|| ErrorKind::Custom("bundle ends in no signed transaction".to_owned()))?;
+        // Each endpoint is sent to on its own, so a slow one delays neither
+        // the others nor the status reads.
+        let refused = futures::future::join_all(
+            self.bundle_endpoints
+                .iter()
+                .map(|endpoint| keep_sending_bundle(endpoint, bundle)),
+        );
+        let landed = async {
+            loop {
+                tokio::time::sleep(RESEND_INTERVAL).await;
+                if let Some(outcome) = self.rpc.signature_status(&signature).await? {
+                    return outcome.map(|()| signature).map_err(Error::from);
+                }
+            }
+        };
+        tokio::select! {
+            // A landed bundle does not go out again.
+            biased;
+            landed = landed => landed,
+            mut refusals = refused => Err(refusals
+                .pop()
+                .unwrap_or_else(|| ErrorKind::Custom("no bundle endpoint".to_owned()).into())),
+        }
+    }
+
     /// Whether each signature is known to the cluster, within the node's
     /// transaction-history horizon.
     pub async fn known_signatures(&self, signatures: &[Signature]) -> Result<Vec<bool>, Error> {
@@ -303,11 +375,89 @@ fn block_below(slots: &[u64], latest: u64, age: u64) -> Option<u64> {
 mod tests {
     use {
         super::*,
-        cow_solana_rpc::{Mocks, MocksMap, RpcRequest},
+        cow_solana_rpc::{Mocks, MocksMap, RpcRequest, SEND_BUNDLE},
         serde_json::json,
         solana_sdk::transaction::TransactionError,
         solana_testlib::{mint_account_json, multiple_accounts_json},
     };
+
+    fn signed(byte: u8) -> VersionedTransaction {
+        VersionedTransaction {
+            signatures: vec![Signature::from([byte; 64])],
+            message: Default::default(),
+        }
+    }
+
+    /// A bundle endpoint that takes `bundles` bundles and refuses the rest:
+    /// the mock answers an unqueued `sendBundle` with no bundle id.
+    fn bundle_endpoint(bundles: usize) -> SolanaRPC {
+        SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(std::iter::repeat_n(
+            (SEND_BUNDLE, json!("bundle id")),
+            bundles,
+        )))
+    }
+
+    /// A node answering the status reads from `statuses`, `null` for a
+    /// transaction that has not landed, and then as the mock does unqueued:
+    /// landed and passed.
+    fn node(statuses: impl IntoIterator<Item = serde_json::Value>) -> Solana {
+        let statuses = statuses.into_iter().map(|status| {
+            (
+                RpcRequest::GetSignatureStatuses,
+                json!({ "context": { "slot": 1 }, "value": [status] }),
+            )
+        });
+        Solana::new(
+            SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(statuses)),
+            Pubkey::new_unique(),
+        )
+    }
+
+    /// The cluster confirms the bundle's last transaction at the third status
+    /// check, 1.2s in. The copies sent at 400ms and 800ms take the endpoint's
+    /// second and third answers, so it refuses the next bundle.
+    #[tokio::test(start_paused = true)]
+    async fn an_unlanded_bundle_goes_out_again() {
+        let bundle = [signed(1), signed(2)];
+        let solana =
+            node([json!(null), json!(null)]).with_bundle_endpoints(vec![bundle_endpoint(3)]);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            solana.send_and_confirm_bundle(&bundle).await.unwrap(),
+            bundle[1].signatures[0]
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(1200));
+        assert!(solana.send_and_confirm_bundle(&bundle).await.is_err());
+    }
+
+    /// A bundle no endpoint takes fails before the first status check, which
+    /// would find it landed. One endpoint taking it is enough to wait for
+    /// that check.
+    #[tokio::test(start_paused = true)]
+    async fn a_bundle_waits_to_land_only_if_an_endpoint_took_it() {
+        let bundle = [signed(1)];
+        let send = async |endpoints: Vec<SolanaRPC>| {
+            node([])
+                .with_bundle_endpoints(endpoints)
+                .send_and_confirm_bundle(&bundle)
+                .await
+        };
+        let start = tokio::time::Instant::now();
+        assert!(send(vec![]).await.is_err());
+        assert!(
+            send(vec![bundle_endpoint(0), bundle_endpoint(0)])
+                .await
+                .is_err()
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(
+            send(vec![bundle_endpoint(0), bundle_endpoint(1)])
+                .await
+                .unwrap(),
+            bundle[0].signatures[0]
+        );
+        assert_eq!(start.elapsed(), RESEND_INTERVAL);
+    }
 
     /// The latest block sits at slot 1000 and height 900, and slot 990 is
     /// skipped. A deadline 25 slots out takes the block 125 blocks below,

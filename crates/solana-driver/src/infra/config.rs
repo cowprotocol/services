@@ -9,6 +9,7 @@ use {
     configs::shared::LoggingConfig,
     serde::Deserialize,
     serde_ext::{
+        Env,
         deserialize_nonempty_vec,
         deserialize_solana_pubkey_b58,
         deserialize_url_with_trailing_slash,
@@ -65,6 +66,9 @@ pub struct Config {
     /// The priority fee policy for transactions.
     #[serde(default)]
     pub priority_fee: PriorityFeePolicy,
+    /// Bundle endpoints configuration. Absent, the driver sends no bundles.
+    #[serde(default)]
+    pub bundles: Option<Bundles>,
     /// HTTP API server configuration.
     pub http: Http,
     /// Logging configuration.
@@ -114,6 +118,21 @@ pub struct Rpc {
     /// Timeout for individual RPC requests.
     #[serde(with = "humantime_serde")]
     pub request_timeout: Duration,
+}
+
+/// `sendBundle` endpoints, which land the transactions of a bundle in order
+/// within one slot or not at all.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Bundles {
+    /// The `sendBundle` endpoints. Every bundle goes to all of them at once.
+    #[serde(deserialize_with = "deserialize_nonempty_vec")]
+    pub endpoints: Vec<url::Url>,
+    /// Sent to the endpoints in the `X-Api-Key` header: the key itself, or
+    /// `%NAME` to read it from that environment variable. Absent means no
+    /// key.
+    #[serde(default)]
+    pub api_key: Option<Env<String, true>>,
 }
 
 /// HTTP API server configuration.
@@ -204,6 +223,23 @@ mod tests {
         assert_eq!(config.logging.stderr_threshold, None);
         assert!(!config.logging.use_json);
         assert_eq!(config.priority_fee, PriorityFeePolicy::default());
+        assert!(config.bundles.is_none());
+    }
+
+    #[test]
+    fn bundles_parse_with_the_key_redacted() {
+        let bundles: Bundles = toml::de::from_str(
+            r#"
+            endpoints = ["https://bundles.example.com"]
+            api-key = "secret"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            bundles.api_key.as_deref().map(String::as_str),
+            Some("secret")
+        );
+        assert!(!format!("{bundles:?}").contains("secret"));
     }
 
     #[test]
