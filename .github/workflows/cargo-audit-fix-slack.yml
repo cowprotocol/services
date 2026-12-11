@@ -1,0 +1,47 @@
+name: cargo audit fix slack
+
+# Reacts to the Slack message about a cargo-audit-fix pull request once that
+# pull request gets merged or closed.
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+env:
+  SLACK_CHANNEL: C0AGBAUCHR7 # backend-core
+
+jobs:
+  react:
+    # Only the bot's own branch, not a fork branch with the same name.
+    if: >-
+      github.event.pull_request.head.ref == 'bot/cargo-audit-fix' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - id: message
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_CARGO_AUDIT_BOT_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          CREATED_AT: ${{ github.event.pull_request.created_at }}
+        run: |
+          # The message is posted right after the pull request opens.
+          created=$(date -d "$CREATED_AT" +%s)
+          response=$(curl -sS --fail-with-body -G https://slack.com/api/conversations.history \
+            -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+            -d "channel=$SLACK_CHANNEL" -d "oldest=$((created - 60))" -d "latest=$((created + 900))")
+          jq -e .ok <<<"$response" >/dev/null || { echo "$response"; exit 1; }
+          ts=$(jq -r --arg link "$PR_URL|" \
+            'first(.messages[] | select(.bot_id and (.text | contains($link))) | .ts) // empty' <<<"$response")
+          [ -n "$ts" ] || echo "::warning::No Slack message links $PR_URL"
+          echo "ts=$ts" >>"$GITHUB_OUTPUT"
+      - if: steps.message.outputs.ts
+        uses: slackapi/slack-github-action@45a88b9581bfab2566dc881e2cd66d334e621e2c # v3.0.3
+        with:
+          method: reactions.add
+          token: ${{ secrets.SLACK_CARGO_AUDIT_BOT_TOKEN }}
+          errors: true
+          payload: |
+            channel: ${{ env.SLACK_CHANNEL }}
+            timestamp: "${{ steps.message.outputs.ts }}"
+            name: ${{ github.event.pull_request.merged && 'git-merged' || 'pr-closed' }}
