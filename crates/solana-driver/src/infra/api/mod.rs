@@ -3,7 +3,7 @@
 use {
     crate::{
         domain,
-        infra::{blockchain::Solana, solver::Solver},
+        infra::{blockchain::Solana, config::Bundles, solver::Solver},
     },
     axum::{Router, extract::DefaultBodyLimit, routing::get},
     observe::tracing::distributed::axum::{make_span, record_trace_id},
@@ -36,6 +36,9 @@ pub struct Api {
     pub solvers: Vec<Solver>,
     /// The priority fee policy for transactions.
     pub priority_fee: domain::priority_fee::PriorityFeePolicy,
+    /// The bundle settings, `None` without bundle endpoints. The endpoints
+    /// themselves are the blockchain adapter's.
+    pub bundles: Option<Bundles>,
 }
 
 impl Api {
@@ -76,6 +79,7 @@ impl Api {
                 self.blockchain.clone(),
                 buy_token_accounts.clone(),
                 self.priority_fee,
+                self.bundles.clone(),
             );
             let state = State::new(competition, solve_every_nth_auction);
 

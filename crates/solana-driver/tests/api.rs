@@ -32,6 +32,7 @@ use {
         signature::Signature,
         transaction::VersionedTransaction,
     },
+    solana_system_interface::instruction::transfer,
     solana_testlib::{mint_account_json, multiple_accounts_json, temp_keypair},
     solana_token::quote::QuoteOrder,
     spl_token_interface::native_mint,
@@ -124,7 +125,36 @@ async fn api_with(solvers: Vec<Solver>, mocks: impl Into<MocksMap>) -> Api {
         blockchain: blockchain_with(mocks).await,
         solvers,
         priority_fee: priority_fee(),
+        bundles: None,
     }
+}
+
+fn tip_account() -> Pubkey {
+    pubkey(0x77)
+}
+
+/// Bundle settings tipping `tip_lamports`. The endpoints themselves are the
+/// blockchain adapter's.
+fn bundles(tip_lamports: u64) -> config::Bundles {
+    config::Bundles {
+        endpoints: Vec::new(),
+        api_key: None,
+        tip_accounts: vec![tip_account()],
+        tip_lamports,
+    }
+}
+
+/// Asserts the transaction's last instruction is `payer`'s tip of `lamports`.
+fn assert_tips(transaction: &VersionedTransaction, payer: Pubkey, lamports: u64) {
+    let keys = transaction.message.static_account_keys();
+    let key = |index: &u8| keys[usize::from(*index)];
+    let instructions = transaction.message.instructions();
+    let last = instructions.last().unwrap();
+    let tip = transfer(&payer, &tip_account(), lamports);
+    assert_eq!(key(&last.program_id_index), tip.program_id);
+    let accounts: Vec<Pubkey> = last.accounts.iter().map(key).collect();
+    assert_eq!(accounts, [payer, tip_account()]);
+    assert_eq!(last.data, tip.data);
 }
 
 /// Mocks pricing every unit at 10_000 micro-lamports and passing the bundle
@@ -764,6 +794,7 @@ async fn settle_rejects_a_passed_submission_deadline() {
         blockchain: blockchain_with(mocks).await,
         solvers: vec![solver],
         priority_fee: priority_fee(),
+        bundles: None,
     };
     let (listener, addr) = api.bind().await.unwrap();
     let shutdown = CancellationToken::new();
@@ -1081,6 +1112,30 @@ async fn solve_cuts_at_the_policy_default_compute_units_without_a_simulation() {
 
     let request = requests.lock().unwrap().take().unwrap();
     assert_eq!(request["orders"][0]["buyAmount"], "2995");
+}
+
+/// Under bundle submission the cut and the moved limit carry the tip: 12_000
+/// lamports on top of the 2_000 of priority fee above come to the ceiling's
+/// 14_000, so both are exactly the 1000 atoms the request prices.
+#[tokio::test]
+async fn solve_cuts_the_bundle_tip_from_the_fill() {
+    let (engine, requests) = spawn_recording_solver_engine(engine_response(&[(1, "3000")])).await;
+    let (solver, _) = solver_with_fee(engine, 0).await;
+    let addr = spawn_api(Api {
+        priority_fee: PriorityFeePolicy {
+            default_compute_unit_limit: 200_000,
+            ..priority_fee()
+        },
+        bundles: Some(bundles(12_000)),
+        ..api_with(vec![solver], Mocks::new()).await
+    })
+    .await;
+
+    let body = call_solve_with(addr, solve_request_priced_for_a_cut_of(1_000)).await;
+    assert_eq!(body["solutions"][0]["orders"][uid()]["executedBuy"], "2000");
+
+    let request = requests.lock().unwrap().take().unwrap();
+    assert_eq!(request["orders"][0]["buyAmount"], "3000");
 }
 
 /// The simulation reports 100_000 units, so the settlement declares 130_000
@@ -1681,4 +1736,41 @@ async fn quote_settlement_declares_the_compute_unit_ceiling() {
         panic!("quote settlements are v1 messages");
     };
     assert_eq!(message.config.compute_unit_limit, Some(1_400_000));
+}
+
+/// Under bundle submission a quote adds the tip to the 7_000 lamports its
+/// settlement costs without one, and the settlement pays it.
+#[tokio::test]
+async fn quote_prices_the_bundle_tip_its_settlement_pays() {
+    let mut solution = quote_solution("1000");
+    solution["solutions"][0]["cuEstimate"] = serde_json::json!(200_000);
+    let engine = spawn_mock_solver_engine(solution).await;
+    let (solver, account) = solver_with_keypair(engine).await;
+    let mut mocks = Mocks::new();
+    mocks.insert(
+        RpcRequest::GetRecentPrioritizationFees,
+        serde_json::json!([{ "slot": 1, "prioritizationFee": 10_000 }]),
+    );
+    let addr = spawn_api(Api {
+        bundles: Some(bundles(1_000)),
+        ..api_with(vec![solver], mocks).await
+    })
+    .await;
+    let mut request = quote_request("sell", "1000");
+    request["owner"] = serde_json::json!(pubkey(0x66).to_string());
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/mock/quote"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let json: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(json["networkFee"], "8000");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(json["transaction"].as_str().unwrap())
+        .unwrap();
+    assert_tips(&wincode::deserialize(&bytes).unwrap(), account, 1_000);
 }
