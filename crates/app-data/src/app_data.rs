@@ -400,6 +400,56 @@ pub fn app_code(full_app_data: &[u8]) -> Option<String> {
         .app_code
 }
 
+/// Returns the app-data document that `full_app_data` was built from before
+/// the wrapper at `index` of `metadata.wrappers` was added to it.
+///
+/// The wrapper's entry is removed. If that empties `metadata.wrappers`, the
+/// key is removed too, so a document that had no wrappers before round-trips
+/// to the same bytes. The result is serialized canonically: object keys
+/// sorted and no insignificant whitespace, which is what the CoW app-data SDK
+/// produces. Clients that commit to this document's hash must hash exactly
+/// these bytes.
+///
+/// Returns `None` if the document isn't JSON or has no wrapper at `index` in
+/// `metadata.wrappers`.
+pub fn without_wrapper(full_app_data: &[u8], index: usize) -> Option<String> {
+    let mut root: serde_json::Value = serde_json::from_slice(full_app_data).ok()?;
+    let metadata = root.get_mut("metadata")?.as_object_mut()?;
+    let wrappers = metadata.get_mut("wrappers")?.as_array_mut()?;
+    if index >= wrappers.len() {
+        return None;
+    }
+    wrappers.remove(index);
+    if wrappers.is_empty() {
+        metadata.remove("wrappers");
+    }
+    serde_json::to_string(&sort_keys(root)).ok()
+}
+
+/// Rebuilds every object in `value` with its keys inserted in sorted order.
+///
+/// `serde_json::Map` is already sorted unless something in the build enables
+/// serde_json's `preserve_order` feature. This makes the output independent
+/// of that feature.
+fn sort_keys(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<_> = map.into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, sort_keys(value)))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(sort_keys).collect())
+        }
+        other => other,
+    }
+}
+
 /// The root app data JSON object.
 ///
 /// App data JSON is organised in an object of the form
@@ -965,6 +1015,51 @@ mod tests {
             "#,
             ProtocolAppData::default(),
         );
+    }
+
+    #[test]
+    fn without_wrapper_removes_only_wrapper_and_sorts_keys() {
+        let full = r#"{
+            "version": "1.1.0",
+            "metadata": {
+                "wrappers": [
+                    {"address": "0x00000000000000000000000000000000000000aa", "data": "0x01"},
+                    {"address": "0x00000000000000000000000000000000000000bb", "data": "0x02"}
+                ],
+                "hooks": {"pre": []}
+            },
+            "appCode": "test"
+        }"#;
+        assert_eq!(
+            without_wrapper(full.as_bytes(), 0).unwrap(),
+            r#"{"appCode":"test","metadata":{"hooks":{"pre":[]},"wrappers":[{"address":"0x00000000000000000000000000000000000000bb","data":"0x02"}]},"version":"1.1.0"}"#,
+        );
+        assert_eq!(
+            without_wrapper(full.as_bytes(), 1).unwrap(),
+            r#"{"appCode":"test","metadata":{"hooks":{"pre":[]},"wrappers":[{"address":"0x00000000000000000000000000000000000000aa","data":"0x01"}]},"version":"1.1.0"}"#,
+        );
+    }
+
+    #[test]
+    fn without_wrapper_drops_emptied_wrappers_key() {
+        let full = r#"{"metadata":{"wrappers":[{"address":"0x00000000000000000000000000000000000000aa","data":"0x"}]},"appCode":"x"}"#;
+        assert_eq!(
+            without_wrapper(full.as_bytes(), 0).unwrap(),
+            r#"{"appCode":"x","metadata":{}}"#,
+        );
+    }
+
+    #[test]
+    fn without_wrapper_rejects_missing_wrapper() {
+        // Index out of range.
+        let full = r#"{"metadata":{"wrappers":[{"address":"0x00000000000000000000000000000000000000aa","data":"0x"}]}}"#;
+        assert!(without_wrapper(full.as_bytes(), 1).is_none());
+        // No wrappers, no metadata, wrong shapes, not JSON.
+        assert!(without_wrapper(br#"{"metadata":{}}"#, 0).is_none());
+        assert!(without_wrapper(br#"{}"#, 0).is_none());
+        assert!(without_wrapper(br#"{"metadata":[]}"#, 0).is_none());
+        assert!(without_wrapper(br#"{"metadata":{"wrappers":{}}}"#, 0).is_none());
+        assert!(without_wrapper(b"not json", 0).is_none());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use {
     app_data::{AppDataHash, ExecutionMode, Hook, Hooks, ValidatedAppData, Validator},
     async_trait::async_trait,
     balance_overrides::BalanceOverrideRequest,
-    contracts::{HooksTrampoline, ICowAuthWrapper, WETH9},
+    contracts::{GPv2AllowListAuthentication, HooksTrampoline, ICowAuthWrapper, WETH9},
     eth_domain_types::Receiver,
     futures::future::OptionFuture,
     model::{
@@ -385,6 +385,10 @@ pub struct OrderValidator {
     eip1271_skip_creation_validation: bool,
     deny_listed_tokens: DenyListedTokens,
     hooks: HooksTrampoline::Instance,
+    /// The settlement contract's solver authenticator. An auth wrapper must
+    /// be listed in it as a solver before its envelope hash is accepted as an
+    /// order's appData.
+    authenticator: GPv2AllowListAuthentication::Instance,
     /// For Full-Validation: performed time of order placement
     quoter: Arc<dyn OrderQuoting>,
     balance_fetcher: Arc<dyn BalanceFetching>,
@@ -440,34 +444,61 @@ impl PreOrderData {
     }
 }
 
+/// Length of the `nestedAppData` prefix of an auth wrapper's data: the hash of
+/// the order's app-data document without that wrapper's entry.
+const NESTED_APP_DATA_LEN: usize = 32;
+
 pub struct OrderAppData {
     pub inner: ValidatedAppData,
     pub interactions: Interactions,
 }
 
 impl OrderValidator {
-    /// Returns whether one of the order's wrappers is an auth wrapper whose
-    /// `WrapperAndAppData` envelope hash equals `expected` — i.e. the
-    /// order's on-chain appData is the envelope this wrapper commits to
-    /// (`hashStruct(WrapperAndAppData)`) rather than
+    /// Returns whether one of the order's wrappers is an auth wrapper that
+    /// commits to `expected` as the order's on-chain appData, so the order
+    /// can be stored under `expected` although it isn't
     /// `keccak256(full_app_data)`.
     ///
-    /// The envelope depends on the wrapper's EIP-712 param encoding, which we
-    /// cannot reproduce generically off-chain, so we ask the wrapper
-    /// contract to recompute it via its `computeOrderAppData` view. A plain
-    /// (non-auth) wrapper has no such method, so the call reverts and that
-    /// wrapper is skipped. Any RPC/decode error is treated as "no match", so
-    /// the order falls through to the standard `AppDataHashMismatch`
-    /// rejection (fail-closed).
-    async fn wrapper_envelope_matches(
+    /// A wrapper qualifies only if all of these hold, checked in this order
+    /// so the cheap local check runs before any RPC call:
+    /// 1. Its data starts with a 32-byte `nestedAppData`.
+    /// 2. `nestedAppData` is the hash of `full_app_data` without this wrapper's
+    ///    entry (see [`app_data::without_wrapper`]). This ties the envelope to
+    ///    the rest of the document, so two different documents can't share one
+    ///    envelope hash.
+    /// 3. The settlement contract's authenticator lists the wrapper as a
+    ///    solver.
+    /// 4. The wrapper's `computeOrderAppData(data)` returns `expected`.
+    ///
+    /// Any RPC or decode error counts as "doesn't qualify", so the order
+    /// falls through to the standard `AppDataHashMismatch` rejection.
+    async fn auth_wrapper_envelope_matches(
         &self,
+        full_app_data: &str,
         wrappers: &[app_data::WrapperCall],
         expected: AppDataHash,
     ) -> bool {
-        let provider = self.native_token.provider();
         let expected = B256::from(expected.0);
-        for wrapper in wrappers {
-            let instance = ICowAuthWrapper::Instance::new(wrapper.address, provider.clone());
+        for (index, wrapper) in wrappers.iter().enumerate() {
+            let Some(nested_app_data) = wrapper.data.get(..NESTED_APP_DATA_LEN) else {
+                continue;
+            };
+            let Some(inner) = app_data::without_wrapper(full_app_data.as_bytes(), index) else {
+                continue;
+            };
+            if nested_app_data != app_data::hash_full_app_data(inner.as_bytes()) {
+                continue;
+            }
+            if !matches!(
+                self.authenticator.isSolver(wrapper.address).call().await,
+                Ok(true)
+            ) {
+                continue;
+            }
+            let instance = ICowAuthWrapper::Instance::new(
+                wrapper.address,
+                self.authenticator.provider().clone(),
+            );
             match instance
                 .computeOrderAppData(wrapper.data.clone().into())
                 .call()
@@ -507,8 +538,10 @@ impl OrderValidator {
         // `fee_policies.max_partner_fee`. `None` disables partner fees for
         // the check.
         max_partner_fee: Option<configs::fee_factor::FeeFactor>,
+        authenticator: GPv2AllowListAuthentication::Instance,
     ) -> Self {
         Self {
+            authenticator,
             native_token,
             banned_users,
             validity_configuration,
@@ -865,22 +898,21 @@ impl OrderValidating for OrderValidator {
                 let validated = validate(full)?;
                 if validated.hash == *expected {
                     validated
-                } else if !validated.protocol.wrappers.is_empty()
-                    && self
-                        .wrapper_envelope_matches(&validated.protocol.wrappers, *expected)
-                        .await
+                } else if self
+                    .auth_wrapper_envelope_matches(
+                        &validated.document,
+                        &validated.protocol.wrappers,
+                        *expected,
+                    )
+                    .await
                 {
-                    // An auth wrapper (e.g. `CowAuthWrapper`) sets the order's
-                    // on-chain appData to
-                    // the `WrapperAndAppData` envelope hash rather than
-                    // `keccak256(full)`. We could
-                    // not reproduce that hash locally (it depends on the
-                    // wrapper's EIP-712 param encoding), so
-                    // we asked the wrapper contract to recompute it and it
-                    // matched `expected`. Keep `expected`
-                    // as the stored hash so the order is settled with the
-                    // exact appData the user signed (see the settlement/`tload`
-                    // binding on-chain).
+                    // An authorized auth wrapper (e.g. `CowAuthWrapper`)
+                    // sets the order's on-chain appData to its
+                    // `WrapperAndAppData` envelope hash, not
+                    // `keccak256(full)`. The wrapper recomputed that envelope
+                    // and it matched `expected`, so store `expected`: the
+                    // order then settles with the exact appData the user
+                    // signed.
                     ValidatedAppData {
                         hash: *expected,
                         document: validated.document,
@@ -1403,6 +1435,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         // App data with a pre-hook (a gasless approval, the shape that surfaced
@@ -1436,6 +1469,14 @@ mod tests {
             .await
             .unwrap();
         assert!(!reparsed.interactions.pre.is_empty());
+    }
+
+    /// An authenticator for tests that never reach the auth-wrapper check.
+    fn dummy_authenticator() -> GPv2AllowListAuthentication::Instance {
+        GPv2AllowListAuthentication::Instance::new(
+            Address::repeat_byte(0xa1),
+            ethrpc::mock::web3().provider,
+        )
     }
 
     /// Builds an `OrderValidator` whose `native_token` (and therefore the
@@ -1476,30 +1517,76 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            GPv2AllowListAuthentication::Instance::new(
+                Address::repeat_byte(0xa1),
+                ProviderBuilder::new()
+                    .connect_mocked_client(asserter.clone())
+                    .erased(),
+            ),
         )
     }
 
-    // A `Both` app-data whose `expected` is the `WrapperAndAppData` envelope
-    // (not `keccak256(full)`) is accepted when the order's auth wrapper
-    // recomputes the same envelope, and the envelope is kept as the stored
-    // appData (so the order settles with the value the user signed).
-    #[tokio::test]
-    async fn wrapper_order_appdata_validated_via_getter() {
-        let asserter = Asserter::new();
-        let validator = validator_with_mocked_provider(&asserter);
+    const AUTH_WRAPPER: &str = "0x00000000000000000000000000000000000000aa";
 
-        let full = r#"{"version":"1.1.0","appCode":"test","metadata":{"wrappers":[{"address":"0x00000000000000000000000000000000000000aa","data":"0xdeadbeef"}]}}"#;
-        let expected = AppDataHash([0x11; 32]);
+    /// Builds a document whose only wrapper is an auth wrapper at
+    /// `AUTH_WRAPPER` with data `nested_app_data ++ 0xdeadbeef`, plus an
+    /// optional plain wrapper listed before it.
+    fn auth_wrapper_document(
+        app_code: &str,
+        nested_app_data: [u8; 32],
+        plain_wrapper_first: bool,
+    ) -> String {
+        let auth = format!(
+            r#"{{"address":"{AUTH_WRAPPER}","data":"{}deadbeef"}}"#,
+            alloy::primitives::hex::encode_prefixed(nested_app_data),
+        );
+        let wrappers = if plain_wrapper_first {
+            format!(
+                r#"{{"address":"0x00000000000000000000000000000000000000bb","data":"0x"}},{auth}"#
+            )
+        } else {
+            auth
+        };
+        format!(
+            r#"{{"version":"1.1.0","appCode":"{app_code}","metadata":{{"wrappers":[{wrappers}]}}}}"#
+        )
+    }
 
-        // The wrapper contract recomputes the envelope and it matches
-        // `expected`.
+    /// `nestedAppData` for a document built by [`auth_wrapper_document`]:
+    /// the hash of the canonical document without the auth wrapper.
+    fn nested_app_data_for(app_code: &str, plain_wrapper_first: bool) -> [u8; 32] {
+        let inner = if plain_wrapper_first {
+            format!(
+                r#"{{"appCode":"{app_code}","metadata":{{"wrappers":[{{"address":"0x00000000000000000000000000000000000000bb","data":"0x"}}]}},"version":"1.1.0"}}"#
+            )
+        } else {
+            format!(r#"{{"appCode":"{app_code}","metadata":{{}},"version":"1.1.0"}}"#)
+        };
+        app_data::hash_full_app_data(inner.as_bytes())
+    }
+
+    fn push_is_solver(asserter: &Asserter, is_solver: bool) {
         asserter.push_success(
-            &ICowAuthWrapper::ICowAuthWrapper::computeOrderAppDataCall::abi_encode_returns(
-                &B256::from(expected.0),
+            &GPv2AllowListAuthentication::GPv2AllowListAuthentication::isSolverCall::abi_encode_returns(
+                &is_solver,
             ),
         );
+    }
 
-        let validated = validator
+    fn push_envelope(asserter: &Asserter, envelope: [u8; 32]) {
+        asserter.push_success(
+            &ICowAuthWrapper::ICowAuthWrapper::computeOrderAppDataCall::abi_encode_returns(
+                &B256::from(envelope),
+            ),
+        );
+    }
+
+    async fn validate_both(
+        validator: &OrderValidator,
+        full: &str,
+        expected: AppDataHash,
+    ) -> Result<OrderAppData, AppDataValidationError> {
+        validator
             .validate_app_data(
                 &OrderCreationAppData::Both {
                     full: full.to_string(),
@@ -1508,47 +1595,140 @@ mod tests {
                 &None,
             )
             .await
-            .unwrap();
-
-        // Accepted, and the stored appData is the signed envelope, not
-        // `keccak256(full)`.
-        assert_eq!(validated.inner.hash, expected);
-        assert_ne!(validated.inner.hash, hash_app_data_as(full));
     }
 
-    // If the wrapper recomputes a *different* envelope, the order is rejected
-    // as a mismatch.
+    // Every check passes: the order is accepted and stored under the signed
+    // envelope, not `keccak256(full)`.
     #[tokio::test]
-    async fn wrapper_order_appdata_rejected_on_envelope_mismatch() {
+    async fn auth_wrapper_envelope_accepted() {
         let asserter = Asserter::new();
         let validator = validator_with_mocked_provider(&asserter);
-
-        let full = r#"{"version":"1.1.0","appCode":"test","metadata":{"wrappers":[{"address":"0x00000000000000000000000000000000000000aa","data":"0xdeadbeef"}]}}"#;
+        let full = auth_wrapper_document("test", nested_app_data_for("test", false), false);
         let expected = AppDataHash([0x11; 32]);
+        push_is_solver(&asserter, true);
+        push_envelope(&asserter, expected.0);
 
-        // Wrapper returns some other envelope hash.
-        asserter.push_success(
-            &ICowAuthWrapper::ICowAuthWrapper::computeOrderAppDataCall::abi_encode_returns(
-                &B256::from([0x22; 32]),
-            ),
-        );
+        let validated = validate_both(&validator, &full, expected).await.unwrap();
 
-        let result = validator
-            .validate_app_data(
-                &OrderCreationAppData::Both {
-                    full: full.to_string(),
-                    expected,
-                },
-                &None,
-            )
-            .await;
+        assert_eq!(validated.inner.hash, expected);
+        assert_ne!(validated.inner.hash, hash_app_data_as(&full));
+        assert!(asserter.read_q().is_empty());
+    }
 
-        // `OrderAppData` isn't `Debug`, so match on the result rather than
-        // `unwrap_err()`.
+    // The auth wrapper doesn't have to be the first wrapper: the entry removed
+    // to compute `nestedAppData` is the one being checked.
+    #[tokio::test]
+    async fn auth_wrapper_envelope_accepted_after_plain_wrapper() {
+        let asserter = Asserter::new();
+        let validator = validator_with_mocked_provider(&asserter);
+        let full = auth_wrapper_document("test", nested_app_data_for("test", true), true);
+        let expected = AppDataHash([0x11; 32]);
+        // The plain wrapper has no 32-byte prefix, so it is skipped without
+        // any RPC call.
+        push_is_solver(&asserter, true);
+        push_envelope(&asserter, expected.0);
+
+        let validated = validate_both(&validator, &full, expected).await.unwrap();
+
+        assert_eq!(validated.inner.hash, expected);
+        assert!(asserter.read_q().is_empty());
+    }
+
+    // The wrapper recomputes a different envelope: rejected as a mismatch.
+    #[tokio::test]
+    async fn auth_wrapper_envelope_rejected_on_envelope_mismatch() {
+        let asserter = Asserter::new();
+        let validator = validator_with_mocked_provider(&asserter);
+        let full = auth_wrapper_document("test", nested_app_data_for("test", false), false);
+        push_is_solver(&asserter, true);
+        push_envelope(&asserter, [0x22; 32]);
+
+        let result = validate_both(&validator, &full, AppDataHash([0x11; 32])).await;
+
         assert!(matches!(
             result,
             Err(AppDataValidationError::Mismatch { .. })
         ));
+    }
+
+    // The wrapper isn't an authorized solver: rejected, and the envelope is
+    // never computed.
+    #[tokio::test]
+    async fn auth_wrapper_envelope_rejected_when_not_solver() {
+        let asserter = Asserter::new();
+        let validator = validator_with_mocked_provider(&asserter);
+        let full = auth_wrapper_document("test", nested_app_data_for("test", false), false);
+        let expected = AppDataHash([0x11; 32]);
+        push_is_solver(&asserter, false);
+        // Would make the order pass if `computeOrderAppData` were called.
+        push_envelope(&asserter, expected.0);
+
+        let result = validate_both(&validator, &full, expected).await;
+
+        assert!(matches!(
+            result,
+            Err(AppDataValidationError::Mismatch { .. })
+        ));
+        assert_eq!(asserter.read_q().len(), 1);
+    }
+
+    // The authenticator call fails: rejected (fail-closed).
+    #[tokio::test]
+    async fn auth_wrapper_envelope_rejected_when_solver_check_fails() {
+        let asserter = Asserter::new();
+        let validator = validator_with_mocked_provider(&asserter);
+        let full = auth_wrapper_document("test", nested_app_data_for("test", false), false);
+        asserter.push_failure_msg("execution reverted");
+
+        let result = validate_both(&validator, &full, AppDataHash([0x11; 32])).await;
+
+        assert!(matches!(
+            result,
+            Err(AppDataValidationError::Mismatch { .. })
+        ));
+    }
+
+    // `nestedAppData` commits to a different document (here: one with
+    // another `appCode`). This is how two documents sharing wrapper data, and
+    // therefore an envelope, are told apart. Rejected without any RPC call.
+    #[tokio::test]
+    async fn auth_wrapper_envelope_rejected_on_nested_app_data_mismatch() {
+        let asserter = Asserter::new();
+        let validator = validator_with_mocked_provider(&asserter);
+        let full = auth_wrapper_document("other", nested_app_data_for("test", false), false);
+        let expected = AppDataHash([0x11; 32]);
+        push_is_solver(&asserter, true);
+        push_envelope(&asserter, expected.0);
+
+        let result = validate_both(&validator, &full, expected).await;
+
+        assert!(matches!(
+            result,
+            Err(AppDataValidationError::Mismatch { .. })
+        ));
+        assert_eq!(asserter.read_q().len(), 2);
+    }
+
+    // Wrapper data shorter than the 32-byte `nestedAppData` prefix: rejected
+    // without any RPC call.
+    #[tokio::test]
+    async fn auth_wrapper_envelope_rejected_on_short_wrapper_data() {
+        let asserter = Asserter::new();
+        let validator = validator_with_mocked_provider(&asserter);
+        let full = format!(
+            r#"{{"metadata":{{"wrappers":[{{"address":"{AUTH_WRAPPER}","data":"0xdeadbeef"}}]}}}}"#
+        );
+        let expected = AppDataHash([0x11; 32]);
+        push_is_solver(&asserter, true);
+        push_envelope(&asserter, expected.0);
+
+        let result = validate_both(&validator, &full, expected).await;
+
+        assert!(matches!(
+            result,
+            Err(AppDataValidationError::Mismatch { .. })
+        ));
+        assert_eq!(asserter.read_q().len(), 2);
     }
 
     fn hash_app_data_as(full: &str) -> AppDataHash {
@@ -1591,6 +1771,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
         std::assert_matches!(
             validator
@@ -1722,6 +1903,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
         let order = || PreOrderData {
             valid_to: time::now_in_epoch_seconds()
@@ -1789,6 +1971,7 @@ mod tests {
             SameTokensPolicy::AllowSell,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let order = || PreOrderData {
@@ -1888,6 +2071,7 @@ mod tests {
             SameTokensPolicy::Allow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let valid_to =
@@ -1964,6 +2148,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let now = time::now_in_epoch_seconds();
@@ -2092,6 +2277,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let creation = OrderCreation {
@@ -2304,6 +2490,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let creation = OrderCreation {
@@ -2379,6 +2566,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let creation = OrderCreation {
@@ -2442,6 +2630,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
         let order = OrderCreation {
             valid_to: time::now_in_epoch_seconds() + 2,
@@ -2498,6 +2687,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let order = OrderCreation {
@@ -2558,6 +2748,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let order = OrderCreation {
@@ -2624,6 +2815,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let order = OrderCreation {
@@ -2691,6 +2883,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let order = OrderCreation {
@@ -2752,6 +2945,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let creation = OrderCreation {
@@ -2824,6 +3018,7 @@ mod tests {
                 SameTokensPolicy::Disallow,
                 None,
                 None,
+                dummy_authenticator(),
             );
 
             let order = OrderCreation {
@@ -2920,6 +3115,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         // Test with flashloan hint that covers the sell amount
@@ -3338,6 +3534,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         );
 
         let creation = OrderCreation {
@@ -3436,6 +3633,7 @@ mod tests {
             SameTokensPolicy::Disallow,
             None,
             None,
+            dummy_authenticator(),
         )
     }
 
