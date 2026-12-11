@@ -40,6 +40,7 @@ async fn mock_api() -> Api {
         volume_fee: None,
         sponsoring: None,
         verifier: None,
+        symbols: None,
         app_data_size_limit: 8192,
         banned_users: Arc::new(BannedUsers::none()),
         on_chain_quote_interval: None,
