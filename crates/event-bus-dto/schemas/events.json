@@ -95,18 +95,8 @@
           {
             "properties": {
               "gas": {
-                "description": "Decimal-encoded gas estimate. Absent on Solana.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "networkFee": {
-                "description": "Decimal-encoded network fee in lamports. Only on Solana.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "description": "Decimal-encoded gas estimate on EVM chains, the network fee in\nlamports on Solana.",
+                "type": "string"
               },
               "outAmount": {
                 "description": "Decimal-encoded output amount.",
@@ -118,6 +108,7 @@
             },
             "required": [
               "outAmount",
+              "gas",
               "verified"
             ],
             "type": "object"
@@ -171,6 +162,17 @@
           "result": {
             "$ref": "#/$defs/EstimateResult"
           },
+          "simulation": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Simulation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The verification's simulation of the estimate, to replay it. Only on\nSolana, when the verifier simulated the quote."
+          },
           "solver": {
             "description": "Settlement address of the solver behind `estimator` (base58 on\nSolana). Absent when the estimator failed, and for estimates no solver\nproduced (trivial ETH/WETH quotes).",
             "type": [
@@ -218,6 +220,29 @@
           "buyToken",
           "inAmount",
           "kind"
+        ],
+        "type": "object"
+      },
+      "Simulation": {
+        "description": "A simulated Solana bundle.",
+        "properties": {
+          "slot": {
+            "description": "The slot the bundle was simulated at.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "transactions": {
+            "description": "The bundle's transactions in order, base64-encoded in the wire format.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "slot",
+          "transactions"
         ],
         "type": "object"
       }

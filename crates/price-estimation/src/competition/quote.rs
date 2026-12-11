@@ -380,14 +380,14 @@ fn emit_quote_event(
         result: match result {
             Ok(estimate) => EstimateResult::Ok {
                 out_amount: estimate.out_amount.to_string(),
-                gas: Some(estimate.gas.to_string()),
-                network_fee: None,
+                gas: estimate.gas.to_string(),
                 verified: estimate.verified,
             },
             Err(err) => EstimateResult::Err {
                 error: err.to_string(),
             },
         },
+        simulation: None,
     };
     observe::event_bus::publish_event(event);
 }

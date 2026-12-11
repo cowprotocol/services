@@ -26,6 +26,20 @@ pub struct PriceEstimateEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_id: Option<i64>,
     pub result: EstimateResult,
+    /// The verification's simulation of the estimate, to replay it. Only on
+    /// Solana, when the verifier simulated the quote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<Simulation>,
+}
+
+/// A simulated Solana bundle.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Simulation {
+    /// The slot the bundle was simulated at.
+    pub slot: u64,
+    /// The bundle's transactions in order, base64-encoded in the wire format.
+    pub transactions: Vec<String>,
 }
 
 impl Event for PriceEstimateEvent {
@@ -39,12 +53,9 @@ pub enum EstimateResult {
     Ok {
         /// Decimal-encoded output amount.
         out_amount: String,
-        /// Decimal-encoded gas estimate. Absent on Solana.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        gas: Option<String>,
-        /// Decimal-encoded network fee in lamports. Only on Solana.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        network_fee: Option<String>,
+        /// Decimal-encoded gas estimate on EVM chains, the network fee in
+        /// lamports on Solana.
+        gas: String,
         verified: bool,
     },
     Err {
@@ -73,10 +84,10 @@ mod tests {
             quote_id: Some(42),
             result: EstimateResult::Ok {
                 out_amount: "99".into(),
-                gas: Some("21000".into()),
-                network_fee: None,
+                gas: "21000".into(),
                 verified: true,
             },
+            simulation: None,
         };
         assert_eq!(
             serde_json::to_value(&event).unwrap(),
@@ -99,20 +110,6 @@ mod tests {
                     "verified": true,
                 },
             }),
-        );
-    }
-
-    #[test]
-    fn solana_result_has_network_fee_and_no_gas() {
-        let result = EstimateResult::Ok {
-            out_amount: "99".into(),
-            gas: None,
-            network_fee: Some("5000".into()),
-            verified: false,
-        };
-        assert_eq!(
-            serde_json::to_value(&result).unwrap(),
-            json!({ "outAmount": "99", "networkFee": "5000", "verified": false }),
         );
     }
 
