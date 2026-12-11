@@ -30,6 +30,7 @@ runs:
         echo "CARGO_INCREMENTAL=0" >> $GITHUB_ENV
 
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      id: rust-cache
       with:
         cache-all-crates: true
         cache-workspace-crates: true
@@ -38,6 +39,13 @@ runs:
         shared-key: ${{ inputs.shared-key }}
         # Only write to the cache if running on main
         save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    # Main saves a new cache after a change to `Cargo.lock` or a `Cargo.toml`.
+    # Start that cache from an empty target directory, or it also keeps the
+    # builds of the previous cache and grows with every Cargo change.
+    - if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: rm -rf target
 
     # Gives each unchanged file its previous time again, so that cargo reuses the
     # cached workspace artifacts. A changed file keeps the time of the checkout.
