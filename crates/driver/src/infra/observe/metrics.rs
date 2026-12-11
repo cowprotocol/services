@@ -78,6 +78,33 @@ pub struct Metrics {
         buckets(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5)
     )]
     pub solve_request_body_time: prometheus::HistogramVec,
+
+    /// Quote requests currently in the handler.
+    #[metric(labels("solver"))]
+    pub quote_in_flight: prometheus::IntGaugeVec,
+
+    /// Time left against the quote deadline when the request reached the
+    /// handler. Callers set different deadlines, so this does not show the
+    /// time spent upstream; `quote_pre_solve_time` measures the driver part.
+    #[metric(
+        labels("solver"),
+        buckets(
+            0., 0.25, 0.5, 0.75, 1., 1.5, 2., 2.5, 3., 3.5, 4., 4.5, 5., 5.5, 6., 7., 8., 9., 10.,
+            11.
+        )
+    )]
+    pub quote_deadline_remaining_on_arrival: prometheus::HistogramVec,
+
+    /// Time a quote spends in the driver before `Solver::solve`: the liquidity
+    /// fetch, the auction setup and the risk detector. The solver DTO build is
+    /// not included. `result` is `success`, `error` or `cancelled`.
+    #[metric(
+        labels("solver", "result"),
+        buckets(
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1., 1.5, 2., 2.5, 3., 4., 5.
+        )
+    )]
+    pub quote_pre_solve_time: prometheus::HistogramVec,
 }
 
 impl Metrics {
