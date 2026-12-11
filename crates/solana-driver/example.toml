@@ -33,8 +33,10 @@ compute-unit-limit-headroom-percent = 15
 # landed transaction.
 compute-unit-limit-headroom-units = 20000
 
-# Optional: `sendBundle` endpoints, which land the transactions of a bundle in
-# order within one slot or not at all.
+# Optional: send every settlement to `sendBundle` endpoints as a bundle. One
+# that no endpoint takes, or that has not landed within `landing-slots`, gives
+# way to the same transaction sent through the RPC endpoint. Omit the section
+# to send through the RPC endpoint only.
 # [bundles]
 # Every bundle goes to all of the endpoints at once.
 # endpoints = ["https://bundles.example.com"]
@@ -49,6 +51,9 @@ compute-unit-limit-headroom-units = 20000
 # cuts it from the fills like the network fee, a solver whose `fee-handler` is
 # "solver" prices it itself.
 # tip-lamports = 1000000
+# How many slots a bundle gets to land before the RPC endpoint takes over.
+# Optional. The value below is the default.
+# landing-slots = 8
 
 [http]
 bind-address = "0.0.0.0:8080"

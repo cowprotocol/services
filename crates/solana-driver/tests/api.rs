@@ -14,7 +14,7 @@ use {
         pda::order::find_order_pda,
         token_program::TokenProgram,
     },
-    cow_solana_rpc::{Mocks, MocksMap, RpcRequest, SIMULATE_BUNDLE, SolanaRPC},
+    cow_solana_rpc::{CommitmentConfig, Mocks, MocksMap, RpcRequest, SIMULATE_BUNDLE, SolanaRPC},
     solana_driver::{
         domain::{priority_fee::PriorityFeePolicy, solver_fee::SolverFee},
         infra::{
@@ -40,6 +40,7 @@ use {
         net::SocketAddr,
         num::NonZero,
         sync::{Arc, Mutex},
+        time::Duration,
     },
     tokio_util::sync::CancellationToken,
 };
@@ -92,12 +93,21 @@ fn buy_token_account() -> Pubkey {
 /// "absent", only ever reaches the token accounts. `mocks` answers the other
 /// requests.
 async fn blockchain_with(mocks: impl Into<MocksMap>) -> Arc<Solana> {
+    blockchain_with_bundle_endpoints(mocks, Vec::new()).await
+}
+
+/// [`blockchain_with`], sending its bundles to `endpoints`.
+async fn blockchain_with_bundle_endpoints(
+    mocks: impl Into<MocksMap>,
+    endpoints: Vec<SolanaRPC>,
+) -> Arc<Solana> {
     let mut mocks = mocks.into();
     mocks.insert(
         RpcRequest::GetMultipleAccounts,
         multiple_accounts_json([mint_account_json(), mint_account_json()]),
     );
-    let blockchain = Solana::new(SolanaRPC::new_mock_with_mocks_map(mocks), program_id());
+    let blockchain = Solana::new(SolanaRPC::new_mock_with_mocks_map(mocks), program_id())
+        .with_bundle_endpoints(endpoints);
     blockchain
         .token_programs([pubkey(0x33), pubkey(0x44)])
         .await
@@ -141,6 +151,7 @@ fn bundles(tip_lamports: u64) -> config::Bundles {
         api_key: None,
         tip_accounts: vec![tip_account()],
         tip_lamports,
+        landing_slots: 8,
     }
 }
 
@@ -155,6 +166,37 @@ fn assert_tips(transaction: &VersionedTransaction, payer: Pubkey, lamports: u64)
     let accounts: Vec<Pubkey> = last.accounts.iter().map(key).collect();
     assert_eq!(accounts, [payer, tip_account()]);
     assert_eq!(last.data, tip.data);
+}
+
+/// A `sendBundle` endpoint that takes every bundle, recording the API key and
+/// the body of each request.
+async fn spawn_bundle_endpoint() -> (url::Url, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap,
+                  axum::Json(request): axum::Json<serde_json::Value>| {
+                let api_key = headers
+                    .get("x-api-key")
+                    .and_then(|key| key.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let response = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "result": "bundle id",
+                    "id": request["id"],
+                });
+                recorded.lock().unwrap().push((api_key, request));
+                async move { axum::Json(response) }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}").parse().unwrap(), requests)
 }
 
 /// Mocks pricing every unit at 10_000 micro-lamports and passing the bundle
@@ -1773,4 +1815,96 @@ async fn quote_prices_the_bundle_tip_its_settlement_pays() {
         .decode(json["transaction"].as_str().unwrap())
         .unwrap();
     assert_tips(&wincode::deserialize(&bytes).unwrap(), account, 1_000);
+}
+
+/// Under bundle submission the settlement goes to the bundle endpoint with
+/// the API key and pays the tip, after its creation landed through the node.
+/// The node refuses a settlement sent through it, so the bundle alone landed
+/// the one the driver answers with.
+#[tokio::test]
+async fn settle_sends_the_tipping_settlement_as_a_bundle() {
+    let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;
+    let (solver, account) = solver_with_keypair(engine).await;
+    let (endpoint, requests) = spawn_bundle_endpoint().await;
+    let endpoint = SolanaRPC::new_with_api_key(
+        &endpoint,
+        Duration::from_secs(10),
+        CommitmentConfig::confirmed(),
+        "bundle",
+        "secret",
+    )
+    .unwrap();
+    let creation = VersionedTransaction {
+        signatures: vec![Signature::from([9; 64])],
+        message: Default::default(),
+    };
+    let passed = serde_json::json!({ "err": null, "logs": [], "unitsConsumed": 100_000 });
+    let simulation = serde_json::json!({
+        "context": { "slot": 1 },
+        "value": { "transactionResults": [passed, passed] },
+    });
+    let mocks = MocksMap::from_iter([
+        (SIMULATE_BUNDLE, simulation),
+        // The node takes the creation and refuses the settlement.
+        (
+            RpcRequest::SendTransaction,
+            serde_json::json!(creation.signatures[0].to_string()),
+        ),
+        (
+            RpcRequest::SendTransaction,
+            serde_json::json!(Signature::default().to_string()),
+        ),
+    ]);
+    let addr = spawn_api(Api {
+        addr: "0.0.0.0:0".parse().unwrap(),
+        blockchain: blockchain_with_bundle_endpoints(mocks, vec![endpoint]).await,
+        solvers: vec![solver],
+        priority_fee: priority_fee(),
+        bundles: Some(bundles(1_000)),
+    })
+    .await;
+
+    let body = call_solve_with(addr, sponsored_solve_request()).await;
+    let solution_id = body["solutions"][0]["solutionId"].as_u64().unwrap();
+    let encoded = |transaction: &VersionedTransaction| {
+        base64::engine::general_purpose::STANDARD.encode(wincode::serialize(transaction).unwrap())
+    };
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/mock/settle"))
+        .json(&serde_json::json!({
+            "auctionId": 7,
+            "solutionId": solution_id,
+            "submissionDeadlineSlot": 1_000_000,
+            "creations": [encoded(&creation)],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let json: serde_json::Value = response.json().await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    let (api_key, request) = &requests[0];
+    assert_eq!(api_key, "secret");
+    assert_eq!(request["method"], "sendBundle");
+    assert_eq!(
+        request["params"][1],
+        serde_json::json!({ "encoding": "base64" })
+    );
+    let bundle: Vec<VersionedTransaction> = request["params"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|transaction| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(transaction.as_str().unwrap())
+                .unwrap();
+            wincode::deserialize(&bytes).unwrap()
+        })
+        .collect();
+    let [settlement] = &bundle[..] else {
+        panic!("expected the settlement alone");
+    };
+    assert_tips(settlement, account, 1_000);
+    assert_eq!(json["txSignature"], settlement.signatures[0].to_string());
 }

@@ -26,7 +26,7 @@ use {
         hash::Hash,
         pubkey::Pubkey,
         signature::Signature,
-        transaction::VersionedTransaction,
+        transaction::{TransactionError, VersionedTransaction},
     },
     std::{collections::HashMap, time::Duration},
 };
@@ -305,6 +305,14 @@ impl Solana {
         }
     }
 
+    /// See [`SolanaRPC::signature_status`].
+    pub async fn signature_status(
+        &self,
+        signature: &Signature,
+    ) -> Result<Option<Result<(), TransactionError>>, Error> {
+        self.rpc.signature_status(signature).await
+    }
+
     /// Whether each signature is known to the cluster, within the node's
     /// transaction-history horizon.
     pub async fn known_signatures(&self, signatures: &[Signature]) -> Result<Vec<bool>, Error> {
@@ -377,7 +385,6 @@ mod tests {
         super::*,
         cow_solana_rpc::{Mocks, MocksMap, RpcRequest, SEND_BUNDLE},
         serde_json::json,
-        solana_sdk::transaction::TransactionError,
         solana_testlib::{mint_account_json, multiple_accounts_json},
     };
 
