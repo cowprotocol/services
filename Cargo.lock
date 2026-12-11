@@ -2366,6 +2366,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d86b93f97252c47b41663388e6d155714a9d0c398b99f1005cbc5f978b29f445"
 
 [[package]]
+name = "bff"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "chain",
+ "const-hex",
+ "futures",
+ "humantime-serde",
+ "moka",
+ "observe",
+ "prometheus-client",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "bigdecimal"
 version = "0.4.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
