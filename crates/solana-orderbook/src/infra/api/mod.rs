@@ -2,7 +2,7 @@
 
 use {
     self::error::Reply,
-    super::{prices::NativePrices, quoter::Quoter, verifier::Verifier},
+    super::{prices::NativePrices, quoter::Quoter, symbols::Symbols, verifier::Verifier},
     axum::{
         Router,
         extract::MatchedPath,
@@ -66,6 +66,9 @@ pub struct Api {
     pub sponsoring: Option<Sponsoring>,
     /// Settles quotes in simulation, absent when every quote is unverified.
     pub verifier: Option<Verifier>,
+    /// Reads the token symbols of the quote events, absent without an RPC
+    /// node.
+    pub symbols: Option<Symbols>,
     /// Most bytes an app data document may have.
     pub app_data_size_limit: usize,
     /// The accounts refused a quote and a sponsored placement.
@@ -133,6 +136,7 @@ impl Api {
             self.volume_fee,
             self.sponsoring,
             self.verifier,
+            self.symbols,
             self.app_data_size_limit,
             self.banned_users,
         );
@@ -256,6 +260,7 @@ impl State {
         volume_fee: Option<VolumeFeeConfig>,
         sponsoring: Option<Sponsoring>,
         verifier: Option<Verifier>,
+        symbols: Option<Symbols>,
         app_data_size_limit: usize,
         banned_users: Arc<BannedUsers>,
     ) -> Self {
@@ -269,6 +274,7 @@ impl State {
             volume_fee,
             sponsoring,
             verifier,
+            symbols,
             app_data_size_limit,
             banned_users,
             block_height: Mutex::default(),
@@ -324,6 +330,12 @@ impl State {
     /// Settles quotes in simulation, absent when every quote is unverified.
     pub fn verifier(&self) -> Option<&Verifier> {
         self.0.verifier.as_ref()
+    }
+
+    /// Reads the token symbols of the quote events, absent without an RPC
+    /// node.
+    pub fn symbols(&self) -> Option<&Symbols> {
+        self.0.symbols.as_ref()
     }
 
     /// Most bytes an app data document may have.
@@ -396,6 +408,9 @@ struct Inner {
     sponsoring: Option<Sponsoring>,
     /// Settles quotes in simulation, absent when every quote is unverified.
     verifier: Option<Verifier>,
+    /// Reads the token symbols of the quote events, absent without an RPC
+    /// node.
+    symbols: Option<Symbols>,
     /// Most bytes an app data document may have.
     app_data_size_limit: usize,
     /// The accounts refused a quote and a sponsored placement.

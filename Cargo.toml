@@ -143,6 +143,7 @@ solvers = { path = "crates/solvers" }
 solvers-dto = { path = "crates/solvers-dto" }
 spl-associated-token-account-interface = "2"
 spl-token-2022-interface = "2"
+spl-token-metadata-interface = "0.8"
 spl-token-interface = "2"
 sqlx = {
   version = "0.8",

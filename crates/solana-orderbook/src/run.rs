@@ -9,6 +9,7 @@ use {
         observe as infra_observe,
         prices::NativePrices,
         quoter::Quoter,
+        symbols::Symbols,
         verifier::Verifier,
     },
     clap::Parser,
@@ -147,6 +148,14 @@ pub async fn run(args: Args) {
             verification.mode,
         )
     });
+    let symbols = config.rpc.as_ref().map(|rpc| {
+        Symbols::new(SolanaRPC::new_with_timeout_and_commitment(
+            &rpc.endpoint,
+            rpc.request_timeout,
+            CommitmentConfig::confirmed(),
+            "symbols",
+        ))
+    });
     let api = Api {
         addr: config.http.bind_address,
         pool,
@@ -158,6 +167,7 @@ pub async fn run(args: Args) {
         volume_fee: config.volume_fee,
         sponsoring,
         verifier,
+        symbols,
         app_data_size_limit: config.app_data_size_limit,
         banned_users: Arc::new(banned_users::Users::new(config.banned_users)),
         on_chain_quote_interval: config

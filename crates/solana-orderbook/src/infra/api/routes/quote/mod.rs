@@ -138,7 +138,7 @@ pub async fn quote(
         state.app_data_size_limit(),
     )?;
     let app_code = ::app_data::app_code(document.as_bytes());
-    emit_quote_requested_event(&request, app_code.clone());
+    emit_quote_requested_event(&state, &request, app_code.clone()).await;
     let quoted = compute(&state, &request, now).await?;
     // An order placed on the quote buys the quoted amount, so a native payout
     // its wallet cannot take is refused. The competition is worth having for
@@ -212,15 +212,24 @@ pub async fn quote(
     Ok(Json(response))
 }
 
-/// Emit the `quoteRequested` event of a quote request about to compete.
-fn emit_quote_requested_event(request: &dto::Request, app_code: Option<String>) {
+/// Emit the `quoteRequested` event of a quote request about to compete. As on
+/// EVM, the token symbols are read first, cached after the first request.
+async fn emit_quote_requested_event(
+    state: &State,
+    request: &dto::Request,
+    app_code: Option<String>,
+) {
+    let [sell_token_symbol, buy_token_symbol] = match state.symbols() {
+        Some(symbols) => symbols.of([request.sell_token, request.buy_token]).await,
+        None => [None, None],
+    };
     let (kind, amount) = request.side.kind_and_amount();
     observe::event_bus::publish_event(QuoteRequestedEvent {
         query: query_fields(request.sell_token, request.buy_token, kind, amount),
         from: request.from.to_string(),
         app_code,
-        sell_token_symbol: None,
-        buy_token_symbol: None,
+        sell_token_symbol,
+        buy_token_symbol,
         price_quality: match request.price_quality {
             dto::PriceQuality::Fast => EventPriceQuality::Fast,
             dto::PriceQuality::Optimal => EventPriceQuality::Optimal,
