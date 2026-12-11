@@ -703,9 +703,18 @@ impl Competition {
             Self::sort_orders(auction, solver_address, order_sorting_strategies)
         });
 
-        // We can sort the orders and fetch auction data in parallel
-        let (auction, balances, app_data) = tokio::join!(
+        let risk_detector = Arc::clone(&self.risk_detector);
+        let auction_for_risk = Arc::clone(&base_auction);
+        let unsupported_orders_future =
+            Self::run_blocking_with_timer("unsupported_orders", move || {
+                risk_detector.unsupported_orders(&auction_for_risk)
+            });
+
+        // We can sort the orders, detect unsupported orders, and fetch auction data in
+        // parallel
+        let (auction, unsupported_orders, balances, app_data) = tokio::join!(
             sort_orders_future,
+            unsupported_orders_future,
             tasks.balances.clone(),
             tasks.app_data.clone()
         );
@@ -719,7 +728,7 @@ impl Competition {
         .await;
 
         self.update_filtered_orders(filtered);
-        self.without_unsupported_orders(auction).await
+        self.without_unsupported_orders(auction, &unsupported_orders)
     }
 
     // Oders already need to be sorted from most relevant to least relevant so
@@ -1051,14 +1060,31 @@ impl Competition {
     }
 
     #[instrument(skip_all)]
-    async fn without_unsupported_orders(&self, mut auction: Auction) -> Auction {
-        if !self.solver.config().flashloans_enabled {
-            auction.orders.retain(|o| o.app_data.flashloan().is_none());
-        }
-        self.risk_detector
-            .filter_unsupported_orders_in_auction(auction)
-            .await
+    fn without_unsupported_orders(
+        &self,
+        auction: Auction,
+        unsupported_orders: &HashSet<Uid>,
+    ) -> Auction {
+        filter_unsupported_orders(
+            auction,
+            unsupported_orders,
+            self.solver.config().flashloans_enabled,
+        )
     }
+}
+
+fn filter_unsupported_orders(
+    mut auction: Auction,
+    unsupported_orders: &HashSet<Uid>,
+    flashloans_enabled: bool,
+) -> Auction {
+    if !flashloans_enabled || !unsupported_orders.is_empty() {
+        auction.orders.retain(|o| {
+            !unsupported_orders.contains(&o.uid)
+                && (flashloans_enabled || o.app_data.flashloan().is_none())
+        });
+    }
+    auction
 }
 
 /// Orders that got filtered out of an auction grouped by the reason.
@@ -1249,4 +1275,152 @@ enum SimulateError {
     Simulator(#[from] simulator::Error),
     #[error(transparent)]
     Encoding(#[from] solution::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            domain::competition::{
+                auction::Tokens,
+                order::{
+                    BuyTokenBalance, OrderData, Partial, SellTokenBalance, Side, Signature,
+                    app_data::AppData, signature,
+                },
+            },
+            util,
+        },
+        app_data::{AppDataHash, Flashloan, ProtocolAppData, ValidatedAppData, hash_full_app_data},
+    };
+
+    fn make_order(uid_byte: u8, app_data: AppData) -> Order {
+        let uid = Uid::from_parts(
+            Default::default(),
+            eth::Address::from([uid_byte; 20]),
+            u32::MAX,
+        );
+        Order {
+            data: Arc::new(OrderData {
+                uid,
+                receiver: Default::default(),
+                created: util::Timestamp(0),
+                valid_to: util::Timestamp(u32::MAX),
+                buy: eth::Asset {
+                    token: eth::Address::from([2; 20]).into(),
+                    amount: eth::U256::from(100).into(),
+                },
+                sell: eth::Asset {
+                    token: eth::Address::from([1; 20]).into(),
+                    amount: eth::U256::from(100).into(),
+                },
+                side: Side::Sell,
+                pre_interactions: Default::default(),
+                post_interactions: Default::default(),
+                sell_token_balance: SellTokenBalance::Erc20,
+                buy_token_balance: BuyTokenBalance::Erc20,
+                signature: Signature {
+                    scheme: signature::Scheme::PreSign,
+                    data: Default::default(),
+                    signer: eth::Address::from([uid_byte; 20]),
+                },
+                protocol_fees: Default::default(),
+                quote: Default::default(),
+                penalty_cap_native: Default::default(),
+            }),
+            app_data,
+            partial: Partial::No,
+        }
+    }
+
+    fn make_auction(orders: Vec<Order>) -> Auction {
+        Auction {
+            id: auction::Kind::Competition(auction::Id(1)),
+            orders,
+            tokens: Arc::new(Tokens::default()),
+            gas_price: eth::GasPrice::new(eth::U256::from(1).into(), eth::U256::from(1).into(), 1),
+            deadline: Default::default(),
+            surplus_capturing_jit_order_owners: Arc::new(HashSet::new()),
+        }
+    }
+
+    #[test]
+    fn filter_unsupported_orders_respects_flashloans_after_app_data_promotion() {
+        let flashloan_protocol = ProtocolAppData {
+            flashloan: Some(Flashloan {
+                liquidity_provider: eth::Address::from([1; 20]),
+                protocol_adapter: eth::Address::from([2; 20]),
+                receiver: eth::Address::from([3; 20]),
+                token: eth::Address::from([4; 20]),
+                amount: alloy::primitives::U256::from(10),
+            }),
+            ..Default::default()
+        };
+        let root = app_data::Root::new(Some(flashloan_protocol.clone()));
+        let document = serde_json::to_string(&root).unwrap();
+        let hash = AppDataHash(hash_full_app_data(document.as_bytes()));
+        let validated = Arc::new(ValidatedAppData {
+            hash,
+            document,
+            protocol: flashloan_protocol,
+        });
+
+        let order_hash = order::app_data::AppDataHash(hash.0.into());
+
+        let order_keep_1 = make_order(1, AppData::default());
+        let order_unsupported = make_order(2, AppData::default());
+        let order_flashloan = make_order(3, AppData::Hash(order_hash));
+        let order_keep_2 = make_order(4, AppData::default());
+
+        let uid_keep_1 = order_keep_1.uid;
+        let uid_unsupported = order_unsupported.uid;
+        let uid_flashloan = order_flashloan.uid;
+        let uid_keep_2 = order_keep_2.uid;
+
+        let auction = make_auction(vec![
+            order_keep_1,
+            order_unsupported,
+            order_flashloan,
+            order_keep_2,
+        ]);
+
+        let balances = Arc::new(Balances::from([
+            (
+                (
+                    order::Trader(eth::Address::from([1; 20])),
+                    eth::Address::from([1; 20]).into(),
+                    order::SellTokenBalance::Erc20,
+                ),
+                order::SellAmount(eth::U256::from(1000)),
+            ),
+            (
+                (
+                    order::Trader(eth::Address::from([2; 20])),
+                    eth::Address::from([1; 20]).into(),
+                    order::SellTokenBalance::Erc20,
+                ),
+                order::SellAmount(eth::U256::from(1000)),
+            ),
+            (
+                (
+                    order::Trader(eth::Address::from([4; 20])),
+                    eth::Address::from([1; 20]).into(),
+                    order::SellTokenBalance::Erc20,
+                ),
+                order::SellAmount(eth::U256::from(1000)),
+            ),
+        ]));
+        let app_data = Arc::new(HashMap::from([(order_hash, validated)]));
+
+        let (updated_auction, _) = Competition::update_orders(auction, balances, app_data);
+        let unsupported = HashSet::from([uid_unsupported]);
+
+        let disabled = filter_unsupported_orders(updated_auction.clone(), &unsupported, false);
+        let disabled_uids: Vec<_> = disabled.orders.iter().map(|o| o.uid).collect();
+        assert_eq!(disabled_uids, vec![uid_keep_1, uid_keep_2]);
+
+        let enabled = filter_unsupported_orders(updated_auction, &unsupported, true);
+        let enabled_uids: Vec<_> = enabled.orders.iter().map(|o| o.uid).collect();
+        assert_eq!(enabled_uids, vec![uid_keep_1, uid_flashloan, uid_keep_2]);
+    }
 }
