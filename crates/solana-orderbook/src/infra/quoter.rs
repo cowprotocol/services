@@ -1,12 +1,14 @@
 //! Client for the drivers' quote routes.
 
 use {
-    super::verifier::{Simulation, Verifier},
+    super::verifier::{self, Simulation, Verifier},
     event_bus_dto::{
         OrderKind,
         PriceEstimateEvent,
         QueryFields,
-        price_estimate::{self, EstimateResult},
+        SimulationEvent,
+        price_estimate::EstimateResult,
+        simulation::{SimulationKind, Verdict},
     },
     futures::{StreamExt, stream::FuturesUnordered},
     reqwest::Client,
@@ -69,7 +71,6 @@ impl Order {
         elapsed: Duration,
         solver: Option<Pubkey>,
         result: EstimateResult,
-        simulation: Option<Simulation>,
     ) {
         observe::event_bus::publish_event(PriceEstimateEvent {
             query: self.query_fields(),
@@ -80,10 +81,28 @@ impl Order {
             solver: solver.map(|solver| solver.to_string()),
             quote_id: None,
             result,
-            simulation: simulation.map(|simulation| price_estimate::Simulation {
-                slot: simulation.slot,
-                transactions: simulation.transactions,
-            }),
+        });
+    }
+
+    /// Emit the verifier's simulation of `driver`'s quote of this order as a
+    /// `simulation` event.
+    fn emit_simulation_event(&self, driver: &str, solver: Pubkey, simulation: Simulation) {
+        let judgement = simulation.judgement;
+        observe::event_bus::publish_event(SimulationEvent {
+            kind: SimulationKind::Quote,
+            query: Some(self.query_fields()),
+            estimator: driver.to_owned(),
+            solver: solver.to_string(),
+            slot: simulation.slot,
+            transactions: simulation.transactions,
+            verdict: match judgement.verdict {
+                verifier::Verdict::Verified => Verdict::Verified,
+                verifier::Verdict::Unverified => Verdict::Unverified,
+                verifier::Verdict::Inaccurate => Verdict::Inaccurate,
+            },
+            reason: judgement.reason.map(str::to_owned),
+            error: judgement.error,
+            units_consumed: judgement.units_consumed,
         });
     }
 }
@@ -303,7 +322,7 @@ impl Quoter {
             let result = EstimateResult::Err {
                 error: event_error(failure),
             };
-            order.emit_quote_event(self.timeout, &driver, elapsed, None, result, None);
+            order.emit_quote_event(self.timeout, &driver, elapsed, None, result);
         })?;
         let transaction = quoted.transaction.as_deref().and_then(|bytes| {
             wincode::deserialize(bytes)
@@ -355,14 +374,10 @@ impl Quoter {
             },
         };
         let elapsed = start.elapsed();
-        order.emit_quote_event(
-            self.timeout,
-            &driver,
-            elapsed,
-            Some(solver),
-            result,
-            simulation,
-        );
+        order.emit_quote_event(self.timeout, &driver, elapsed, Some(solver), result);
+        if let Some(simulation) = simulation {
+            order.emit_simulation_event(&driver, solver, simulation);
+        }
         quote.ok_or(INACCURATE)
     }
 

@@ -53,13 +53,37 @@ const HOLDERS_REFRESH: Duration = Duration::from_secs(10 * 60);
 /// How many entries each cache keeps.
 const CACHE_CAPACITY: u64 = 10_000;
 
-/// A quote's simulated bundle, to replay its verdict.
+/// A quote's simulated bundle, to replay its verdict, and what it showed.
 #[derive(Clone, Debug)]
 pub struct Simulation {
     /// The slot the bundle was simulated at.
     pub slot: u64,
     /// The bundle's transactions in order, base64-encoded in the wire format.
     pub transactions: Vec<String>,
+    pub judgement: Judgement,
+}
+
+/// What the simulation of a quote showed.
+#[derive(Clone, Debug)]
+pub struct Judgement {
+    pub verdict: Verdict,
+    /// Why the quote is not verified. `None` when it is.
+    pub reason: Option<&'static str>,
+    /// The error of the failed transaction, when one failed.
+    pub error: Option<String>,
+    /// Compute units the settlement consumed, when the node reports them.
+    pub units_consumed: Option<u64>,
+}
+
+impl Judgement {
+    fn new(verdict: Verdict, reason: &'static str) -> Self {
+        Self {
+            verdict,
+            reason: Some(reason),
+            error: None,
+            units_consumed: None,
+        }
+    }
 }
 
 /// Settles quotes in simulation.
@@ -99,7 +123,7 @@ struct Holder {
 
 /// What a quote's verification found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
+pub enum Verdict {
     /// The program records the order receiving the quoted amount, and the
     /// buffers pay less than the inaccuracy limit.
     Verified,
@@ -309,20 +333,18 @@ impl Verifier {
                 return (Verdict::Unverified, None);
             }
         };
-        let simulation = Simulation {
-            slot: response.context.slot,
-            transactions: bundle.iter().map(encoded).collect(),
-        };
+        let slot = response.context.slot;
+        let transactions: Vec<String> = bundle.iter().map(encoded).collect();
         // Every simulated bundle is logged so any verdict can be replayed,
         // including a failed leg whose logs `simulateBundle` drops.
-        tracing::debug!(
-            driver,
-            slot = simulation.slot,
-            bundle = ?simulation.transactions,
-            "quote bundle simulated"
-        );
-        let verdict = self.judge(order, quote, &watched, response.value, simulation.slot);
-        (verdict, Some(simulation))
+        tracing::debug!(driver, slot, bundle = ?transactions, "quote bundle simulated");
+        let judgement = self.judge(order, quote, &watched, response.value, slot);
+        let simulation = Simulation {
+            slot,
+            transactions,
+            judgement,
+        };
+        (simulation.judgement.verdict, Some(simulation))
     }
 
     /// The bundle that creates and funds the quoted order and then settles
@@ -399,7 +421,7 @@ impl Verifier {
         watched: &Watched,
         results: Vec<BundleResult>,
         slot: u64,
-    ) -> Verdict {
+    ) -> Judgement {
         let driver = quote.driver.as_str();
         if let Some(err) = results.first().and_then(|result| result.err.as_ref()) {
             tracing::debug!(
@@ -410,14 +432,17 @@ impl Verifier {
             );
             self.fundings
                 .invalidate(&(order.sell_token, order.buy_token));
-            return Verdict::Unverified;
+            return Judgement {
+                error: Some(err.to_string()),
+                ..Judgement::new(Verdict::Unverified, "creation fails")
+            };
         }
         let Some(settled) = results.get(1) else {
             tracing::debug!(
                 driver,
                 "quote unverified, the bundle simulation stopped short"
             );
-            return Verdict::Unverified;
+            return Judgement::new(Verdict::Unverified, "simulation stopped short");
         };
         if let Some(err) = &settled.err {
             tracing::debug!(
@@ -426,8 +451,16 @@ impl Verifier {
                 slot,
                 "quote unverified, its settlement fails in simulation"
             );
-            return Verdict::Unverified;
+            return Judgement {
+                error: Some(err.to_string()),
+                units_consumed: settled.units_consumed,
+                ..Judgement::new(Verdict::Unverified, "settlement fails")
+            };
         }
+        let judged = |verdict, reason| Judgement {
+            units_consumed: settled.units_consumed,
+            ..Judgement::new(verdict, reason)
+        };
         let balances = |accounts: &[Account]| -> Option<[u64; 3]> {
             Some([
                 balance(accounts.first()?, watched[0].1),
@@ -443,7 +476,7 @@ impl Verifier {
                 driver,
                 "quote unverified, the simulation reported no accounts"
             );
-            return Verdict::Unverified;
+            return judged(Verdict::Unverified, "no accounts reported");
         };
         let received = post[0].saturating_sub(pre[0]);
         if received < quote.buy_amount {
@@ -453,7 +486,7 @@ impl Verifier {
                 quoted = quote.buy_amount,
                 "quote unverified, its settlement delivers less than quoted"
             );
-            return Verdict::Unverified;
+            return judged(Verdict::Unverified, "delivers less than quoted");
         }
         // The EVM check: the buffers may pay less than the limit's share of
         // either amount.
@@ -468,7 +501,7 @@ impl Verifier {
                     amount,
                     "quote dropped, the buffers pay for it"
                 );
-                return Verdict::Inaccurate;
+                return judged(Verdict::Inaccurate, "buffers pay for order");
             }
         }
         tracing::debug!(
@@ -477,7 +510,12 @@ impl Verifier {
             units_consumed = ?settled.units_consumed,
             "quote verified"
         );
-        Verdict::Verified
+        Judgement {
+            verdict: Verdict::Verified,
+            reason: None,
+            error: None,
+            units_consumed: settled.units_consumed,
+        }
     }
 
     /// What funds a simulated sell of the order's sell mint: the pair's cached

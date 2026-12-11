@@ -387,7 +387,6 @@ fn emit_quote_event(
                 error: err.to_string(),
             },
         },
-        simulation: None,
     };
     observe::event_bus::publish_event(event);
 }

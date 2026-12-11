@@ -26,20 +26,6 @@ pub struct PriceEstimateEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_id: Option<i64>,
     pub result: EstimateResult,
-    /// The verification's simulation of the estimate, to replay it. Only on
-    /// Solana, when the verifier simulated the quote.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub simulation: Option<Simulation>,
-}
-
-/// A simulated Solana bundle.
-#[derive(Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Simulation {
-    /// The slot the bundle was simulated at.
-    pub slot: u64,
-    /// The bundle's transactions in order, base64-encoded in the wire format.
-    pub transactions: Vec<String>,
 }
 
 impl Event for PriceEstimateEvent {
@@ -87,7 +73,6 @@ mod tests {
                 gas: "21000".into(),
                 verified: true,
             },
-            simulation: None,
         };
         assert_eq!(
             serde_json::to_value(&event).unwrap(),
