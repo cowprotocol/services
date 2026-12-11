@@ -1,0 +1,29 @@
+[package]
+name = "bff"
+version = "0.1.0"
+authors = ["Cow Protocol Developers <dev@cow.fi>"]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+alloy-primitives = { workspace = true }
+chain = { workspace = true }
+futures = { workspace = true }
+humantime-serde = { workspace = true }
+moka = { workspace = true, features = ["sync"] }
+observe = { workspace = true }
+prometheus-client = { workspace = true }
+reqwest = { workspace = true, features = ["json"] }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing = { workspace = true }
+url = { workspace = true, features = ["serde"] }
+const-hex = {workspace = true}
+
+[dev-dependencies]
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+//! Client for the API of the BFF (<https://github.com/cowprotocol/bff>).
+//!
+//! [`Client`] keeps the values that it fetches in a cache. Background tasks
+//! fetch each cached value again at an interval.
+
+mod api;
+mod client;
+mod config;
+
+pub use {
+    client::Client,
+    config::{CacheConfig, Config},
+};
