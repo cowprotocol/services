@@ -95,8 +95,8 @@ impl SolanaRPC {
     }
 
     /// Creates a client like [`Self::new_with_timeout_and_commitment`] that
-    /// sends `api_key` in the `X-Api-Key` header of every request. A key in
-    /// the URL would show in the transport errors, which print the URL.
+    /// sends `api_key` in the `X-Api-Key` header of every request. The key goes
+    /// in a header rather than the URL because transport errors print the URL.
     pub fn new_with_api_key(
         url: &Url,
         request_timeout: Duration,
@@ -108,9 +108,9 @@ impl SolanaRPC {
         api_key.set_sensitive(true);
         let mut headers = HttpSender::default_headers();
         headers.insert(HeaderName::from_static("x-api-key"), api_key);
-        // The client `HttpSender::new_with_timeout` builds, plus the header.
-        // It has to be of the reqwest `HttpSender` is built on, which the
-        // client's API crate exports.
+        // Same client as `HttpSender::new_with_timeout` builds, plus the
+        // header. It must come from the reqwest version `HttpSender` uses,
+        // which `solana-rpc-client-api` re-exports.
         let client = reqwest::Client::builder()
             .default_headers(headers)
             .timeout(request_timeout)
@@ -425,11 +425,11 @@ impl SolanaRPC {
         })
     }
 
-    /// Send the signed transactions as one bundle, which lands them in order
-    /// within one slot or not at all, and return the endpoint's bundle id.
-    /// The answer only says the endpoint took the bundle: whether it landed
-    /// shows in the status of its transactions' signatures. A node that is no
-    /// block engine and no relay in front of one answers with an error.
+    /// Send the signed transactions as one bundle and return the endpoint's
+    /// bundle id. A bundle's transactions land in order in one slot, or none of
+    /// them land. The bundle id only means the endpoint accepted the bundle.
+    /// Whether it landed shows in its transactions' signature statuses. A
+    /// regular node doesn't serve `sendBundle` and answers with an error.
     pub async fn send_bundle(
         &self,
         transactions: &[VersionedTransaction],
@@ -747,8 +747,8 @@ pub struct LatestBlockhash {
     pub slot: u64,
 }
 
-/// Each transaction serialized and base64-encoded, as the bundle requests
-/// take them.
+/// Serialize each transaction and base64-encode it, as `sendBundle` and
+/// `simulateBundle` expect.
 fn encode_transactions(transactions: &[VersionedTransaction]) -> Result<Vec<String>, Error> {
     transactions
         .iter()
