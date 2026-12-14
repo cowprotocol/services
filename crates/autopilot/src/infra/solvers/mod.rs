@@ -8,7 +8,11 @@ use {
     itertools::Itertools,
     observe::{
         redact::PartiallyRedactedUrl,
-        tracing::{distributed::headers::tracing_headers, lazy::Lazy},
+        request_id::REQUEST_ID,
+        tracing::{
+            distributed::headers::{Destination, tracing_headers},
+            lazy::Lazy,
+        },
     },
     reqwest::{Client, RequestBuilder, StatusCode},
     std::{borrow::Cow, collections::HashSet, time::Duration},
@@ -165,8 +169,8 @@ impl Driver {
             .post(url)
             .json(request)
             .timeout(timeout)
-            .header("X-REQUEST-ID", auction_id.to_string())
-            .headers(tracing_headers())
+            .headers(tracing_headers(Destination::External))
+            .header(REQUEST_ID.header, auction_id.to_string())
             .send()
             .await
             .context("send")?;
@@ -198,12 +202,11 @@ impl Driver {
             "solver request",
         );
 
-        let request = self.client.post(url).headers(tracing_headers());
-        let mut request = payload.inject(request);
-
-        if let Some(request_id) = observe::tracing::distributed::request_id::from_current_span() {
-            request = request.header("X-REQUEST-ID", request_id);
-        }
+        let request = self
+            .client
+            .post(url)
+            .headers(tracing_headers(Destination::External));
+        let request = payload.inject(request);
 
         let mut response = request.send().await.context("send")?;
         let status = response.status().as_u16();
@@ -334,7 +337,7 @@ mod tests {
             surplus_capturing_jit_order_owners: vec![],
         };
         let plain = solve::Request::new(&auction, &HashSet::new(), chrono::Utc::now()).await;
-        solve::EncodedRequests::new(plain, true).await
+        solve::EncodedRequests::new(plain, true)
     }
 
     /// Sends a `/solve` request to a driver that does or doesn't accept
@@ -356,7 +359,8 @@ mod tests {
 
         let request = solve_requests()
             .await
-            .for_driver(driver.extensions.compression);
+            .for_driver(driver.extensions.compression)
+            .await;
         driver.solve(request).await.unwrap();
         received.lock().unwrap().take().unwrap()
     }

@@ -72,6 +72,7 @@ account-balances = { workspace = true, features = ["test-util"] }
 alloy = { workspace = true, features = ["rand"] }
 app-data = { workspace = true, features = ["test_helpers"] }
 async-stream = { workspace = true }
+configs = { workspace = true, features = ["test-util"] }
 ethrpc = { workspace = true, features = ["test-util"] }
 maplit = { workspace = true }
 mockall = { workspace = true }

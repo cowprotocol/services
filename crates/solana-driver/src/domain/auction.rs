@@ -92,10 +92,6 @@ pub struct Auction {
     /// The protocol fee policies of each order, see [`super::protocol_fee`].
     /// Empty for a quote.
     pub fee_policies: FeePolicies,
-    /// The most the solver can be penalized for winning each order but
-    /// failing to execute it (CIP-87), in lamports. An order the autopilot
-    /// sent without a cap is absent.
-    pub penalty_caps: HashMap<OrderUid, u64>,
 }
 
 impl Auction {
@@ -298,6 +294,10 @@ pub struct Order {
     /// it at the cut. `None` when unknown: a pending sponsored order, a
     /// quote, an autopilot that predates balance scaling.
     pub sell_balance: Option<u64>,
+    /// The most the solver can be penalized for winning this order but
+    /// failing to execute it (CIP-87), in lamports. `None` when the
+    /// autopilot sent no cap.
+    pub penalty_cap: Option<u64>,
 }
 
 impl Order {
@@ -453,6 +453,7 @@ mod tests {
             app_data: [0; 32],
             executed: 0,
             sell_balance: None,
+            penalty_cap: None,
         }
     }
 
@@ -465,7 +466,6 @@ mod tests {
             creations: HashMap::new(),
             native_prices: HashMap::new(),
             fee_policies: HashMap::new(),
-            penalty_caps: HashMap::new(),
         }
     }
 

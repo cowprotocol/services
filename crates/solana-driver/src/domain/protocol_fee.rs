@@ -136,6 +136,7 @@ mod tests {
             app_data: [0x77; 32],
             executed: 0,
             sell_balance: None,
+            penalty_cap: None,
         }
     }
 
