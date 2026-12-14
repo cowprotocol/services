@@ -1,7 +1,8 @@
 //! Configuration of the BFF client and of its cache.
 
 use {
-    serde::{Deserialize, Serialize},
+    crate::client::{FIRST_REFRESH_JITTER, MAX_VALUE_AGE},
+    serde::{Deserialize, Deserializer, Serialize, de::Error},
     std::{num::NonZeroUsize, time::Duration},
     url::Url,
 };
@@ -21,7 +22,11 @@ pub struct Config {
 
     /// Maximum time for one request to the BFF, from the wait for its turn
     /// to the end of the response. It is not zero.
-    #[serde(with = "non_zero_duration", default = "default_request_timeout")]
+    #[serde(
+        serialize_with = "humantime_serde::serialize",
+        deserialize_with = "deserialize_non_zero_duration",
+        default = "default_request_timeout"
+    )]
     pub request_timeout: Duration,
 
     #[serde(default)]
@@ -38,57 +43,53 @@ pub struct CacheConfig {
     pub max_size: NonZeroUsize,
 
     /// How often the value of a cached pair is fetched again. The first time
-    /// is up to 10% later, at a random time. It is not zero. A value that
-    /// is one hour old is not used, so the interval plus 10% is below one hour.
+    /// is up to 20% earlier or later, at a random time. It is not zero. A value
+    /// that is one hour old is not used, so the interval plus 20% is below one
+    /// hour.
     ///
     /// After a failed fetch the next one is sooner: after 30 s, then two times
     /// longer for each failed fetch in a row, up to this interval.
-    #[serde(with = "refresh_interval", default = "default_refresh_interval")]
+    #[serde(
+        serialize_with = "humantime_serde::serialize",
+        deserialize_with = "deserialize_refresh_interval",
+        default = "default_refresh_interval"
+    )]
     pub refresh_interval: Duration,
 
     /// A pair that no query asked for in this time leaves the cache. A
     /// refresh is not a query. Keep it above the refresh interval, or a pair
     /// leaves before its first refresh. It is not zero.
-    #[serde(with = "non_zero_duration", default = "default_max_idle")]
+    #[serde(
+        serialize_with = "humantime_serde::serialize",
+        deserialize_with = "deserialize_non_zero_duration",
+        default = "default_max_idle"
+    )]
     pub max_idle: Duration,
 }
 
-/// A duration in the humantime format, e.g. `15m`, that is not zero.
-mod non_zero_duration {
-    pub use humantime_serde::serialize;
-    use {
-        serde::{Deserializer, de::Error},
-        std::time::Duration,
-    };
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-        let duration: Duration = humantime_serde::deserialize(deserializer)?;
-        if duration.is_zero() {
-            return Err(D::Error::custom("the duration must not be zero"));
-        }
-        Ok(duration)
+/// Reads a duration in the humantime format, e.g. `15m`, that is not zero.
+fn deserialize_non_zero_duration<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Duration, D::Error> {
+    let duration: Duration = humantime_serde::deserialize(deserializer)?;
+    if duration.is_zero() {
+        return Err(D::Error::custom("the duration must not be zero"));
     }
+    Ok(duration)
 }
 
-/// A refresh interval in the humantime format. It is not zero, and the first
-/// refresh, which is up to 10% late, comes before the value is too old.
-mod refresh_interval {
-    pub use humantime_serde::serialize;
-    use {
-        crate::client::{FIRST_REFRESH_JITTER, MAX_VALUE_AGE},
-        serde::{Deserializer, de::Error},
-        std::time::Duration,
-    };
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-        let interval = super::non_zero_duration::deserialize(deserializer)?;
-        if interval >= MAX_VALUE_AGE.div_f64(1. + FIRST_REFRESH_JITTER) {
-            return Err(D::Error::custom(
-                "the refresh interval plus 10% must be below one hour",
-            ));
-        }
-        Ok(interval)
+/// Reads a refresh interval in the humantime format. It is not zero, and the
+/// first refresh, which is up to 20% late, comes before the value is too old.
+fn deserialize_refresh_interval<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Duration, D::Error> {
+    let interval = deserialize_non_zero_duration(deserializer)?;
+    if interval >= MAX_VALUE_AGE.div_f64(1. + FIRST_REFRESH_JITTER) {
+        return Err(D::Error::custom(
+            "the refresh interval plus 20% must be below one hour",
+        ));
     }
+    Ok(interval)
 }
 
 impl Default for CacheConfig {
@@ -153,11 +154,11 @@ mod tests {
             let config = format!("url = 'http://bff'\n[cache]\nrefresh-interval = '{interval}'");
             toml::from_str::<Config>(&config)
         };
-        // 54 min plus 10% is 59 min 24 s, and 55 min plus 10% is 60 min 30 s.
-        assert!(config("54m").is_ok());
-        let error = config("55m").unwrap_err().to_string();
+        // 49 min plus 20% is 58 min 48 s, and 50 min plus 20% is 60 min.
+        assert!(config("49m").is_ok());
+        let error = config("50m").unwrap_err().to_string();
         assert!(
-            error.contains("the refresh interval plus 10% must be below one hour"),
+            error.contains("the refresh interval plus 20% must be below one hour"),
             "{error}"
         );
     }

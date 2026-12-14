@@ -19,7 +19,6 @@ use {
     std::{
         sync::{
             Arc,
-            Mutex,
             Weak,
             atomic::{AtomicU32, AtomicU64, Ordering},
         },
@@ -35,11 +34,11 @@ use {
 const DUE_PAIRS_CHECK_PERIOD: Duration = Duration::from_secs(1);
 
 /// The part of the refresh interval by which the first refresh of a pair is
-/// later, at a random time. Pairs that enter the cache together are fetched
-/// again in a period of this length, not at one time. The refresh is not
-/// earlier, because the BFF caches its values: an early request can get the
-/// old value again.
-pub(crate) const FIRST_REFRESH_JITTER: f64 = 0.1;
+/// earlier or later, at a random time. Pairs that enter the cache together are
+/// then fetched again over a period, not at one time. An early refresh can
+/// also get a new value: the BFF caches its values for 5 minutes, and that
+/// time does not start at the fetch of this client.
+pub(crate) const FIRST_REFRESH_JITTER: f64 = 0.2;
 
 /// The time before the next fetch of a pair after one failed fetch. Each
 /// failed fetch in a row makes the time two times longer, up to the refresh
@@ -73,8 +72,14 @@ enum Error {
     /// No response, an error status or a body that is not the expected JSON.
     #[error(transparent)]
     Request(#[from] reqwest::Error),
-    #[error("no response in the request timeout, which includes the wait for a request permit")]
-    Timeout,
+    /// No request permit was free in the request timeout, so the request was
+    /// not sent.
+    #[error("no request permit in the request timeout")]
+    PermitTimeout,
+    /// The request was sent, but the response did not come in the rest of
+    /// the request timeout.
+    #[error("no response in the request timeout")]
+    ResponseTimeout,
 }
 
 /// The slippage tolerance in basis points, `None` when the BFF has no value.
@@ -169,33 +174,42 @@ impl Client {
     /// It fails if it does not end in the request timeout.
     async fn request(&self, pair: TokenPair) -> Result<Option<f64>, Error> {
         let TokenPair(token_a, token_b) = pair;
-        let request = async {
+        let deadline = Instant::now() + self.request_timeout;
+        let response = match tokio::time::timeout_at(deadline, self.request_permits.acquire()).await
+        {
+            Err(_) => Err(Error::PermitTimeout),
             // The semaphore is never closed, so the result is a permit.
-            let _permit = self.request_permits.acquire().await;
-            self.api.slippage_tolerance_bps(token_a, token_b).await
-        };
-        let response = match tokio::time::timeout(self.request_timeout, request).await {
-            Ok(response) => response.map_err(Error::from),
-            Err(_) => Err(Error::Timeout),
-        };
-        let result = match &response {
-            Ok(Some(_)) => "value",
-            Ok(None) => "no_value",
-            Err(error) => {
-                tracing::debug!(
-                    ?pair,
-                    ?error,
-                    "failed to fetch the slippage tolerance of a pair"
-                );
-                "error"
+            Ok(_permit) => {
+                let request = self.api.slippage_tolerance_bps(token_a, token_b);
+                match tokio::time::timeout_at(deadline, request).await {
+                    Ok(response) => response.map_err(Error::from),
+                    Err(_) => Err(Error::ResponseTimeout),
+                }
             }
         };
-        Metrics::get()
-            .slippage_tolerance_fetches
-            .with_label_values(&[result])
-            .inc();
+        log_and_count_fetch(pair, &response);
         response
     }
+}
+
+/// Logs a failed fetch, and counts each fetch by its result.
+fn log_and_count_fetch(pair: TokenPair, response: &Result<Option<f64>, Error>) {
+    let result = match response {
+        Ok(Some(_)) => "value",
+        Ok(None) => "no_value",
+        Err(error) => {
+            tracing::debug!(
+                ?pair,
+                ?error,
+                "failed to fetch the slippage tolerance of a pair"
+            );
+            "error"
+        }
+    };
+    Metrics::get()
+        .slippage_tolerance_fetches
+        .with_label_values(&[result])
+        .inc();
 }
 
 /// Fetches the slippage tolerance of each cached pair again when the pair is
@@ -232,37 +246,54 @@ async fn refresh_due_pair(client: &Weak<Client>, pair: TokenPair, slot: Arc<Slot
         return;
     };
     let response = client.fetch(pair).await;
-    client.cache.store_refresh_response(&slot, response);
+    slot.store_refresh_response(response, client.cache.refresh_interval);
 }
 
 /// The slippage tolerance of one cached pair and the time of its next
-/// refresh.
+/// refresh. The cache, the refresh task and the queries share the slot, so
+/// its fields are atomics and its methods take `&self`.
 struct Slot {
-    /// The bits of a double. NaN is no value.
+    /// The time when the slot was made.
+    created_at: Instant,
+    /// The bits of the `f64` value. NaN is no value. The BFF never answers
+    /// NaN, because JSON has no NaN.
     bps: AtomicU64,
-    /// The time of the last stored answer.
-    fetched_at: Mutex<Instant>,
+    /// The time of the last stored answer, in milliseconds after
+    /// `created_at`. It is not a Unix timestamp: the wall clock can go back.
+    fetched_at_ms: AtomicU64,
     /// The number of fetches in a row that stored no answer.
     failed_fetches: AtomicU32,
-    refresh_at: Mutex<Instant>,
+    /// The time of the next fetch, in milliseconds after `created_at`. It is
+    /// not a Unix timestamp: the wall clock can go back.
+    refresh_at_ms: AtomicU64,
 }
 
 impl Slot {
     fn new(bps: Option<f64>, refresh_at: Instant) -> Self {
         let slot = Self {
-            bps: AtomicU64::new(0),
-            fetched_at: Mutex::new(Instant::now()),
+            created_at: Instant::now(),
+            bps: AtomicU64::new(f64::NAN.to_bits()),
+            fetched_at_ms: AtomicU64::new(0),
             failed_fetches: AtomicU32::new(0),
-            refresh_at: Mutex::new(refresh_at),
+            refresh_at_ms: AtomicU64::new(0),
         };
         slot.store(bps);
+        slot.set_refresh_at(refresh_at);
         slot
+    }
+
+    /// The milliseconds from the creation of the slot to `instant`.
+    fn ms_since_creation(&self, instant: Instant) -> u64 {
+        let elapsed = instant.saturating_duration_since(self.created_at);
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
     }
 
     /// The value of the pair. A value that is [`MAX_VALUE_AGE`] old is not
     /// used, so the result is then `None`.
     fn bps(&self) -> Option<f64> {
-        if self.fetched_at.lock().unwrap().elapsed() >= MAX_VALUE_AGE {
+        let now_ms = self.ms_since_creation(Instant::now());
+        let age = now_ms.saturating_sub(self.fetched_at_ms.load(Ordering::Relaxed));
+        if Duration::from_millis(age) >= MAX_VALUE_AGE {
             return None;
         }
         let bps = f64::from_bits(self.bps.load(Ordering::Relaxed));
@@ -272,10 +303,51 @@ impl Slot {
     /// Stores the answer of the BFF. The age of the value and the backoff
     /// start again.
     fn store(&self, bps: Option<f64>) {
-        let bits = bps.unwrap_or(f64::NAN).to_bits();
-        self.bps.store(bits, Ordering::Relaxed);
-        *self.fetched_at.lock().unwrap() = Instant::now();
+        self.bps
+            .store(bps.unwrap_or(f64::NAN).to_bits(), Ordering::Relaxed);
+        let now_ms = self.ms_since_creation(Instant::now());
+        self.fetched_at_ms.store(now_ms, Ordering::Relaxed);
         self.failed_fetches.store(0, Ordering::Relaxed);
+    }
+
+    fn set_refresh_at(&self, refresh_at: Instant) {
+        let refresh_at_ms = self.ms_since_creation(refresh_at);
+        self.refresh_at_ms.store(refresh_at_ms, Ordering::Relaxed);
+    }
+
+    fn is_due_for_refresh(&self, now: Instant) -> bool {
+        self.refresh_at_ms.load(Ordering::Relaxed) <= self.ms_since_creation(now)
+    }
+
+    /// Sets the next fetch of a pair whose fetch failed: after
+    /// [`FIRST_RETRY_BACKOFF`], or two times longer for each failed fetch in
+    /// a row before this one, up to the refresh interval.
+    fn retry_after_backoff(&self, refresh_interval: Duration) {
+        let failed_before = self.failed_fetches.fetch_add(1, Ordering::Relaxed);
+        let backoff = FIRST_RETRY_BACKOFF
+            .saturating_mul(2u32.saturating_pow(failed_before))
+            .min(refresh_interval);
+        self.set_refresh_at(Instant::now() + backoff);
+    }
+
+    fn refresh_again_after_one_interval(&self, refresh_interval: Duration) {
+        self.set_refresh_at(Instant::now() + refresh_interval);
+    }
+
+    /// Stores the response of the refresh of the pair and sets the time of
+    /// its next fetch: one refresh interval after a stored answer, and the
+    /// backoff after a response that is not stored.
+    fn store_refresh_response(&self, response: Response, refresh_interval: Duration) {
+        match response {
+            // The BFF can also answer no value when its price source fails.
+            // A pair that has a value keeps it, as after a failed fetch.
+            Ok(None) if self.bps().is_some() => self.retry_after_backoff(refresh_interval),
+            Ok(bps) => {
+                self.store(bps);
+                self.refresh_again_after_one_interval(refresh_interval);
+            }
+            Err(_) => self.retry_after_backoff(refresh_interval),
+        }
     }
 }
 
@@ -310,7 +382,7 @@ impl SlippageToleranceCache {
     }
 
     fn insert(&self, pair: TokenPair, bps: Option<f64>) {
-        let jitter = FIRST_REFRESH_JITTER * rand::random::<f64>();
+        let jitter = rand::random_range(-FIRST_REFRESH_JITTER..=FIRST_REFRESH_JITTER);
         let first_refresh = self.refresh_interval.mul_f64(1. + jitter);
         let slot = Slot::new(bps, Instant::now() + first_refresh);
         self.slots.insert(pair, Arc::new(slot));
@@ -320,19 +392,8 @@ impl SlippageToleranceCache {
     /// fetch is after the backoff.
     fn insert_failed(&self, pair: TokenPair) {
         let slot = Arc::new(Slot::new(None, Instant::now()));
-        self.retry_after_backoff(&slot);
+        slot.retry_after_backoff(self.refresh_interval);
         self.slots.insert(pair, slot);
-    }
-
-    /// Sets the next fetch of a pair whose fetch failed: after
-    /// [`FIRST_RETRY_BACKOFF`], or two times longer for each failed fetch in
-    /// a row before this one, up to the refresh interval.
-    fn retry_after_backoff(&self, slot: &Slot) {
-        let failed_before = slot.failed_fetches.fetch_add(1, Ordering::Relaxed);
-        let backoff = FIRST_RETRY_BACKOFF
-            .saturating_mul(2u32.saturating_pow(failed_before))
-            .min(self.refresh_interval);
-        *slot.refresh_at.lock().unwrap() = Instant::now() + backoff;
     }
 
     /// Every cached pair whose refresh time came, with its slot. The refresh
@@ -342,29 +403,9 @@ impl SlippageToleranceCache {
         let now = Instant::now();
         self.slots
             .iter()
-            .filter(|(_, slot)| *slot.refresh_at.lock().unwrap() <= now)
+            .filter(|(_, slot)| slot.is_due_for_refresh(now))
             .map(|(pair, slot)| (*pair, slot))
             .collect()
-    }
-
-    fn refresh_again_after_one_interval(&self, slot: &Slot) {
-        *slot.refresh_at.lock().unwrap() = Instant::now() + self.refresh_interval;
-    }
-
-    /// Stores the response of the refresh of a pair and sets the time of its
-    /// next fetch: one refresh interval after a stored answer, and the
-    /// backoff after a response that is not stored.
-    fn store_refresh_response(&self, slot: &Slot, response: Response) {
-        match response {
-            // The BFF can also answer no value when its price source fails.
-            // A pair that has a value keeps it, as after a failed fetch.
-            Ok(None) if slot.bps().is_some() => self.retry_after_backoff(slot),
-            Ok(bps) => {
-                slot.store(bps);
-                self.refresh_again_after_one_interval(slot);
-            }
-            Err(_) => self.retry_after_backoff(slot),
-        }
     }
 }
 
@@ -412,7 +453,10 @@ mod tests {
 
         let start = Instant::now();
         let response = client.request(pair(USDC, WETH)).await;
-        assert!(matches!(response, Err(Error::Timeout)), "{response:?}");
+        assert!(
+            matches!(response, Err(Error::PermitTimeout)),
+            "{response:?}"
+        );
         assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 
@@ -472,14 +516,14 @@ mod tests {
             cache.insert(numbered_pair(byte), None);
         }
 
-        // The first refresh of each pair is up to 10% of the interval after
-        // the interval, and never before it.
-        tokio::time::advance(Duration::from_secs(999)).await;
+        // The first refresh of each pair is up to 20% of the interval before
+        // or after the interval.
+        tokio::time::advance(Duration::from_secs(799)).await;
         assert!(cache.due_for_refresh().is_empty());
-        tokio::time::advance(Duration::from_secs(51)).await;
+        tokio::time::advance(Duration::from_secs(201)).await;
         let due = cache.due_for_refresh().len();
         assert!(0 < due && due < 100, "{due} pairs are due");
-        tokio::time::advance(Duration::from_secs(50)).await;
+        tokio::time::advance(Duration::from_secs(200)).await;
         assert_eq!(cache.due_for_refresh().len(), 100);
     }
 
@@ -488,10 +532,10 @@ mod tests {
         let config = toml::from_str("refresh-interval = '15m'").unwrap();
         let cache = SlippageToleranceCache::new(&config);
         cache.insert(pair(USDC, WETH), None);
-        // The first refresh is up to 10% of the interval late.
-        tokio::time::advance(Duration::from_secs(990)).await;
+        // The first refresh is up to 20% of the interval late.
+        tokio::time::advance(Duration::from_secs(1080)).await;
         let (_, slot) = cache.due_for_refresh().pop().unwrap();
-        cache.refresh_again_after_one_interval(&slot);
+        slot.refresh_again_after_one_interval(cache.refresh_interval);
 
         tokio::time::advance(Duration::from_secs(899)).await;
         assert!(cache.due_for_refresh().is_empty());
@@ -513,12 +557,12 @@ mod tests {
             assert!(cache.due_for_refresh().is_empty());
             tokio::time::advance(Duration::from_secs(1)).await;
             assert_eq!(cache.due_for_refresh().len(), 1);
-            cache.retry_after_backoff(&slot);
+            slot.retry_after_backoff(cache.refresh_interval);
         }
 
         // A successful fetch starts the backoff again.
         slot.store(Some(35.));
-        cache.retry_after_backoff(&slot);
+        slot.retry_after_backoff(cache.refresh_interval);
         tokio::time::advance(Duration::from_secs(29)).await;
         assert!(cache.due_for_refresh().is_empty());
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -533,7 +577,7 @@ mod tests {
         let slot = cache.get(pair(USDC, WETH)).unwrap();
 
         // The pair keeps its value, and its next fetch is after the backoff.
-        cache.store_refresh_response(&slot, Ok(None));
+        slot.store_refresh_response(Ok(None), cache.refresh_interval);
         assert_eq!(slot.bps(), Some(35.));
         tokio::time::advance(Duration::from_secs(29)).await;
         assert!(cache.due_for_refresh().is_empty());
@@ -544,14 +588,14 @@ mod tests {
         // the next fetch is one interval later.
         tokio::time::advance(MAX_VALUE_AGE).await;
         assert_eq!(slot.bps(), None);
-        cache.store_refresh_response(&slot, Ok(None));
+        slot.store_refresh_response(Ok(None), cache.refresh_interval);
         tokio::time::advance(Duration::from_secs(899)).await;
         assert!(cache.due_for_refresh().is_empty());
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(cache.due_for_refresh().len(), 1);
 
         // An answer with a value is stored at once.
-        cache.store_refresh_response(&slot, Ok(Some(40.)));
+        slot.store_refresh_response(Ok(Some(40.)), cache.refresh_interval);
         assert_eq!(slot.bps(), Some(40.));
     }
 
@@ -568,7 +612,7 @@ mod tests {
             tokio::time::advance(cache.refresh_interval * 2).await;
             for (_, slot) in cache.due_for_refresh() {
                 slot.store(Some(35.));
-                cache.refresh_again_after_one_interval(&slot);
+                slot.refresh_again_after_one_interval(cache.refresh_interval);
             }
             cache.slots.run_pending_tasks();
         }
