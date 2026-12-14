@@ -133,8 +133,8 @@ fn tip_account() -> Pubkey {
     pubkey(0x77)
 }
 
-/// Bundle settings tipping `tip_lamports`. The endpoints themselves are the
-/// blockchain adapter's.
+/// Bundle settings with a tip of `tip_lamports`. The blockchain adapter holds
+/// the endpoints, so the list here stays empty.
 fn bundles(tip_lamports: u64) -> config::Bundles {
     config::Bundles {
         endpoints: Vec::new(),
@@ -1114,9 +1114,10 @@ async fn solve_cuts_at_the_policy_default_compute_units_without_a_simulation() {
     assert_eq!(request["orders"][0]["buyAmount"], "2995");
 }
 
-/// Under bundle submission the cut and the moved limit carry the tip: 12_000
-/// lamports on top of the 2_000 of priority fee above come to the ceiling's
-/// 14_000, so both are exactly the 1000 atoms the request prices.
+/// With bundles on, the cut and the moved limit include the tip. The 12_000
+/// lamport tip plus 2_000 lamports of priority fee at the policy's 200_000
+/// default units equals the ceiling's 14_000, so both come to exactly the 1000
+/// atoms the request is priced at.
 #[tokio::test]
 async fn solve_cuts_the_bundle_tip_from_the_fill() {
     let (engine, requests) = spawn_recording_solver_engine(engine_response(&[(1, "3000")])).await;
@@ -1738,8 +1739,9 @@ async fn quote_settlement_declares_the_compute_unit_ceiling() {
     assert_eq!(message.config.compute_unit_limit, Some(1_400_000));
 }
 
-/// Under bundle submission a quote adds the tip to the 7_000 lamports its
-/// settlement costs without one, and the settlement pays it.
+/// With bundles on, the quote's network fee adds the 1_000 lamport tip to the
+/// 7_000 lamports the settlement costs without it, and the quoted settlement
+/// pays the tip.
 #[tokio::test]
 async fn quote_prices_the_bundle_tip_its_settlement_pays() {
     let mut solution = quote_solution("1000");

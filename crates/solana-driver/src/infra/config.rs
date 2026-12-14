@@ -140,14 +140,14 @@ pub struct Bundles {
     /// read it from the `NAME` environment variable. Absent means no key.
     #[serde(default)]
     pub api_key: Option<Env<String, true>>,
-    /// The endpoints' tip accounts. A settlement tips one of them, picked at
-    /// random so that settlements in flight do not all lock the same one.
+    /// The endpoints' tip accounts. Each settlement tips one picked at random,
+    /// so settlements in flight don't all write-lock the same account.
     #[serde_as(as = "Vec<DisplayFromStr>")]
     pub tip_accounts: Vec<Pubkey>,
-    /// What a settlement tips, in lamports. The tip is an instruction of the
-    /// settlement, so the solver pays it wherever the settlement lands, and
-    /// the fills of a solver whose fee handler is the driver are cut by it
-    /// like by the network fee.
+    /// Tip per settlement, in lamports. The tip is an instruction inside the
+    /// settlement, so the solver pays it whichever way the settlement lands.
+    /// When the driver handles fees, it cuts the tip from the fills like the
+    /// network fee.
     pub tip_lamports: u64,
 }
 

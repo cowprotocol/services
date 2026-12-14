@@ -96,13 +96,13 @@ pub(crate) struct ResolvedSettlement {
     /// The largest share of the native SOL payouts that the payer's own SOL
     /// covers when the swap output falls short. `None` covers nothing.
     max_native_shortfall: Option<MaxNativeShortfall>,
-    /// What the payer tips a bundle endpoint. `None` tips nothing.
+    /// The payer's tip to a bundle endpoint, `None` for no tip.
     tip: Option<Tip>,
 }
 
-/// The payer's tip to a bundle endpoint for landing the settlement: a
-/// transfer inside the settlement, so it is paid only if the settlement
-/// lands, and then whichever way it got there.
+/// A tip to a bundle endpoint for landing the settlement. It is a transfer
+/// inside the settlement, so it is paid only if the settlement lands, whichever
+/// way it was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tip {
     /// One of the endpoint's tip accounts.
@@ -273,7 +273,7 @@ impl ResolvedSettlement {
         self
     }
 
-    /// Have the payer tip a bundle endpoint.
+    /// Set the payer's tip to a bundle endpoint, `None` for no tip.
     pub(crate) fn with_tip(mut self, tip: Option<Tip>) -> Self {
         self.tip = tip;
         self
@@ -378,9 +378,9 @@ impl ResolvedSettlement {
             begin_ix_index,
             &settlement_orders,
         ));
-        // The program checks nothing outside the `BeginSettle` and
-        // `FinalizeSettle` pair, and as the last instruction the tip shifts
-        // neither index.
+        // Last, so `begin_ix_index` and `finalize_ix_index` stay valid. The
+        // program doesn't check instructions outside the `BeginSettle` and
+        // `FinalizeSettle` pair.
         if let Some(tip) = self.tip {
             instructions.push(transfer(&payer, &tip.account, tip.lamports));
         }
@@ -388,10 +388,10 @@ impl ResolvedSettlement {
         Ok(instructions)
     }
 
-    /// The accounts the settlement transaction locks as writable, the fee
-    /// payer first: the accounts whose recent prioritization fees price it.
-    /// The tip account is left out: what the endpoint's other users pay to
-    /// write it says nothing about the settlement's route.
+    /// The accounts the settlement transaction locks as writable, the fee payer
+    /// first: the accounts whose recent prioritization fees price it. Leaves
+    /// out the tip account: many unrelated transactions write to it, so its
+    /// recent fees say nothing about this settlement's route.
     pub(crate) fn writable_accounts(&self) -> Result<Vec<Pubkey>, Error> {
         let mut accounts = writable_accounts(self.payer, &self.instructions()?);
         accounts.retain(|account| self.tip.is_none_or(|tip| tip.account != *account));
@@ -1242,9 +1242,9 @@ mod tests {
         }
     }
 
-    /// The tip is a transfer from the payer behind the instructions of the
-    /// settlement without one. The tip account stays out of the accounts that
-    /// price the priority fee.
+    /// The tip is a transfer from the payer, appended after the instructions of
+    /// the same settlement without a tip. The tip account is not among the
+    /// accounts that price the priority fee.
     #[test]
     fn the_tip_is_the_last_instruction() {
         let program_id = pubkey(0xaa);

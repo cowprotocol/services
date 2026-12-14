@@ -84,7 +84,7 @@ pub(crate) struct Competition {
     /// auction.
     buy_token_accounts: BuyTokenAccountCache,
     priority_fee: PriorityFeePolicy,
-    /// The bundle settings. `None` without bundle endpoints.
+    /// Bundle settings, `None` if bundles are off.
     bundles: Option<Bundles>,
     solutions: Cache<Key, CachedSolution>,
 }
@@ -111,8 +111,8 @@ impl Competition {
         self.solver.name()
     }
 
-    /// What a settlement tips, to one of the bundle endpoints' tip accounts
-    /// picked at random. `None` without bundle endpoints.
+    /// The tip for one settlement, paid to a tip account picked at random.
+    /// `None` if bundles are off.
     fn tip(&self) -> Option<Tip> {
         let bundles = self.bundles.as_ref()?;
         Some(Tip {
@@ -600,7 +600,7 @@ impl Competition {
             .saturating_add(self.tip_lamports())
     }
 
-    /// The lamports a settlement tips, none without bundle endpoints.
+    /// The tip per settlement in lamports, 0 if bundles are off.
     fn tip_lamports(&self) -> u64 {
         self.bundles
             .as_ref()
@@ -610,7 +610,7 @@ impl Competition {
     /// The network fee of settling `solution`, in lamports: the signature fee
     /// plus the priority fee over the accounts its interactions write, at its
     /// compute unit estimate, or else the policy's default, plus the bundle
-    /// tip. The tip is outside the priority fee budget.
+    /// tip. The tip doesn't count against the priority fee budget.
     pub async fn network_fee(&self, solution: &Solution) -> Result<u64, Error> {
         let fees = self.prioritization_fees(solution).await?;
         Ok(self.network_fee_at(&fees, solution)?)
