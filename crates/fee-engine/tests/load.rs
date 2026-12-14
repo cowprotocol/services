@@ -70,7 +70,7 @@ fn mainnet_sample_lists_reach_the_rules() {
     let rules = load_rules_from_str(RULES).unwrap();
     let evaluator = rules.evaluator(Utc::now());
 
-    let evaluation = evaluator.evaluate(OrderView {
+    let mut evaluation = evaluator.evaluate(OrderView {
         order: &order(USDC, USDT),
         app_data: &AppData::default(),
         partner_fees: &[],
@@ -78,8 +78,8 @@ fn mainnet_sample_lists_reach_the_rules() {
         canonical_batches: false,
         native_prices: Default::default(),
     });
+    let Match { rule, fees } = evaluation.next().unwrap();
     assert!(evaluation.skipped.is_empty());
-    let Match { rule, fees } = evaluation.matched.first().unwrap();
     assert_eq!(rule.name(), "Stablecoin bucket: 0.3 bps");
     assert!(matches!(
         fees[..],
@@ -88,7 +88,7 @@ fn mainnet_sample_lists_reach_the_rules() {
 
     let mut quoted = order(USDC, USDT);
     quoted.metadata.quote = Some(Default::default());
-    let evaluation = evaluator.evaluate(OrderView {
+    let mut evaluation = evaluator.evaluate(OrderView {
         order: &quoted,
         app_data: &AppData::default(),
         partner_fees: &[],
@@ -96,13 +96,13 @@ fn mainnet_sample_lists_reach_the_rules() {
         canonical_batches: false,
         native_prices: Default::default(),
     });
-    let Match { fees, .. } = evaluation.matched.first().unwrap();
+    let Match { fees, .. } = evaluation.next().unwrap();
     assert!(matches!(
         fees[..],
         [Fee::PriceImprovement { .. }, Fee::Volume { .. }]
     ));
 
-    let evaluation = evaluator.evaluate(OrderView {
+    let mut evaluation = evaluator.evaluate(OrderView {
         order: &order(WETH, USDC),
         app_data: &AppData::default(),
         partner_fees: &[],
@@ -110,7 +110,7 @@ fn mainnet_sample_lists_reach_the_rules() {
         canonical_batches: false,
         native_prices: Default::default(),
     });
-    let Match { rule, .. } = evaluation.matched.first().unwrap();
+    let Match { rule, .. } = evaluation.next().unwrap();
     assert_eq!(rule.name(), "Default: 2 bps");
 }
 
@@ -121,7 +121,7 @@ fn mainnet_sample_waives_only_the_volume_fee_of_wait_for_cow_orders_in_canonical
     let fees = |sell, buy, wait_for_cow, canonical_batches| {
         let mut order = order(sell, buy);
         order.metadata.wait_for_cow = wait_for_cow;
-        let evaluation = evaluator.evaluate(OrderView {
+        let mut evaluation = evaluator.evaluate(OrderView {
             order: &order,
             app_data: &AppData::default(),
             partner_fees: &[],
@@ -129,8 +129,9 @@ fn mainnet_sample_waives_only_the_volume_fee_of_wait_for_cow_orders_in_canonical
             canonical_batches,
             native_prices: Default::default(),
         });
+        let fees = evaluation.next().unwrap().fees;
         assert!(evaluation.skipped.is_empty());
-        evaluation.matched.into_iter().next().unwrap().fees
+        fees
     };
     let factor = |value: f64| FeeFactor::try_from(value).unwrap();
     let surplus = Fee::Surplus {
@@ -173,6 +174,7 @@ fn partner_fee_under(source: &str) -> Vec<Fee> {
             native_prices: Default::default(),
         })
         .partner_fees
+        .clone()
 }
 
 #[test]
@@ -245,7 +247,7 @@ fn a_host_list_reaches_the_rules_and_may_not_be_defined() {
     assert!(load_rules_toml(tables.clone(), Chain::Mainnet).is_err());
     tables.add_host_list("host_tokens", [USDC]).unwrap();
     let (rules, _) = load_rules_toml(tables.clone(), Chain::Mainnet).unwrap();
-    let evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
+    let mut evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
         order: &order(USDC, USDT),
         app_data: &AppData::default(),
         partner_fees: &[],
@@ -253,7 +255,7 @@ fn a_host_list_reaches_the_rules_and_may_not_be_defined() {
         canonical_batches: false,
         native_prices: Default::default(),
     });
-    assert_eq!(evaluation.matched.len(), 1);
+    assert!(evaluation.next().is_some());
     assert!(matches!(
         tables.add_host_list("host_tokens", [USDC]),
         Err(LoadError::Rules(CompileError::ReservedList { name })) if name == "host_tokens"
