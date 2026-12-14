@@ -405,20 +405,18 @@ impl RuleSet {
                 Sample::Full,
             );
         }
-        report(
-            evaluator
-                .evaluate(OrderView {
-                    order: &bare_sample_order(now),
-                    app_data: &AppData::default(),
-                    partner_fees: &[],
-                    in_market: false,
-                    canonical_batches: false,
-                    native_prices: Default::default(),
-                    volatility: None,
-                })
-                .skipped,
-            Sample::Bare,
-        );
+        let mut bare = evaluator.evaluate(OrderView {
+            order: &bare_sample_order(now),
+            app_data: &AppData::default(),
+            partner_fees: &[],
+            in_market: false,
+            canonical_batches: false,
+            native_prices: Default::default(),
+            volatility: None,
+        });
+        // Every rule runs, also the rules after a match.
+        bare.by_ref().for_each(drop);
+        report(std::mem::take(&mut bare.skipped), Sample::Bare);
         if errors.is_empty() {
             return Ok(());
         }
@@ -580,7 +578,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
+        let mut evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
             order: &Order::default(),
             app_data: &AppData::default(),
             partner_fees: &[],
@@ -589,7 +587,7 @@ mod tests {
             native_prices: Default::default(),
             volatility: None,
         });
-        assert_eq!(evaluation.matched.len(), 1);
+        assert!(evaluation.next().is_some());
     }
 
     #[test]
@@ -620,7 +618,7 @@ mod tests {
         ];
         assert_eq!(constant, [Some(fees.clone()), None, None, None]);
 
-        let evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
+        let mut evaluation = rules.evaluator(Utc::now()).evaluate(OrderView {
             order: &Order::default(),
             app_data: &AppData::default(),
             partner_fees: &[],
@@ -629,7 +627,8 @@ mod tests {
             native_prices: Default::default(),
             volatility: None,
         });
-        assert_eq!(evaluation.matched[0].fees, fees);
+        let matches: Vec<_> = evaluation.by_ref().collect();
+        assert_eq!(matches[0].fees, fees);
         assert_eq!(evaluation.skipped.len(), 1);
         assert_eq!(evaluation.skipped[0].rule.name(), "fails");
     }
