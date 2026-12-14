@@ -52,10 +52,11 @@ const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// mainnet slots, so a dropped copy delays the landing by at most that.
 const RESEND_INTERVAL: Duration = Duration::from_millis(400);
 
-/// Send the bundle to the endpoint, then again every [`RESEND_INTERVAL`] for as
-/// long as the future is polled. Returns only if the endpoint rejects the first
-/// send, with that error. Once the endpoint has accepted the bundle, failed
-/// resends are only logged.
+/// Send the bundle to the endpoint, then again every [`RESEND_INTERVAL`]. The
+/// resends have no end of their own: they stop when the caller drops this
+/// future. Returns only if the endpoint rejects the first send, with that
+/// error. Once the endpoint has accepted the bundle, failed resends are only
+/// logged.
 async fn keep_sending_bundle(endpoint: &SolanaRPC, bundle: &[VersionedTransaction]) -> Error {
     match endpoint.send_bundle(bundle).await {
         Ok(bundle_id) => tracing::debug!(bundle_id, "bundle sent"),
@@ -269,8 +270,10 @@ impl Solana {
     /// don't retry bundles, so each endpoint that accepted the bundle gets it
     /// again every [`RESEND_INTERVAL`] until it lands. Resending is safe
     /// because a transaction lands at most once. Endpoints don't report
-    /// landing, so the status checks go to the RPC endpoint. The wait has no
-    /// timeout of its own, so callers must bound it.
+    /// landing, so the status checks go to the RPC endpoint. If the bundle
+    /// never lands, neither the wait nor the resends end on their own. Callers
+    /// bound both with [`Self::until_slot`], which drops this future at its
+    /// slot.
     ///
     /// If every endpoint rejects the bundle, the call fails right away and the
     /// error lists every rejection. A failed status check ends the call with
@@ -307,7 +310,9 @@ impl Solana {
             // doesn't also resend it.
             biased;
             result = landing => result,
-            // `sending` finishes only if every endpoint rejected the bundle.
+            // `sending` finishes only if every endpoint rejected the first
+            // send. Otherwise the resends run until `landing` finishes or the
+            // caller drops this future.
             errors = sending => Err(ErrorKind::Custom(format!(
                 "no endpoint accepted the bundle: {errors:?}"
             )).into()),
