@@ -94,12 +94,9 @@ impl Config {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Quoting {
-    /// The drivers asked to quote orders. An entry is a `name` and a `url`,
-    /// like the EVM orderbook's `price-estimation-drivers`, and the name
-    /// labels the driver's quotes in logs and metrics. A bare URL is named
-    /// after the last segment of its path. A missing trailing slash is added
-    /// to each URL: routes resolve relative to it, so without it the last
-    /// path segment would be replaced rather than extended.
+    /// The drivers asked to quote orders, as in the EVM orderbook's
+    /// `price-estimation-drivers`. The name labels the driver's quotes in logs
+    /// and metrics.
     #[serde(deserialize_with = "deserialize_drivers")]
     pub drivers: Vec<ExternalSolver>,
     /// Base URL of the autopilot, whose native price cache gates quotes: a
@@ -272,7 +269,7 @@ fn default_app_data_size_limit() -> usize {
     8192
 }
 
-/// A `[quoting]` driver entry.
+/// A named driver, or a bare URL.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum DriverEntry {
@@ -280,8 +277,8 @@ enum DriverEntry {
     Url(Url),
 }
 
-/// Names each bare URL after its path and appends the trailing slash
-/// `Url::join` needs to every URL.
+/// Names each bare URL after its path. Adds a trailing slash to every URL, so
+/// `Url::join` appends a route instead of replacing the last path segment.
 fn deserialize_drivers<'de, D>(deserializer: D) -> Result<Vec<ExternalSolver>, D::Error>
 where
     D: serde::Deserializer<'de>,
