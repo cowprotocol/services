@@ -2,7 +2,7 @@
 //! A pair enters the cache when the BFF answers a request for it. A
 //! background task fetches every cached value again at an interval. A value
 //! that is one hour old is not used: the pair then has no value until a
-//! fetch is successful.
+//! fetch is successful. A pair that no query asks for leaves the cache.
 //!
 //! The client sends one request for a pair at a time, and it limits how many
 //! requests run at one time.
@@ -258,7 +258,8 @@ impl Slot {
 /// The cache: one slot for each cached pair. A cached pair has the last
 /// answer of the BFF, and that answer can be no value. A pair whose value is
 /// one hour old also has no value. A full cache keeps the pairs with the most
-/// lookups (LFU), so it can refuse a new pair.
+/// lookups (LFU), so it can refuse a new pair. A pair that no query asked for
+/// in `max-idle` leaves the cache.
 struct SlippageToleranceCache {
     slots: Cache<TokenPair, Arc<Slot>>,
     refresh_interval: Duration,
@@ -267,9 +268,12 @@ struct SlippageToleranceCache {
 impl SlippageToleranceCache {
     fn new(config: &CacheConfig) -> Self {
         Self {
-            // The default eviction policy of the cache is LFU.
+            // The default eviction policy of the cache is LFU. Only `get`
+            // counts as use for the idle time: the refresh reads the pairs
+            // with `iter`, which does not.
             slots: Cache::builder()
                 .max_capacity(config.max_size.get() as u64)
+                .time_to_idle(config.max_idle)
                 .build(),
             refresh_interval: config.refresh_interval,
         }

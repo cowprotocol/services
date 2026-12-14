@@ -42,6 +42,12 @@ pub struct CacheConfig {
     /// is one hour old is not used, so keep the interval below one hour.
     #[serde(with = "non_zero_duration", default = "default_refresh_interval")]
     pub refresh_interval: Duration,
+
+    /// A pair that no query asked for in this time leaves the cache. A
+    /// refresh is not a query. Keep it above the refresh interval, or a pair
+    /// leaves before its first refresh. It is not zero.
+    #[serde(with = "non_zero_duration", default = "default_max_idle")]
+    pub max_idle: Duration,
 }
 
 /// A duration in the humantime format, e.g. `15m`, that is not zero.
@@ -66,6 +72,7 @@ impl Default for CacheConfig {
         Self {
             max_size: default_max_size(),
             refresh_interval: default_refresh_interval(),
+            max_idle: default_max_idle(),
         }
     }
 }
@@ -86,6 +93,10 @@ fn default_refresh_interval() -> Duration {
     Duration::from_mins(15)
 }
 
+fn default_max_idle() -> Duration {
+    Duration::from_hours(6)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +113,7 @@ mod tests {
                 cache: CacheConfig {
                     max_size: NonZeroUsize::new(2000).unwrap(),
                     refresh_interval: Duration::from_mins(15),
+                    max_idle: Duration::from_hours(6),
                 },
             }
         );
@@ -117,6 +129,7 @@ mod tests {
         for zero_duration in [
             "url = 'http://bff'\nrequest-timeout = '0s'",
             "url = 'http://bff'\n[cache]\nrefresh-interval = '0s'",
+            "url = 'http://bff'\n[cache]\nmax-idle = '0s'",
         ] {
             let error = error(zero_duration);
             assert!(error.contains("the duration must not be zero"), "{error}");
