@@ -58,6 +58,7 @@ pub async fn load(path: &Path) -> Config {
             !bundles.tip_accounts.is_empty(),
             "bundles: tip-accounts is empty"
         );
+        assert!(bundles.tip_lamports > 0, "bundles: tip-lamports is 0");
     }
     config
 }
