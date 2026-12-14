@@ -27,7 +27,7 @@ app-data = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 bigdecimal = { workspace = true }
-brotli = { workspace = true }
+burli = { workspace = true }
 bytes = { workspace = true }
 bytes-hex = { workspace = true }  # may get marked as unused but it's used with serde
 chain = { workspace = true }
@@ -87,6 +87,7 @@ url = { workspace = true, features = ["serde"] }
 winner-selection = { workspace = true }
 
 [dev-dependencies]
+brotli = { workspace = true }
 configs = { workspace = true, features = ["test-util"] }
 maplit = { workspace = true }
 mockall = { workspace = true }

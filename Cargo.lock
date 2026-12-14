@@ -1518,6 +1518,7 @@ dependencies = [
  "axum",
  "bigdecimal",
  "brotli",
+ "burli",
  "bytes",
  "bytes-hex",
  "chain",
@@ -2577,6 +2578,41 @@ name = "bumpalo"
 version = "3.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5dd9dc738b7a8311c7ade152424974d8115f2cdad61e8dab8dac9f2362298510"
+
+[[package]]
+name = "burli"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dae9c0c3630abce301ab6ff21392d6ad99f54426f9e7e58159a616c34ecdb6d"
+dependencies = [
+ "burli-core",
+ "burli-decode",
+ "burli-encode",
+]
+
+[[package]]
+name = "burli-core"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2c38faa5fd5331fc40bd28daad3080ad54f8e00f113ddca0829418311c982b5"
+
+[[package]]
+name = "burli-decode"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ac19c460580d8e5b6086f79ac81e2c3bac5531510f21dae5bb8cb4ddd623f4"
+dependencies = [
+ "burli-core",
+]
+
+[[package]]
+name = "burli-encode"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4af5ddb15f4b87ccbcbabf0c8e73bfde2eac7441e4bf2d799973a74beb052b73"
+dependencies = [
+ "burli-core",
+]
 
 [[package]]
 name = "bv"
@@ -4373,7 +4409,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab67060fc6b8ef687992d439ca0fa36e7ed17e9a0b16b25b601e8757df720de"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.118",
 ]
 
 [[package]]
@@ -4563,7 +4599,7 @@ dependencies = [
  "axum",
  "balance-overrides",
  "bigdecimal",
- "brotli",
+ "burli",
  "bytes",
  "bytes-hex",
  "chain",
@@ -4844,7 +4880,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8027,7 +8063,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8618,7 +8654,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8677,7 +8713,7 @@ dependencies = [
  "security-framework 3.5.1",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12155,7 +12191,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -13280,7 +13316,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
