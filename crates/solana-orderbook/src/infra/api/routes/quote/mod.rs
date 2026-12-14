@@ -44,6 +44,7 @@ use {
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     spl_token_interface::native_mint,
     std::{cmp::Reverse, collections::HashMap, num::NonZero, time::Duration},
+    tracing::Instrument,
 };
 
 /// How long a quoted order stays valid when the request names no validity.
@@ -139,7 +140,7 @@ pub async fn quote(
         state.app_data_size_limit(),
     )?;
     let app_code = ::app_data::app_code(document.as_bytes());
-    emit_quote_requested_event(&state, &request, app_code.clone()).await;
+    emit_quote_requested_event(&state, &request, app_code.clone());
     let quoted = compute(&state, &request, now).await?;
     // An order placed on the quote buys the quoted amount, so a native payout
     // its wallet cannot take is refused. The competition is worth having for
@@ -214,30 +215,36 @@ pub async fn quote(
     Ok(Json(response))
 }
 
-/// Emit the `quoteRequested` event of a quote request about to compete. As on
-/// EVM, the token symbols are read first, cached after the first request.
-async fn emit_quote_requested_event(
-    state: &State,
-    request: &dto::Request,
-    app_code: Option<String>,
-) {
-    let [sell_token_symbol, buy_token_symbol] = match state.symbols() {
-        Some(symbols) => symbols.of([request.sell_token, request.buy_token]).await,
-        None => [None, None],
-    };
+/// Emit the `quoteRequested` event of a quote request about to compete. The
+/// token symbols are read in the background, so a slow RPC node delays only
+/// the event and not the quote.
+fn emit_quote_requested_event(state: &State, request: &dto::Request, app_code: Option<String>) {
     let (kind, amount) = request.side.kind_and_amount();
-    observe::event_bus::publish_event(QuoteRequestedEvent {
+    let mut event = QuoteRequestedEvent {
         query: query_fields(request.sell_token, request.buy_token, kind, amount),
         from: request.from.to_string(),
         app_code,
-        sell_token_symbol,
-        buy_token_symbol,
+        sell_token_symbol: None,
+        buy_token_symbol: None,
         price_quality: match request.price_quality {
             dto::PriceQuality::Fast => EventPriceQuality::Fast,
             dto::PriceQuality::Optimal => EventPriceQuality::Optimal,
             dto::PriceQuality::Verified => EventPriceQuality::Verified,
         },
-    });
+    };
+    if state.symbols().is_none() {
+        observe::event_bus::publish_event(event);
+        return;
+    }
+    let (state, mints) = (state.clone(), [request.sell_token, request.buy_token]);
+    let publish = async move {
+        if let Some(symbols) = state.symbols() {
+            [event.sell_token_symbol, event.buy_token_symbol] = symbols.of(mints).await;
+        }
+        observe::event_bus::publish_event(event);
+    };
+    // The span carries the request id the event's envelope reads.
+    tokio::spawn(publish.instrument(tracing::Span::current()));
 }
 
 fn emit_winning_price_estimate_event(
