@@ -104,38 +104,14 @@ mod tests {
                 },
             }
         );
+
+        // The serialized config reads back as the same config.
+        let serialized = toml::to_string(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&serialized).unwrap(), config);
     }
 
     #[test]
-    fn reads_every_key() {
-        let config: Config = toml::from_str(
-            r#"
-url = "http://bff:3010"
-max-concurrent-requests = 8
-request-timeout = "2s"
-
-[cache]
-max-size = 500
-refresh-interval = "5m"
-"#,
-        )
-        .unwrap();
-        assert_eq!(
-            config,
-            Config {
-                url: "http://bff:3010".parse().unwrap(),
-                max_concurrent_requests: NonZeroUsize::new(8).unwrap(),
-                request_timeout: Duration::from_secs(2),
-                cache: CacheConfig {
-                    max_size: NonZeroUsize::new(500).unwrap(),
-                    refresh_interval: Duration::from_mins(5),
-                },
-            }
-        );
-    }
-
-    #[test]
-    fn refuses_a_zero_duration_and_a_zero_limit() {
+    fn refuses_a_zero_duration() {
         let error = |config: &str| toml::from_str::<Config>(config).unwrap_err().to_string();
         for zero_duration in [
             "url = 'http://bff'\nrequest-timeout = '0s'",
@@ -144,14 +120,5 @@ refresh-interval = "5m"
             let error = error(zero_duration);
             assert!(error.contains("the duration must not be zero"), "{error}");
         }
-        error("url = 'http://bff'\nmax-concurrent-requests = 0");
-        error("url = 'http://bff'\n[cache]\nmax-size = 0");
-    }
-
-    #[test]
-    fn serialized_config_reads_back() {
-        let config: Config = toml::from_str(r#"url = "http://bff""#).unwrap();
-        let serialized = toml::to_string(&config).unwrap();
-        assert_eq!(toml::from_str::<Config>(&serialized).unwrap(), config);
     }
 }

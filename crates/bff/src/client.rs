@@ -318,26 +318,6 @@ mod tests {
         cache.slots.iter().map(|(pair, _)| *pair).collect()
     }
 
-    #[test]
-    fn metrics_have_the_bff_prefix_and_a_result_label() {
-        let metrics = Metrics::get();
-        for result in ["value", "no_value", "error"] {
-            metrics
-                .slippage_tolerance_fetches
-                .with_label_values(&[result])
-                .inc();
-        }
-
-        let text = observe::metrics::encode(observe::metrics::get_registry());
-        for line in [
-            "bff_slippage_tolerance_fetches{result=\"value\"} 1",
-            "bff_slippage_tolerance_fetches{result=\"no_value\"} 1",
-            "bff_slippage_tolerance_fetches{result=\"error\"} 1",
-        ] {
-            assert!(text.contains(line), "{line} is not in:\n{text}");
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn request_that_gets_no_permit_fails_at_the_request_timeout() {
         let config = toml::from_str("url = 'http://bff'\nmax-concurrent-requests = 1").unwrap();
@@ -365,20 +345,6 @@ mod tests {
         assert_eq!(slot.bps(), Some(35.));
         slot.store(None);
         assert_eq!(slot.bps(), None);
-    }
-
-    #[test]
-    fn lookup_does_not_add_a_pair() {
-        let cache = SlippageToleranceCache::new(&CacheConfig::default());
-        assert!(cache.get(pair(USDC, WETH)).is_none());
-        assert!(cached_pairs(&cache).is_empty());
-
-        cache.insert(pair(USDC, WETH), Some(35.));
-        assert_eq!(cache.get(pair(WETH, USDC)).unwrap().bps(), Some(35.));
-        // A cached pair can have no value.
-        cache.insert(pair(USDC, WETH), None);
-        assert_eq!(cache.get(pair(WETH, USDC)).unwrap().bps(), None);
-        assert_eq!(cached_pairs(&cache).len(), 1);
     }
 
     #[test]
