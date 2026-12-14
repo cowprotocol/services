@@ -120,6 +120,7 @@ async fn test(web3: Web3) {
             Configuration::test("test_solver", solver.address()),
             configs::orderbook::Configuration {
                 fee_engine: fee_engine_config(
+                    onchain.contracts().usdc,
                     r#"
 [[rule]]
 name = "Upcoming"
@@ -897,8 +898,10 @@ async fn volume_fee(web3: Web3) {
             configs::orderbook::Configuration {
                 // The 2 bps fee is effective from a past time on, to ensure
                 // the fee is applied
-                fee_engine: fee_engine_config(&format!(
-                    r#"
+                fee_engine: fee_engine_config(
+                    onchain.contracts().usdc,
+                    &format!(
+                        r#"
 [lists]
 bucket = ["{:?}", "{:?}"]
 
@@ -912,9 +915,10 @@ name = "Default"
 when = 'now >= timestamp("2000-01-01T10:00:00Z")'
 fee = "volume(2)"
 "#,
-                    onchain.contracts().weth.address(),
-                    override_token.address(),
-                )),
+                        onchain.contracts().weth.address(),
+                        override_token.address(),
+                    ),
+                ),
                 ..configs::orderbook::Configuration::test_default()
             },
             solver,

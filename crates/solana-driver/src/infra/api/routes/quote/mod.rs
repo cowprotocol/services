@@ -120,12 +120,12 @@ fn quote_auction(request: &dto::QuoteRequest, side: auction::Side) -> Auction {
             app_data: [0; 32],
             executed: 0,
             sell_balance: None,
+            penalty_cap: None,
         }],
         deadline_slot: Slot(0),
         deadline: request.deadline,
         creations: std::collections::HashMap::new(),
         native_prices: std::collections::HashMap::new(),
         fee_policies: std::collections::HashMap::new(),
-        penalty_caps: std::collections::HashMap::new(),
     }
 }

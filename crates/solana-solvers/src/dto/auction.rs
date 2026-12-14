@@ -192,6 +192,7 @@ mod tests {
         );
         assert_eq!(order.side, dex::Side::Sell);
         assert!(!order.partially_fillable);
+        assert_eq!(order.penalty_cap_native, Some(7));
         assert_eq!(auction.tokens.len(), 1);
         assert_eq!(auction.native_price(&pubkey(1)), Some(1_500_000_000));
         assert_eq!(auction.buffer_balances, HashMap::from([(pubkey(4), 5_000)]));
