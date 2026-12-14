@@ -1,8 +1,9 @@
 //! The client with its cache of the slippage tolerances of token pairs.
-//! A pair enters the cache when the BFF answers a request for it. A
-//! background task fetches every cached value again at an interval. A value
-//! that is one hour old is not used: the pair then has no value until a
-//! fetch is successful. A pair that no query asks for leaves the cache.
+//! A pair enters the cache at the first request for it. A background task
+//! fetches every cached value again at an interval, and sooner after a fetch
+//! that failed. A value that is one hour old is not used: the pair then has
+//! no value until a fetch is successful. A pair that no query asks for leaves
+//! the cache.
 //!
 //! The client sends one request for a pair at a time, and it limits how many
 //! requests run at one time.
@@ -20,7 +21,7 @@ use {
             Arc,
             Mutex,
             Weak,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicU32, AtomicU64, Ordering},
         },
         time::Duration,
     },
@@ -39,6 +40,11 @@ const DUE_PAIRS_CHECK_PERIOD: Duration = Duration::from_secs(1);
 /// earlier, because the BFF caches its values: an early request can get the
 /// old value again.
 const FIRST_REFRESH_JITTER: f64 = 0.1;
+
+/// The time before the next fetch of a pair after one failed fetch. Each
+/// failed fetch in a row makes the time two times longer, up to the refresh
+/// interval.
+const FIRST_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// The age at which the value of a cached pair is no longer used. The age
 /// starts again at each successful fetch.
@@ -113,7 +119,8 @@ impl Client {
     ///
     /// If the pair isn't cached, the BFF will answer the request and the
     /// response will be cached. Following queries will be answered from cache.
-    /// A failed request is not cached, so the next query tries again.
+    /// A failed request is cached with no value, so the next queries do not
+    /// wait: the refresh task tries the pair again after a backoff.
     pub async fn slippage_tolerance_bps(
         self: &Arc<Self>,
         token_a: Address,
@@ -127,9 +134,16 @@ impl Client {
         // request continues and its response enters the cache.
         let client = Arc::clone(self);
         let fetch_and_cache = tokio::spawn(async move {
-            let bps = client.fetch(pair).await.ok()?;
-            client.cache.insert(pair, bps);
-            bps
+            match client.fetch(pair).await {
+                Ok(bps) => {
+                    client.cache.insert(pair, bps);
+                    bps
+                }
+                Err(_) => {
+                    client.cache.insert_failed(pair);
+                    None
+                }
+            }
         });
         fetch_and_cache.await.ok().flatten()
     }
@@ -184,9 +198,9 @@ impl Client {
 }
 
 /// Fetches the slippage tolerance of each cached pair again when the pair is
-/// due, one time in each refresh interval. A failed fetch keeps the value
-/// that the pair has, until the value is [`MAX_VALUE_AGE`] old. It ends when
-/// the client is dropped.
+/// due: one refresh interval after a successful fetch, and a backoff after a
+/// failed one. A failed fetch keeps the value that the pair has, until the
+/// value is [`MAX_VALUE_AGE`] old. It ends when the client is dropped.
 async fn refresh_cached_pairs(client: Weak<Client>, max_concurrent_requests: usize) {
     let mut check = tokio::time::interval(DUE_PAIRS_CHECK_PERIOD);
     check.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -199,20 +213,28 @@ async fn refresh_cached_pairs(client: Weak<Client>, max_concurrent_requests: usi
             return;
         };
         // Only `max_concurrent_requests` pairs wait for a request permit at
-        // one time, so a long list delays a query by one turn at most. The
-        // client is held only during a fetch.
+        // one time, so a long list delays a query by one turn at most.
         stream::iter(due)
             .for_each_concurrent(max_concurrent_requests, |(pair, slot)| {
-                let client = client.upgrade();
-                async move {
-                    let Some(client) = client else { return };
-                    if let Ok(bps) = client.fetch(pair).await {
-                        slot.store(bps);
-                    }
-                    client.cache.refresh_again_after_one_interval(&slot);
-                }
+                refresh_due_pair(&client, pair, slot)
             })
             .await;
+    }
+}
+
+/// Fetches the slippage tolerance of one due pair again and sets the time of
+/// the next fetch of the pair. It holds the client only during the fetch. It
+/// does nothing if the client was dropped.
+async fn refresh_due_pair(client: &Weak<Client>, pair: TokenPair, slot: Arc<Slot>) {
+    let Some(client) = client.upgrade() else {
+        return;
+    };
+    match client.fetch(pair).await {
+        Ok(bps) => {
+            slot.store(bps);
+            client.cache.refresh_again_after_one_interval(&slot);
+        }
+        Err(_) => client.cache.retry_after_backoff(&slot),
     }
 }
 
@@ -223,6 +245,8 @@ struct Slot {
     bps: AtomicU64,
     /// The time of the last successful fetch.
     fetched_at: Mutex<Instant>,
+    /// The number of fetches that failed after the last successful one.
+    failed_fetches: AtomicU32,
     refresh_at: Mutex<Instant>,
 }
 
@@ -231,6 +255,7 @@ impl Slot {
         let slot = Self {
             bps: AtomicU64::new(0),
             fetched_at: Mutex::new(Instant::now()),
+            failed_fetches: AtomicU32::new(0),
             refresh_at: Mutex::new(refresh_at),
         };
         slot.store(bps);
@@ -247,19 +272,21 @@ impl Slot {
         (!bps.is_nan()).then_some(bps)
     }
 
-    /// Stores the answer of the BFF. The age of the value starts again.
+    /// Stores the answer of the BFF. The age of the value and the backoff
+    /// start again.
     fn store(&self, bps: Option<f64>) {
         let bits = bps.unwrap_or(f64::NAN).to_bits();
         self.bps.store(bits, Ordering::Relaxed);
         *self.fetched_at.lock().unwrap() = Instant::now();
+        self.failed_fetches.store(0, Ordering::Relaxed);
     }
 }
 
 /// The cache: one slot for each cached pair. A cached pair has the last
-/// answer of the BFF, and that answer can be no value. A pair whose value is
-/// one hour old also has no value. A full cache keeps the pairs with the most
-/// lookups (LFU), so it can refuse a new pair. A pair that no query asked for
-/// in `max-idle` leaves the cache.
+/// answer of the BFF, and that answer can be no value. A pair whose first
+/// fetch failed or whose value is one hour old also has no value. A full cache
+/// keeps the pairs with the most lookups (LFU), so it can refuse a new pair. A
+/// pair that no query asked for in `max-idle` leaves the cache.
 struct SlippageToleranceCache {
     slots: Cache<TokenPair, Arc<Slot>>,
     refresh_interval: Duration,
@@ -288,6 +315,25 @@ impl SlippageToleranceCache {
         let first_refresh = self.refresh_interval.mul_f64(1. + jitter);
         let slot = Slot::new(bps, Instant::now() + first_refresh);
         self.slots.insert(pair, Arc::new(slot));
+    }
+
+    /// Adds a pair whose first fetch failed. It has no value, and its next
+    /// fetch is after the backoff.
+    fn insert_failed(&self, pair: TokenPair) {
+        let slot = Arc::new(Slot::new(None, Instant::now()));
+        self.retry_after_backoff(&slot);
+        self.slots.insert(pair, slot);
+    }
+
+    /// Sets the next fetch of a pair whose fetch failed: after
+    /// [`FIRST_RETRY_BACKOFF`], or two times longer for each failed fetch in
+    /// a row before this one, up to the refresh interval.
+    fn retry_after_backoff(&self, slot: &Slot) {
+        let failed_before = slot.failed_fetches.fetch_add(1, Ordering::Relaxed);
+        let backoff = FIRST_RETRY_BACKOFF
+            .saturating_mul(2u32.saturating_pow(failed_before))
+            .min(self.refresh_interval);
+        *slot.refresh_at.lock().unwrap() = Instant::now() + backoff;
     }
 
     /// Every cached pair whose refresh time came, with its slot. The refresh
@@ -434,6 +480,32 @@ mod tests {
         cache.refresh_again_after_one_interval(&slot);
 
         tokio::time::advance(Duration::from_secs(899)).await;
+        assert!(cache.due_for_refresh().is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(cache.due_for_refresh().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_fetch_is_tried_again_after_a_backoff_up_to_the_refresh_interval() {
+        let config = toml::from_str("refresh-interval = '100s'").unwrap();
+        let cache = SlippageToleranceCache::new(&config);
+        cache.insert_failed(pair(USDC, WETH));
+        let slot = cache.get(pair(USDC, WETH)).unwrap();
+        assert_eq!(slot.bps(), None);
+
+        // The backoff is 30 s, then 60 s, then the refresh interval.
+        for backoff in [30, 60, 100, 100] {
+            tokio::time::advance(Duration::from_secs(backoff - 1)).await;
+            assert!(cache.due_for_refresh().is_empty());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(cache.due_for_refresh().len(), 1);
+            cache.retry_after_backoff(&slot);
+        }
+
+        // A successful fetch starts the backoff again.
+        slot.store(Some(35.));
+        cache.retry_after_backoff(&slot);
+        tokio::time::advance(Duration::from_secs(29)).await;
         assert!(cache.due_for_refresh().is_empty());
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(cache.due_for_refresh().len(), 1);
