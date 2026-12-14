@@ -209,6 +209,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
+            protocol_app_data: Default::default(),
             penalty_cap: None,
         }
     }

@@ -163,6 +163,7 @@ mod tests {
                 results_required: std::num::NonZero::new(1).unwrap(),
                 ttl: std::time::Duration::from_secs(60),
                 driver_probe_lamports: 100_000_000,
+                driver_probe_timeout: std::time::Duration::from_secs(5),
                 coin_gecko: crate::infra::config::CoinGecko {
                     url: format!("http://{coingecko}/simple/token_price")
                         .parse()

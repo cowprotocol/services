@@ -165,6 +165,7 @@ impl QuoteHandler {
 
         let volume_fee = self.volume_fees.quote_volume_fee(
             &quote_order(request, &quote, valid_to, &app_data),
+            &quote,
             &app_data,
             app_code.as_deref(),
         );
@@ -227,6 +228,7 @@ impl QuoteHandler {
                 };
                 let volume_fee = volume_fees.quote_volume_fee(
                     &quote_order(&request, &quote, valid_to, &app_data),
+                    &quote,
                     &app_data,
                     app_code.as_deref(),
                 );
@@ -561,6 +563,8 @@ mod tests {
                 quoted_sell_amount: sell_amount,
                 quoted_buy_amount: buy_amount,
                 fee_parameters: Default::default(),
+                buy_token_price: None,
+                usd_token_price: None,
                 kind: model::order::OrderKind::Sell,
                 expiration: chrono::Utc::now(),
                 quote_kind: database::quotes::QuoteKind::Standard,

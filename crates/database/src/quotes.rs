@@ -37,6 +37,11 @@ pub struct Quote {
     pub solver: Address,
     pub verified: bool,
     pub metadata: serde_json::Value,
+    /// `None` for a quote stored before the column existed.
+    pub buy_token_price: Option<f64>,
+    /// The native price of the USD reference token. `None` for a quote
+    /// stored before the column existed or computed without that price.
+    pub usd_token_price: Option<f64>,
 }
 
 /// Allocates the id of the next quote from the `quotes` id sequence, so the
@@ -81,9 +86,11 @@ INSERT INTO quotes (
     quote_kind,
     solver,
     verified,
-    metadata
+    metadata,
+    buy_token_price,
+    usd_token_price
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 RETURNING id
     "#;
     let (id,) = sqlx::query_as(QUERY)
@@ -101,6 +108,8 @@ RETURNING id
         .bind(quote.solver)
         .bind(quote.verified)
         .bind(&quote.metadata)
+        .bind(quote.buy_token_price)
+        .bind(quote.usd_token_price)
         .fetch_one(ex)
         .await?;
     Ok(id)
@@ -239,6 +248,8 @@ mod tests {
             solver: ByteArray([1; 20]),
             verified: false,
             metadata: Default::default(),
+            buy_token_price: Some(3.),
+            usd_token_price: Some(5.),
         };
         let id = save_with_new_id(&mut db, &mut quote).await;
         quote.id = id;
@@ -274,6 +285,8 @@ mod tests {
             solver: ByteArray([1; 20]),
             verified: false,
             metadata: Default::default(),
+            buy_token_price: None,
+            usd_token_price: None,
         };
 
         let token_b = ByteArray([2; 20]);
@@ -292,6 +305,8 @@ mod tests {
             solver: ByteArray([2; 20]),
             verified: false,
             metadata: Default::default(),
+            buy_token_price: None,
+            usd_token_price: None,
         };
 
         // Save two measurements for token_a
@@ -468,6 +483,8 @@ mod tests {
             solver: ByteArray([1; 20]),
             verified: false,
             metadata: Default::default(),
+            buy_token_price: None,
+            usd_token_price: None,
         };
 
         // Highest absolute buy amount, but an expensive fee.
@@ -529,6 +546,8 @@ mod tests {
             solver: ByteArray([1; 20]),
             verified: false,
             metadata: Default::default(),
+            buy_token_price: None,
+            usd_token_price: None,
         };
 
         // Lowest absolute sell amount, but an expensive fee -> total spend
@@ -594,6 +613,8 @@ mod tests {
             solver: ByteArray([1; 20]),
             verified: false,
             metadata: Default::default(),
+            buy_token_price: None,
+            usd_token_price: None,
         };
 
         // Unverified but strictly better rate (more buy for the same sell).
@@ -656,6 +677,8 @@ mod tests {
                 solver: ByteArray([1; 20]),
                 verified: false,
                 metadata: Default::default(),
+                buy_token_price: None,
+                usd_token_price: None,
             };
             let id = save_with_new_id(&mut db, &mut quote).await;
             quote.id = id;
@@ -702,6 +725,8 @@ mod tests {
             solver: ByteArray([1; 20]),
             verified: false,
             metadata: Default::default(),
+            buy_token_price: None,
+            usd_token_price: None,
         };
 
         // A regular quote (no staged competition).
@@ -782,6 +807,8 @@ mod tests {
             solver: ByteArray([1; 20]),
             verified: false,
             metadata: metadata.clone(),
+            buy_token_price: None,
+            usd_token_price: None,
         };
         // store quote in database
         let id = save_with_new_id(&mut db, &mut quote).await;

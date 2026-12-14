@@ -695,7 +695,7 @@ impl RunLoop {
             async {
                 let request = solve::Request::new(auction, &trusted_tokens, deadline).await;
                 let compress = full_body_needs_compression(self.extensions());
-                solve::EncodedRequests::new(request, compress).await
+                solve::EncodedRequests::new(request, compress)
             },
             async {
                 self.build_delta_request(auction, &trusted_tokens, deadline)
@@ -727,8 +727,10 @@ impl RunLoop {
             } else {
                 &request
             };
-            let solve_request = requests.for_driver(driver.extensions.compression);
-            self.solve(driver, solve_request)
+            async move {
+                let solve_request = requests.for_driver(driver.extensions.compression).await;
+                self.solve(driver, solve_request).await
+            }
         }))
         .await
         .into_iter()
@@ -786,7 +788,7 @@ impl RunLoop {
             .advance(Instant::now(), auction)?;
         let request = solve::Request::new_delta(&previous, auction, trusted_tokens, deadline).await;
         let compress = delta_body_needs_compression(self.extensions());
-        Some(solve::EncodedRequests::new(request, compress).await)
+        Some(solve::EncodedRequests::new(request, compress))
     }
 
     /// Sends a `/solve` request to the driver and manages all error cases and
@@ -826,46 +828,46 @@ impl RunLoop {
         driver: Arc<infra::Driver>,
         request: solve::Request,
     ) -> Result<Vec<competition::Solution>, SolveError> {
-        let (can_participate, response) = {
-            let driver = driver.clone();
-            let eth = self.eth.clone();
-            let timeout = request.time_until_deadline();
-            let mut handle = tokio::task::spawn(
-                async move {
-                    let fetch_response = driver.solve(request);
-                    let check_allowed = eth
-                        .contracts()
-                        .authenticator()
-                        .isSolver(driver.submission_address);
-                    tokio::join!(check_allowed.call(), fetch_response)
+        let eth = self.eth.clone();
+        let timeout = request.time_until_deadline();
+        let driver_ = driver.clone();
+        let fetch_response =
+            async move { driver_.solve(request).await.map_err(SolveError::Failure) };
+        let check_allowed = async move {
+            let allowed = eth
+                .contracts()
+                .authenticator()
+                .isSolver(driver.submission_address)
+                .call()
+                .await;
+            match allowed {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(SolveError::SolverDenyListed),
+                Err(err) => {
+                    tracing::error!(
+                        ?err,
+                        driver = %driver.name,
+                        ?driver.submission_address,
+                        "solver participation check failed"
+                    );
+                    Err(SolveError::SolverDenyListed)
                 }
-                .in_current_span(),
-            );
-            tokio::time::timeout(timeout, &mut handle)
-                .await
-                .map_err(|_| {
-                    // Abort the background task to prevent memory leaks
-                    handle.abort();
-                    SolveError::Timeout
-                })?
-                .context("could not finish the task")
-                .map_err(SolveError::Failure)?
-        };
-
-        let response = match (can_participate, response) {
-            (Ok(true), Ok(response)) => response,
-            (Ok(false), _) => return Err(SolveError::SolverDenyListed),
-            (Err(err), _) => {
-                tracing::error!(
-                    ?err,
-                    driver = %driver.name,
-                    ?driver.submission_address,
-                    "solver participation check failed"
-                );
-                return Err(SolveError::SolverDenyListed);
             }
-            (_, Err(err)) => return Err(SolveError::Failure(err)),
         };
+        // Whichever fails first drops the other, so a deny-listed solver can't
+        // hold up the auction.
+        let mut handle = tokio::task::spawn(
+            futures::future::try_join(check_allowed, fetch_response).in_current_span(),
+        );
+        let ((), response) = tokio::time::timeout(timeout, &mut handle)
+            .await
+            .map_err(|_| {
+                // Abort the background task to prevent memory leaks
+                handle.abort();
+                SolveError::Timeout
+            })?
+            .context("could not finish the task")
+            .map_err(SolveError::Failure)??;
 
         if response.solutions.is_empty() {
             return Err(SolveError::NoSolutions);
@@ -1218,14 +1220,19 @@ impl Metrics {
         });
     }
 
-    fn solve_request_body_sizes(kind: &str, requests: &solve::EncodedRequests) {
+    fn solve_request_body_sizes(kind: &'static str, requests: &solve::EncodedRequests) {
         let metric = &Self::get().solve_request_body_size;
         metric
             .with_label_values(&[kind, "uncompressed"])
             .observe(requests.body_size() as f64);
-        if let Some(size) = requests.compressed_body_size() {
-            metric.with_label_values(&[kind, "br"]).observe(size as f64);
-        }
+        // The compressed copy is built in the background, thus a task waits
+        // for its size.
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            if let Some(size) = requests.compressed_body_size().await {
+                metric.with_label_values(&[kind, "br"]).observe(size as f64);
+            }
+        });
     }
 }
 
