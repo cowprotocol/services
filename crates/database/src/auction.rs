@@ -159,8 +159,30 @@ pub async fn fetch_latest_token_price(
     ex: &mut PgConnection,
     token: Address,
 ) -> Result<Option<BigDecimal>, sqlx::Error> {
-    // TODO: tokens priced in the newest auctions are much cheaper to resolve if
-    // we add a lookback and fall to this query on misses
+    // Every auction prices the common tokens. The full search below is slowest
+    // for these tokens, because their GIN match covers most of the table.
+    const RECENT_QUERY: &str = r#"
+    SELECT price_values[array_position(price_tokens, $1)]
+    FROM (
+        SELECT id, price_tokens, price_values
+        FROM competition_auctions
+        ORDER BY id DESC
+        -- `LIMIT` fences the subquery, so the planner reads these rows backward on
+        -- the primary key. It cannot use the `price_tokens` GIN index.
+        LIMIT 100
+    ) recent
+    WHERE price_tokens @> ARRAY[$1]
+    ORDER BY id DESC
+    LIMIT 1
+    "#;
+    let recent = sqlx::query_scalar(RECENT_QUERY)
+        .bind(token)
+        .fetch_optional(&mut *ex)
+        .await?;
+    if recent.is_some() {
+        return Ok(recent);
+    }
+
     const QUERY: &str = r#"
     SELECT price_values[array_position(price_tokens, $1)]
     FROM competition_auctions
@@ -379,5 +401,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output, None);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_latest_token_price_older_than_recent_auctions() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        let auction = |id: AuctionId, price_tokens, price_values| Auction {
+            id,
+            block: 0,
+            deadline: 0,
+            order_uids: vec![],
+            price_tokens,
+            price_values,
+            surplus_capturing_jit_order_owners: vec![],
+            penalty_caps_native: None,
+            fast_path_quote_id: None,
+        };
+        let old_token = ByteArray([1; 20]);
+        let recent_token = ByteArray([2; 20]);
+        save(&mut db, auction(1, vec![old_token], vec![7.into()]))
+            .await
+            .unwrap();
+        // The 100 newer auctions put auction 1 outside the last 100 auctions.
+        for id in 2..=101 {
+            save(&mut db, auction(id, vec![recent_token], vec![id.into()]))
+                .await
+                .unwrap();
+        }
+
+        let old_price = fetch_latest_token_price(&mut db, old_token).await.unwrap();
+        assert_eq!(old_price, Some(BigDecimal::from(7)));
+        let recent_price = fetch_latest_token_price(&mut db, recent_token)
+            .await
+            .unwrap();
+        assert_eq!(recent_price, Some(BigDecimal::from(101)));
+        let no_price = fetch_latest_token_price(&mut db, ByteArray([3; 20]))
+            .await
+            .unwrap();
+        assert_eq!(no_price, None);
     }
 }

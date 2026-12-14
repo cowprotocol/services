@@ -466,15 +466,7 @@ impl Postgres {
 
     pub async fn token_metadata(&self, token: &Address) -> Result<TokenMetadata> {
         let (first_trade_block, native_price): (Option<u32>, Option<alloy::primitives::U256>) = tokio::try_join!(
-            self.execute_instrumented("token_first_trade_block", async {
-                let mut ex = self.pool.acquire().await?;
-                database::trades::token_first_trade_block(&mut ex, ByteArray(token.0.0))
-                    .await
-                    .map_err(anyhow::Error::from)?
-                    .map(u32::try_from)
-                    .transpose()
-                    .map_err(anyhow::Error::from)
-            }),
+            self.token_first_trade_block(token),
             self.execute_instrumented("fetch_latest_token_price", async {
                 let mut ex = self.pool.acquire().await?;
                 Ok(
@@ -490,6 +482,27 @@ impl Postgres {
             first_trade_block,
             native_price,
         })
+    }
+
+    async fn token_first_trade_block(&self, token: &Address) -> Result<Option<u32>> {
+        if let Some(block) = self.first_trade_blocks.get(token) {
+            return Ok(Some(block));
+        }
+        let block = self
+            .execute_instrumented("token_first_trade_block", async {
+                let mut ex = self.pool.acquire().await?;
+                database::trades::token_first_trade_block(&mut ex, ByteArray(token.0.0))
+                    .await
+                    .map_err(anyhow::Error::from)?
+                    .map(u32::try_from)
+                    .transpose()
+                    .map_err(anyhow::Error::from)
+            })
+            .await?;
+        if let Some(block) = block {
+            self.first_trade_blocks.insert(*token, block);
+        }
+        Ok(block)
     }
 
     async fn execute_instrumented<F, T>(&self, label: &str, f: F) -> Result<T>
@@ -1340,5 +1353,50 @@ mod tests {
             Some(quote.try_to_model_order_quote().unwrap())
         );
         assert_eq!(single_order, order);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_token_metadata_caches_first_trade_block() {
+        let db = Postgres::try_new("postgresql://", Default::default()).unwrap();
+        database::clear_DANGER(&db.pool).await.unwrap();
+
+        let token = Address::repeat_byte(1);
+        let metadata = db.token_metadata(&token).await.unwrap();
+        assert_eq!(metadata.first_trade_block, None);
+
+        let order = Order {
+            data: OrderData {
+                sell_token: token,
+                ..Default::default()
+            },
+            metadata: OrderMetadata {
+                uid: OrderUid([1; 56]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db.insert_order(&order, None).await.unwrap();
+        let mut ex = db.pool.acquire().await.unwrap();
+        database::events::insert_trade(
+            &mut ex,
+            &database::events::EventIndex {
+                block_number: 5,
+                log_index: 0,
+            },
+            &database::events::Trade {
+                order_uid: ByteArray(order.metadata.uid.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let metadata = db.token_metadata(&token).await.unwrap();
+        assert_eq!(metadata.first_trade_block, Some(5));
+
+        // After the clear, only the cache has the block.
+        database::clear_DANGER(&db.pool).await.unwrap();
+        let metadata = db.token_metadata(&token).await.unwrap();
+        assert_eq!(metadata.first_trade_block, Some(5));
     }
 }
