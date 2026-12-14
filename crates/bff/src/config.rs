@@ -38,7 +38,7 @@ pub struct CacheConfig {
     pub max_size: NonZeroUsize,
 
     /// How often the value of a cached pair is fetched again. The first time
-    /// is up to 10% earlier, at a random time. It is not zero. A value that
+    /// is up to 10% later, at a random time. It is not zero. A value that
     /// is one hour old is not used, so keep the interval below one hour.
     #[serde(with = "non_zero_duration", default = "default_refresh_interval")]
     pub refresh_interval: Duration,

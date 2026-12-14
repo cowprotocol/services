@@ -33,9 +33,11 @@ use {
 /// How often the refresh task looks for the cached pairs that are due.
 const DUE_PAIRS_CHECK_PERIOD: Duration = Duration::from_secs(1);
 
-/// The part of the refresh interval in which the first refresh of a pair is
-/// at a random time. Pairs that enter the cache together are fetched again
-/// in a period of this length, not at one time.
+/// The part of the refresh interval by which the first refresh of a pair is
+/// later, at a random time. Pairs that enter the cache together are fetched
+/// again in a period of this length, not at one time. The refresh is not
+/// earlier, because the BFF caches its values: an early request can get the
+/// old value again.
 const FIRST_REFRESH_JITTER: f64 = 0.1;
 
 /// The age at which the value of a cached pair is no longer used. The age
@@ -279,7 +281,7 @@ impl SlippageToleranceCache {
 
     fn insert(&self, pair: TokenPair, bps: Option<f64>) {
         let jitter = FIRST_REFRESH_JITTER * rand::random::<f64>();
-        let first_refresh = self.refresh_interval.mul_f64(1. - jitter);
+        let first_refresh = self.refresh_interval.mul_f64(1. + jitter);
         let slot = Slot::new(bps, Instant::now() + first_refresh);
         self.slots.insert(pair, Arc::new(slot));
     }
@@ -406,8 +408,9 @@ mod tests {
             cache.insert(numbered_pair(byte), None);
         }
 
-        // The first refresh of each pair is in the last 10% of the interval.
-        tokio::time::advance(Duration::from_secs(899)).await;
+        // The first refresh of each pair is up to 10% of the interval after
+        // the interval, and never before it.
+        tokio::time::advance(Duration::from_secs(999)).await;
         assert!(cache.due_for_refresh().is_empty());
         tokio::time::advance(Duration::from_secs(51)).await;
         let due = cache.due_for_refresh().len();
@@ -421,7 +424,8 @@ mod tests {
         let config = toml::from_str("refresh-interval = '15m'").unwrap();
         let cache = SlippageToleranceCache::new(&config);
         cache.insert(pair(USDC, WETH), None);
-        tokio::time::advance(Duration::from_mins(15)).await;
+        // The first refresh is up to 10% of the interval late.
+        tokio::time::advance(Duration::from_secs(990)).await;
         let (_, slot) = cache.due_for_refresh().pop().unwrap();
         cache.refresh_again_after_one_interval(&slot);
 
@@ -439,9 +443,9 @@ mod tests {
         }
         cache.slots.run_pending_tasks();
         // Ten refreshes: each one reads every pair that is due and writes a
-        // value to its slot.
+        // value to its slot. Two intervals make every pair due.
         for _ in 0..10 {
-            tokio::time::advance(cache.refresh_interval).await;
+            tokio::time::advance(cache.refresh_interval * 2).await;
             for (_, slot) in cache.due_for_refresh() {
                 slot.store(Some(35.));
                 cache.refresh_again_after_one_interval(&slot);
