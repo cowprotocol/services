@@ -10,11 +10,9 @@ pub mod trades;
 
 use {
     crate::database::orders::InsertionError,
-    alloy::primitives::Address,
     anyhow::Result,
     database::byte_array::ByteArray,
     model::order::Order,
-    moka::sync::Cache,
     shared::arguments::DB_MAX_CONNECTIONS_DEFAULT,
     sqlx::{
         Connection,
@@ -60,18 +58,11 @@ impl Default for Config {
     }
 }
 
-/// Each entry uses a few hundred bytes, so a full cache uses a few MB.
-const FIRST_TRADE_BLOCKS_CACHE_SIZE: u64 = 10_000;
-
-// The pool and the cache use an Arc internally.
+// The pool uses an Arc internally.
 #[derive(Clone)]
 pub struct Postgres {
     pub pool: PgPool,
     pub config: Config,
-    /// After a token trades, its first trade block does not change. A token
-    /// without a trade can trade later, so the cache stores only the blocks
-    /// that the query finds.
-    first_trade_blocks: Cache<Address, u32>,
 }
 
 // The implementation is split up into several modules which contain more public
@@ -82,7 +73,6 @@ impl Postgres {
         Ok(Self {
             pool: pool_options(&config).connect_lazy_with(connect_options(uri, &config)?),
             config,
-            first_trade_blocks: Cache::new(FIRST_TRADE_BLOCKS_CACHE_SIZE),
         })
     }
 
@@ -96,7 +86,6 @@ impl Postgres {
         Ok(Self {
             pool: pool_options(&config).connect_lazy_with(options),
             config,
-            first_trade_blocks: Cache::new(FIRST_TRADE_BLOCKS_CACHE_SIZE),
         })
     }
 
