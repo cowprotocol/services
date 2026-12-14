@@ -1,9 +1,9 @@
-//! The layer over the API that sends one request for a token pair at a
-//! time: a call for a pair that has a request in progress sends nothing and
-//! waits for the response of that request.
+//! The layer over the request permits that sends one request for a token
+//! pair at a time: a call for a pair that has a request in progress sends
+//! nothing and waits for the response of that request.
 
 use {
-    crate::api::Api,
+    crate::permits::{self, PermitClient},
     alloy_primitives::Address,
     futures::{
         FutureExt,
@@ -12,25 +12,18 @@ use {
     std::{
         collections::HashMap,
         sync::{Arc, Mutex},
-        time::Duration,
     },
-    tokio::sync::Semaphore,
 };
 
 /// A request to the BFF that failed. Each caller that waits for the request
 /// gets a copy.
 #[derive(Debug, Clone, thiserror::Error)]
-pub(crate) enum Error {
-    /// No response, an error status or a body that is not the expected JSON.
-    #[error(transparent)]
-    Request(Arc<reqwest::Error>),
-    #[error("no response in the request timeout, which includes the wait for a request permit")]
-    Timeout,
-}
+#[error(transparent)]
+pub(crate) struct Error(Arc<permits::Error>);
 
-impl From<reqwest::Error> for Error {
-    fn from(error: reqwest::Error) -> Self {
-        Self::Request(Arc::new(error))
+impl From<permits::Error> for Error {
+    fn from(error: permits::Error) -> Self {
+        Self(Arc::new(error))
     }
 }
 
@@ -129,30 +122,23 @@ impl InFlightRequests {
 /// two tokens at most. The same tokens in the other order are a different
 /// request.
 pub(crate) struct DeduplicatedClient {
-    /// A request in progress holds the API until it ends.
-    api: Arc<Api>,
+    /// A request in progress holds the permit layer until it ends. A call
+    /// that waits for a request in progress takes no permit.
+    permits: Arc<PermitClient>,
     in_flight: InFlightRequests,
-    /// One permit for each request that can run at one time. A call that
-    /// waits for a request in progress takes no permit.
-    request_permits: Arc<Semaphore>,
-    /// Maximum time for one request, from the wait for a permit to the end
-    /// of the response.
-    request_timeout: Duration,
 }
 
 impl DeduplicatedClient {
-    pub(crate) fn new(api: Api, max_concurrent_requests: usize, request_timeout: Duration) -> Self {
+    pub(crate) fn new(permits: PermitClient) -> Self {
         Self {
-            api: Arc::new(api),
+            permits: Arc::new(permits),
             in_flight: InFlightRequests::default(),
-            request_permits: Arc::new(Semaphore::new(max_concurrent_requests)),
-            request_timeout,
         }
     }
 
-    /// See [`Api::slippage_tolerance_bps`]. If a request for the two tokens
-    /// is in progress, the call sends nothing and gets the response of that
-    /// request. A new request starts when a request permit is free.
+    /// See [`PermitClient::slippage_tolerance_bps`]. If a request for the two
+    /// tokens is in progress, the call sends nothing and gets the response of
+    /// that request.
     ///
     /// Do not drop this future before it ends if another caller can wait for
     /// the same request: `Shared` can then fail to wake the other caller.
@@ -162,19 +148,10 @@ impl DeduplicatedClient {
         quote_token: Address,
     ) -> Result<Option<f64>, Error> {
         let new_request = || {
-            let api = Arc::clone(&self.api);
-            let request_permits = Arc::clone(&self.request_permits);
-            let request_timeout = self.request_timeout;
+            let permits = Arc::clone(&self.permits);
             async move {
-                let request = async {
-                    // The semaphore is never closed, so the result is a permit.
-                    let _permit = request_permits.acquire().await;
-                    api.slippage_tolerance_bps(base_token, quote_token).await
-                };
-                match tokio::time::timeout(request_timeout, request).await {
-                    Ok(response) => Ok(response?),
-                    Err(_) => Err(Error::Timeout),
-                }
+                let response = permits.slippage_tolerance_bps(base_token, quote_token);
+                Ok(response.await?)
             }
         };
         self.in_flight
@@ -185,26 +162,10 @@ impl DeduplicatedClient {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, alloy_primitives::address, chain::Chain, futures::channel::oneshot};
+    use {super::*, alloy_primitives::address, futures::channel::oneshot};
 
     const USDC: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-
-    #[tokio::test(start_paused = true)]
-    async fn request_that_gets_no_permit_fails_at_the_request_timeout() {
-        let config = toml::from_str("url = 'http://bff'").unwrap();
-        // There is no permit, so the request waits for one and sends nothing.
-        let client = DeduplicatedClient::new(
-            Api::new(&config, Chain::Mainnet),
-            0,
-            Duration::from_secs(10),
-        );
-
-        let start = tokio::time::Instant::now();
-        let response = client.slippage_tolerance_bps(USDC, WETH).await;
-        assert!(matches!(response, Err(Error::Timeout)), "{response:?}");
-        assert_eq!(start.elapsed(), Duration::from_secs(10));
-    }
 
     #[test]
     fn request_in_progress_does_not_start_again() {

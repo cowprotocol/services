@@ -7,6 +7,7 @@ mod api;
 mod client;
 mod config;
 mod deduplicated;
+mod permits;
 
 pub use {
     client::Client,

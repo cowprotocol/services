@@ -8,6 +8,7 @@ use {
         Config,
         api::Api,
         deduplicated::{self, DeduplicatedClient},
+        permits::PermitClient,
     },
     alloy_primitives::Address,
     chain::Chain,
@@ -67,11 +68,11 @@ impl Client {
     /// tolerances again. The task stops when the client is dropped.
     pub fn new(config: &Config, chain: Chain) -> Arc<Self> {
         let client = Arc::new(Self {
-            bff: DeduplicatedClient::new(
+            bff: DeduplicatedClient::new(PermitClient::new(
                 Api::new(config, chain),
                 config.max_concurrent_requests.get(),
                 config.request_timeout,
-            ),
+            )),
             cache: SlippageToleranceCache::new(&config.cache),
         });
         tokio::spawn(refresh_cached_pairs(
