@@ -1819,10 +1819,10 @@ async fn quote_prices_the_bundle_tip_its_settlement_pays() {
     assert_tips(&wincode::deserialize(&bytes).unwrap(), account, 1_000);
 }
 
-/// Under bundle submission the settlement goes to the bundle endpoint behind
-/// the creation the cluster does not know, with the API key, and pays the tip.
-/// The node refuses a settlement sent through it, so the bundle alone landed
-/// the one the driver answers with.
+/// With bundles on, the creation the cluster doesn't know and the settlement go
+/// to the bundle endpoint as one bundle, with the API key, and the settlement
+/// pays the tip. The node rejects every send, so the signature the driver
+/// returns can only come from the bundle.
 #[tokio::test]
 async fn settle_sends_the_creation_and_the_tipping_settlement_as_one_bundle() {
     let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;

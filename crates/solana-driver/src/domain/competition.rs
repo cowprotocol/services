@@ -47,8 +47,8 @@ const SOLUTION_CACHE_TTL: Duration = Duration::from_secs(60);
 /// applies only under the `increase_tx_account_lock_limit` feature, inactive
 /// on mainnet.
 const MAX_TRANSACTION_ACCOUNTS: usize = 64;
-/// The most transactions one bundle carries: a block engine takes five, and
-/// a relay in front of one keeps the fifth for its own payment.
+/// The most transactions one bundle can hold. Block engines take five, but a
+/// relay in front of one adds its own payment transaction.
 const MAX_BUNDLE_TRANSACTIONS: usize = 4;
 /// Reserved for the `/solve` response to reach the autopilot, which discards
 /// a late one. The EVM driver's `http-time-buffer` default.
@@ -804,10 +804,10 @@ impl Competition {
         // Land the creations only after the solution validated: an invalid
         // solution must not cost the funder any fees. They get the full
         // remaining window: the settlement cannot run without them, so
-        // reserving time for it would only waste attempts, and the
-        // deadline check below aborts retryably when nothing remains. Under
-        // bundle submission they wait instead, to go out in one bundle with
-        // the settlement.
+        // reserving time for it would only waste attempts, and the deadline
+        // check below aborts retryably when nothing remains. With bundles on,
+        // they wait instead and go out in one bundle with the settlement, if
+        // they fit.
         let creations = self
             .bundled_creations(creations, submission_deadline_slot)
             .await?;
@@ -919,15 +919,14 @@ impl Competition {
             .map_err(submission_error)
     }
 
-    /// Send the settlement behind `creations` as one bundle and wait for it
-    /// to land, until the node reaches `landing_slot`. A bundle no endpoint
-    /// takes, or one that has not landed by then, gives way to the RPC
-    /// endpoint for the slots left until `deadline_slot`: the creations
-    /// first, then the settlement. Both ways send the same signed
-    /// transactions, so whichever lands one keeps the other from landing it
-    /// again, and the settlement pays its tip either way. Only the bundle
-    /// lands them together: through the RPC endpoint a creation can land and
-    /// the settlement fail.
+    /// Send `creations` and then the settlement as one bundle and wait for it
+    /// to land, until the node reaches `landing_slot`. If no endpoint accepts
+    /// the bundle, or it hasn't landed by then, send the same transactions
+    /// through the RPC endpoint until `deadline_slot`: the creations first,
+    /// then the settlement. Both paths send the same signed transactions, so
+    /// each lands at most once, and the settlement pays the tip either way.
+    /// Through the RPC endpoint, unlike in a bundle, a creation can land even
+    /// if the settlement then fails.
     async fn submit_bundle(
         &self,
         creations: &[VersionedTransaction],
@@ -978,8 +977,9 @@ impl Competition {
                 );
             }
         }
-        // The bundle put the settlement on the wire, so a failed creation is
-        // no proof that it is unsent.
+        // The bundle may already have sent the settlement, so a failed creation
+        // doesn't prove it unsent. Report `FailedToSubmit`, not
+        // `FailedToCreate`.
         self.land_creations(creations, deadline_slot)
             .await
             .map_err(|error| match error {
@@ -1001,11 +1001,12 @@ impl Competition {
         sent
     }
 
-    /// The creations to send in one bundle with the settlement. The rest land
-    /// here, before the node reaches `deadline_slot`: all of them without
-    /// bundle submission, or when a bundle has no room for them beside the
-    /// settlement. A creation the cluster knows is dropped: it landed, and a
-    /// bundle fails whole on a processed transaction.
+    /// The creations to send in one bundle with the settlement. Creations that
+    /// already landed are left out, since a bundle with an already processed
+    /// transaction fails as a whole. With bundles off, or when the creations
+    /// don't fit in one bundle with the settlement, this lands them all through
+    /// the RPC endpoint before the node reaches `deadline_slot` and returns
+    /// none.
     async fn bundled_creations(
         &self,
         creations: Vec<VersionedTransaction>,
@@ -1127,17 +1128,17 @@ impl Competition {
         Ok(estimate)
     }
 
-    /// Simulate a settlement transaction before sending it, behind the
-    /// `creations` it goes out in one bundle with: it reads the order
-    /// accounts they create.
+    /// Simulate a settlement transaction before sending it. With `creations`,
+    /// simulate them and the settlement as one bundle, settlement last, since
+    /// the settlement reads the order accounts they create.
     async fn simulate_settlement(
         &self,
         creations: &[VersionedTransaction],
         transaction: &VersionedTransaction,
     ) -> Result<(), Error> {
         tracing::debug!("simulating settlement transaction");
-        // The result of the last transaction simulated and its index among
-        // `creations` and the settlement behind them.
+        // The index of the last simulated transaction in the bundle (creations
+        // first, settlement last), and its result.
         let (leg, simulation) = if creations.is_empty() {
             let simulation = self
                 .blockchain
@@ -1152,8 +1153,9 @@ impl Competition {
                 .simulate_bundle(&bundle)
                 .await
                 .map_err(Error::Rpc)?;
-            // The results end at the first failed leg, so only the last one
-            // can carry an error, and a pass has one per leg.
+            // Bundle simulation stops at the first failed transaction, so only
+            // the last result can hold an error. A full pass has one result per
+            // transaction.
             let executed = results.len();
             match results.pop() {
                 Some(last) if last.err.is_some() || executed == bundle.len() => (
@@ -1173,10 +1175,11 @@ impl Competition {
             }
         };
         if let Some(err) = &simulation.err {
-            // Only the slot, the failed leg, the program logs and the
-            // message surface here, the error itself carries the failure and
-            // its program error to the settle task's log. The message leaves
-            // out the signature, so the log cannot be broadcast.
+            // Log only the slot, the failed transaction's index (`leg`), the
+            // program logs and the message. The returned error carries the
+            // failure and its program error to the settle task's log. The
+            // message has no signature, so nobody can broadcast the transaction
+            // from this log.
             tracing::warn!(
                 slot = %simulation.slot,
                 leg,
@@ -1755,13 +1758,15 @@ mod tests {
         ));
     }
 
-    /// The node answers a send with the settlement's signature: it refuses
-    /// the creation, which the cluster does not know, and would take the
-    /// settlement. A creation failing ahead of a settlement proves the
-    /// settlement unsent. Behind a bundle it does not, even one no endpoint
-    /// answered for: an endpoint can take a bundle and its answer get lost.
+    /// The node answers every send with the settlement's signature, so it
+    /// rejects the creation and would accept the settlement. The cluster
+    /// doesn't know the creation either, so it counts as failed. Without
+    /// bundles, a failed creation proves the settlement was never sent. After a
+    /// bundle went out it doesn't, even if no endpoint accepted the bundle,
+    /// since an endpoint's answer can get lost. So the driver answers
+    /// `FailedToSubmit`.
     #[tokio::test(start_paused = true)]
-    async fn a_creation_failing_behind_a_bundle_leaves_the_settlements_fate_open() {
+    async fn a_creation_failing_in_the_fallback_reports_a_failed_submit() {
         let (creation, settlement) = (signed(1), signed(2));
         let rpc = MocksMap::from_iter([
             taken(&settlement),
@@ -1776,11 +1781,11 @@ mod tests {
         ));
     }
 
-    /// A creation the cluster knows stays out of the bundle, which fails
-    /// whole on a processed transaction. Three more fit beside the
-    /// settlement and go out with it, unsent here. A fourth leaves the
-    /// settlement no room, so they all land through the node first, as every
-    /// creation does without bundle submission.
+    /// A creation that already landed stays out of the bundle, since a bundle
+    /// with a processed transaction fails as a whole. Three pending creations
+    /// fit next to the settlement and come back for the bundle, unsent. With
+    /// four, the settlement has no room, so all of them land through the node
+    /// first, as all creations do with bundles off.
     #[tokio::test(start_paused = true)]
     async fn a_bundle_takes_the_creations_the_cluster_does_not_know() {
         let creations: Vec<_> = (1..=5).map(signed).collect();
@@ -1816,9 +1821,9 @@ mod tests {
         }
     }
 
-    /// The settlement behind a creation simulates as one bundle: it passes
-    /// with both legs passed, fails with the leg that failed, and is no
-    /// verdict when the simulation stops short of the settlement.
+    /// A creation and its settlement simulate as one bundle. The simulation
+    /// passes if both pass, fails if either fails, and gives no verdict if it
+    /// stops before reaching the settlement.
     #[tokio::test]
     async fn a_settlement_simulates_behind_its_creations() {
         let (creation, settlement) = (signed(1), signed(2));

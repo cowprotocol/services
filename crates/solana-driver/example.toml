@@ -33,11 +33,12 @@ compute-unit-limit-headroom-percent = 15
 # landed transaction.
 compute-unit-limit-headroom-units = 20000
 
-# Optional: send every settlement to `sendBundle` endpoints as one bundle with
-# the order creations it needs, which lands them in order within one slot or
-# not at all. A bundle no endpoint takes, or one that has not landed within
-# `landing-slots`, gives way to the same transactions sent one by one through
-# the RPC endpoint. Omit the section to send through the RPC endpoint only.
+# Optional: send every settlement to `sendBundle` endpoints in one bundle with
+# the order creations it needs. A bundle's transactions land in order in one
+# slot, or none of them land. If no endpoint accepts the bundle, or it doesn't
+# land within `landing-slots`, the driver sends the same transactions one by one
+# through the RPC endpoint instead. Omit the section to send through the RPC
+# endpoint only.
 # [bundles]
 # Every bundle goes to all of the endpoints at once.
 # endpoints = ["https://bundles.example.com"]
