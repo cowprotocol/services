@@ -1175,8 +1175,10 @@ impl Competition {
             }
         };
         if let Some(err) = &simulation.err {
-            // Log only the slot, the failed transaction's index (`leg`), the
-            // program logs and the message. The returned error carries the
+            // Creations come first, so a leg past them is the settlement.
+            let failed = creations.get(leg).unwrap_or(transaction);
+            // Log only the slot, the failed transaction's index (`leg`), its
+            // program logs and its message. The returned error carries the
             // failure and its program error to the settle task's log. The
             // message has no signature, so nobody can broadcast the transaction
             // from this log.
@@ -1185,7 +1187,7 @@ impl Competition {
                 leg,
                 creations = creations.len(),
                 logs = ?simulation.logs,
-                tx_message = %BASE64_STANDARD.encode(transaction.message.serialize()),
+                tx_message = %BASE64_STANDARD.encode(failed.message.serialize()),
                 "settlement simulation failed"
             );
             return Err(Error::SimulationFailed {
