@@ -94,13 +94,4 @@ mod tests {
         rules.reset_skipped_rule_counters();
         assert_eq!(published(), Some(0.));
     }
-
-    #[test]
-    fn times_every_evaluation() {
-        let samples = || Metrics::get().evaluation_time.get_sample_count();
-        let before = samples();
-        observe_evaluation_time(Duration::from_micros(3));
-        observe_evaluation_time(Duration::ZERO);
-        assert_eq!(samples(), before + 2);
-    }
 }

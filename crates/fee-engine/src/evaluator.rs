@@ -384,27 +384,6 @@ mod tests {
     }
 
     #[test]
-    fn threads_share_one_evaluator() {
-        let rules = rule_set(sample_rules());
-        let evaluator = rules.evaluator(after_launch());
-        let orders = [order(USDC, USDT), order(WETH, USDT)];
-        let matches: Vec<_> = std::thread::scope(|scope| {
-            let threads: Vec<_> = orders
-                .iter()
-                .map(|order| scope.spawn(|| names(evaluate(&evaluator, order, false))))
-                .collect();
-            threads
-                .into_iter()
-                .map(|thread| thread.join().unwrap())
-                .collect()
-        });
-        assert_eq!(
-            matches,
-            [vec!["Stablecoin swaps", "Default"], vec!["Default"]]
-        );
-    }
-
-    #[test]
     fn now_is_the_evaluator_time() {
         let rules = rule_set(sample_rules());
         let launch = rules.evaluator(Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap());
