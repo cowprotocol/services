@@ -159,8 +159,8 @@ pub async fn fetch_latest_token_price(
     ex: &mut PgConnection,
     token: Address,
 ) -> Result<Option<BigDecimal>, sqlx::Error> {
-    // Every auction prices the common tokens. The full search below is slowest
-    // for these tokens, because their GIN match covers most of the table.
+    // Every auction prices the common tokens, so a search of the last 100
+    // auctions usually finds their price.
     const RECENT_QUERY: &str = r#"
     SELECT price_values[array_position(price_tokens, $1)]
     FROM (
