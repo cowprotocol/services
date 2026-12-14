@@ -96,7 +96,7 @@ async fn blockchain_with(mocks: impl Into<MocksMap>) -> Arc<Solana> {
     blockchain_with_bundle_endpoints(mocks, Vec::new()).await
 }
 
-/// [`blockchain_with`], sending its bundles to `endpoints`.
+/// Like [`blockchain_with`], but sends bundles to `endpoints`.
 async fn blockchain_with_bundle_endpoints(
     mocks: impl Into<MocksMap>,
     endpoints: Vec<SolanaRPC>,
@@ -168,8 +168,8 @@ fn assert_tips(transaction: &VersionedTransaction, payer: Pubkey, lamports: u64)
     assert_eq!(last.data, tip.data);
 }
 
-/// A `sendBundle` endpoint that takes every bundle, recording the API key and
-/// the body of each request.
+/// A local `sendBundle` endpoint that accepts every bundle and records each
+/// request's API key and body.
 async fn spawn_bundle_endpoint() -> (url::Url, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&requests);
@@ -1819,10 +1819,10 @@ async fn quote_prices_the_bundle_tip_its_settlement_pays() {
     assert_tips(&wincode::deserialize(&bytes).unwrap(), account, 1_000);
 }
 
-/// Under bundle submission the settlement goes to the bundle endpoint with
-/// the API key and pays the tip, after its creation landed through the node.
-/// The node refuses a settlement sent through it, so the bundle alone landed
-/// the one the driver answers with.
+/// With bundles on, the settlement goes to the bundle endpoint with the API key
+/// and pays the tip, after its creation landed through the node. The node
+/// rejects the settlement, so the signature the driver returns can only come
+/// from the bundle.
 #[tokio::test]
 async fn settle_sends_the_tipping_settlement_as_a_bundle() {
     let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;
@@ -1847,7 +1847,7 @@ async fn settle_sends_the_tipping_settlement_as_a_bundle() {
     });
     let mocks = MocksMap::from_iter([
         (SIMULATE_BUNDLE, simulation),
-        // The node takes the creation and refuses the settlement.
+        // The node accepts the creation and rejects the settlement.
         (
             RpcRequest::SendTransaction,
             serde_json::json!(creation.signatures[0].to_string()),

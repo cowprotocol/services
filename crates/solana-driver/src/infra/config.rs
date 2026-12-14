@@ -128,9 +128,10 @@ pub struct Rpc {
     pub request_timeout: Duration,
 }
 
-/// Bundle submission: a settlement goes to `sendBundle` endpoints as a
-/// bundle. One that no endpoint takes, or that has not landed in time, gives
-/// way to the same transaction sent through the RPC endpoint.
+/// Bundle submission settings. Each settlement goes to the `sendBundle`
+/// endpoints as a bundle. If no endpoint accepts it, or it doesn't land in
+/// time, the driver sends the same transaction through the RPC endpoint
+/// instead.
 #[serde_as]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
