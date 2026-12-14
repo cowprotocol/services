@@ -398,7 +398,7 @@ mod tests {
         let start = Instant::now();
         let response = client.request(pair(USDC, WETH)).await;
         assert!(matches!(response, Err(Error::Timeout)), "{response:?}");
-        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 
     #[test]

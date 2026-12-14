@@ -85,7 +85,7 @@ fn default_max_concurrent_requests() -> NonZeroUsize {
 }
 
 fn default_request_timeout() -> Duration {
-    Duration::from_secs(10)
+    Duration::from_secs(1)
 }
 
 fn default_max_size() -> NonZeroUsize {
@@ -112,7 +112,7 @@ mod tests {
             Config {
                 url: "http://bff".parse().unwrap(),
                 max_concurrent_requests: NonZeroUsize::new(10).unwrap(),
-                request_timeout: Duration::from_secs(10),
+                request_timeout: Duration::from_secs(1),
                 cache: CacheConfig {
                     max_size: NonZeroUsize::new(2000).unwrap(),
                     refresh_interval: Duration::from_mins(15),
