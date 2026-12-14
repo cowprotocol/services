@@ -2371,12 +2371,12 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "chain",
- "const-hex",
  "futures",
  "humantime-serde",
  "moka",
  "observe",
  "prometheus-client",
+ "rand 0.9.4",
  "reqwest 0.13.4",
  "serde",
  "serde_json",

@@ -12,19 +12,25 @@ use {
     std::{
         collections::HashMap,
         sync::{Arc, Mutex},
+        time::Duration,
     },
+    tokio::sync::Semaphore,
 };
 
-/// A request to the BFF that failed: no response, an error status or a body
-/// that is not the expected JSON. Each caller that waits for the request gets
-/// a copy.
+/// A request to the BFF that failed. Each caller that waits for the request
+/// gets a copy.
 #[derive(Debug, Clone, thiserror::Error)]
-#[error(transparent)]
-pub(crate) struct Error(Arc<reqwest::Error>);
+pub(crate) enum Error {
+    /// No response, an error status or a body that is not the expected JSON.
+    #[error(transparent)]
+    Request(Arc<reqwest::Error>),
+    #[error("no response in the request timeout, which includes the wait for a request permit")]
+    Timeout,
+}
 
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
-        Self(Arc::new(error))
+        Self::Request(Arc::new(error))
     }
 }
 
@@ -93,19 +99,30 @@ pub(crate) struct DeduplicatedClient {
     /// A request in progress holds the API until it ends.
     api: Arc<Api>,
     in_flight: InFlightRequests,
+    /// One permit for each request that can run at one time. A call that
+    /// waits for a request in progress takes no permit.
+    request_permits: Arc<Semaphore>,
+    /// Maximum time for one request, from the wait for a permit to the end
+    /// of the response.
+    request_timeout: Duration,
 }
 
 impl DeduplicatedClient {
-    pub(crate) fn new(api: Api) -> Self {
+    pub(crate) fn new(api: Api, max_concurrent_requests: usize, request_timeout: Duration) -> Self {
         Self {
             api: Arc::new(api),
             in_flight: InFlightRequests::default(),
+            request_permits: Arc::new(Semaphore::new(max_concurrent_requests)),
+            request_timeout,
         }
     }
 
     /// See [`Api::slippage_tolerance_bps`]. If a request for the two tokens
     /// is in progress, the call sends nothing and gets the response of that
-    /// request.
+    /// request. A new request starts when a request permit is free.
+    ///
+    /// Do not drop this future before it ends if another caller can wait for
+    /// the same request: `Shared` can then fail to wake the other caller.
     pub(crate) async fn slippage_tolerance_bps(
         &self,
         base_token: Address,
@@ -113,7 +130,19 @@ impl DeduplicatedClient {
     ) -> Result<Option<f64>, Error> {
         let new_request = || {
             let api = Arc::clone(&self.api);
-            async move { Ok(api.slippage_tolerance_bps(base_token, quote_token).await?) }
+            let request_permits = Arc::clone(&self.request_permits);
+            let request_timeout = self.request_timeout;
+            async move {
+                let request = async {
+                    // The semaphore is never closed, so the result is a permit.
+                    let _permit = request_permits.acquire().await;
+                    api.slippage_tolerance_bps(base_token, quote_token).await
+                };
+                match tokio::time::timeout(request_timeout, request).await {
+                    Ok(response) => Ok(response?),
+                    Err(_) => Err(Error::Timeout),
+                }
+            }
         };
         self.in_flight
             .in_flight_or_start((base_token, quote_token), new_request)
@@ -123,10 +152,26 @@ impl DeduplicatedClient {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, alloy_primitives::address, futures::channel::oneshot};
+    use {super::*, alloy_primitives::address, chain::Chain, futures::channel::oneshot};
 
     const USDC: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+
+    #[tokio::test(start_paused = true)]
+    async fn request_that_gets_no_permit_fails_at_the_request_timeout() {
+        let config = toml::from_str("url = 'http://bff'").unwrap();
+        // There is no permit, so the request waits for one and sends nothing.
+        let client = DeduplicatedClient::new(
+            Api::new(&config, Chain::Mainnet),
+            0,
+            Duration::from_secs(10),
+        );
+
+        let start = tokio::time::Instant::now();
+        let response = client.slippage_tolerance_bps(USDC, WETH).await;
+        assert!(matches!(response, Err(Error::Timeout)), "{response:?}");
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
 
     #[test]
     fn request_in_progress_does_not_start_again() {
