@@ -308,7 +308,6 @@ async fn malformed_quote_body_keeps_the_error_shape() {
     );
 }
 
-/// A quote body with the given validity fields, otherwise well formed.
 /// `by_uids` answers 400 for more than 128 uids and for a uid that is not
 /// 32 bytes of hex. The test server has no database, so the handler must
 /// reject both before it reads one.
@@ -332,6 +331,7 @@ async fn orders_by_uids_rejects_bad_bodies() {
     }
 }
 
+/// A quote body with the given validity fields, otherwise well formed.
 fn quote_body(validity: serde_json::Value) -> serde_json::Value {
     let mut body = serde_json::json!({
         "from": "9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB",
