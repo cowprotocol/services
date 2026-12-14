@@ -1058,6 +1058,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "anyhow",
+ "app-data",
  "bytes-hex",
  "const-hex",
  "hex-literal",
@@ -1066,6 +1067,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "solana-pubkey 4.4.0",
  "thiserror 1.0.69",
 ]
 
@@ -1583,6 +1585,7 @@ name = "autopilot-svm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "app-data",
  "async-trait",
  "axum",
  "banned-users",
@@ -1596,6 +1599,7 @@ dependencies = [
  "cow-solana-rpc",
  "cow-solana-signer",
  "database",
+ "fee-engine",
  "futures",
  "humantime-serde",
  "leader-lock",
@@ -4720,9 +4724,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.3",
  "digest 0.11.3",
@@ -6246,7 +6250,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
  "cpubits",
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "elliptic-curve 0.14.3",
  "primeorder",
  "sha2 0.11.0",

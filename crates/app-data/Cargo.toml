@@ -6,6 +6,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [features]
+solana = ["dep:solana-pubkey"]
 test_helpers = []
 
 [dependencies]
@@ -18,9 +19,11 @@ number = { path = "../number" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true }
+solana-pubkey = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+app-data = { path = ".", features = ["solana"] }
 hex-literal = { workspace = true }
 
 [lints]

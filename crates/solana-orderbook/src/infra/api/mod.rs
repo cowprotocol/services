@@ -194,6 +194,11 @@ impl Api {
                 get(routes::solver_competition_by_id_unfiltered),
             ),
             ("POST", "/api/v1/orders", post(routes::create_order)),
+            (
+                "POST",
+                "/api/v1/orders/by_uids",
+                post(routes::orders_by_uids),
+            ),
             ("POST", "/api/v1/quote", post(routes::quote)),
             ("PUT", "/api/v1/app_data", put(routes::put_app_data)),
             ("GET", "/api/v1/app_data/{hash}", get(routes::get_app_data)),

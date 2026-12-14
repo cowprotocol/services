@@ -51,8 +51,9 @@ pub struct Config {
     #[serde(default)]
     pub competition: Competition,
     /// Protocol fee policies by order class, the EVM autopilot's section.
-    /// Without it no order carries a policy. `max-partner-fee` is read but
-    /// unused: Solana orders carry no partner fee.
+    /// Without it no order carries a policy. `max-partner-fee` caps the
+    /// partner fees an order's app data asks for, and without it none is
+    /// charged.
     #[serde(default)]
     pub fee_policies: FeePoliciesConfig,
     /// Port the metrics and probes server binds to, on every interface.
@@ -152,6 +153,9 @@ pub struct NativePrices {
     /// on what one whole unit of the priced token is worth.
     #[serde(default = "default_driver_probe_lamports")]
     pub driver_probe_lamports: u64,
+    /// How long a driver has to answer one probe quote before it fails.
+    #[serde(with = "humantime_serde", default = "default_driver_probe_timeout")]
+    pub driver_probe_timeout: Duration,
     /// The CoinGecko source behind the `CoinGecko` stage entries.
     #[serde(default)]
     pub coin_gecko: CoinGecko,
@@ -190,6 +194,10 @@ impl Default for CoinGecko {
 /// The default amount of wSOL used in native price requests.
 const fn default_driver_probe_lamports() -> u64 {
     10_000_000
+}
+
+const fn default_driver_probe_timeout() -> Duration {
+    Duration::from_secs(5)
 }
 
 const fn default_results_required() -> NonZero<usize> {
@@ -381,6 +389,10 @@ mod tests {
         assert_eq!(config.competition.solve_deadline, Duration::from_secs(6));
         assert_eq!(config.competition.submission_deadline_slots.get(), 25);
         assert_eq!(config.fee_policies.policies.len(), 1);
+        assert_eq!(
+            config.fee_policies.max_partner_fee.map(|cap| cap.get()),
+            Some(0.01)
+        );
         assert!(config.fee_policies.upcoming_policies.policies.is_empty());
         assert_eq!(config.api_address, "0.0.0.0:12088".parse().unwrap());
         assert_eq!(config.max_auction_age, Duration::from_secs(5 * 60));
@@ -395,6 +407,10 @@ mod tests {
         );
         assert_eq!(config.native_prices.ttl, Duration::from_secs(30));
         assert_eq!(config.native_prices.driver_probe_lamports, 10_000_000);
+        assert_eq!(
+            config.native_prices.driver_probe_timeout,
+            Duration::from_secs(5)
+        );
         assert_eq!(config.native_prices.results_required.get(), 2);
         assert_eq!(
             config.native_prices.coin_gecko.url.as_str(),

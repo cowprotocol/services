@@ -54,6 +54,12 @@ struct Config {
     /// If this is configured the solver will also use the Uniswap V3 liquidity
     /// sources that rely on RPC request.
     uni_v3_node_url: Option<Url>,
+
+    /// Settings for the RPC client that quotes Uniswap V3 pools. A quote
+    /// sends one `eth_call` per candidate pool, so these limits cap how many
+    /// quotes the solver can serve at the same time.
+    #[serde(default)]
+    ethrpc: configs::shared::EthRpcConfig,
 }
 
 /// Load the driver configuration from a TOML file.
@@ -92,6 +98,12 @@ pub async fn load(path: &Path) -> solver::Config {
         flashloan_gas_cost: eth::Gas(eth::U256::from(config.flashloan_gas_cost)),
         native_token_price_estimation_amount: config.native_token_price_estimation_amount,
         uni_v3_node_url: config.uni_v3_node_url,
+        ethrpc: ethrpc::Config {
+            ethrpc_max_batch_size: config.ethrpc.max_batch_size,
+            ethrpc_max_concurrent_requests: config.ethrpc.max_concurrent_requests,
+            ethrpc_batch_delay: config.ethrpc.batch_delay,
+            ethrpc_timeout: config.ethrpc.timeout,
+        },
     }
 }
 

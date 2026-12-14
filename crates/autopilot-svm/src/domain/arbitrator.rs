@@ -55,7 +55,10 @@ impl WinnerSelection<SolanaCycle> for SolanaArbitrator {
         let fee_policies = auction
             .orders
             .iter()
-            .map(|order| (order.uid, order.protocol_fees.clone()))
+            .map(|order| {
+                let policies = order.protocol_fees.iter().map(|fee| fee.policy);
+                (order.uid, policies.collect())
+            })
             .collect();
         // A solution trading a token the auction carries no price for gets
         // no score and loses to scored ones.

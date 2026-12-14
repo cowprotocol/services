@@ -31,8 +31,9 @@ pub struct OrderView<'a> {
     pub order: &'a model::order::Order,
     /// The order's app data, which the host copies from the parsed document.
     pub app_data: &'a AppData,
-    /// The partner fees of the app data. Rules do not see them; the engine
-    /// caps them and returns them apart (`Evaluation::partner_fees`).
+    /// The partner fees to charge. The engine caps them and returns them apart
+    /// (`Evaluation::partner_fees`). Rules read the fees of the document in
+    /// `app_data` and not this list.
     pub partner_fees: &'a [crate::PartnerFee],
     /// Whether the limit price is inside the market price of the order's quote;
     /// false when the order has no quote. The engine trusts it as given.

@@ -81,16 +81,12 @@ fn order(owner: Address, sell: Address, buy: Address) -> Order {
 
 /// The names of the matched rules, and the fees of the first.
 fn matched(evaluation: Evaluation<'_>) -> (Vec<String>, Vec<Fee>) {
-    let names = evaluation
-        .matched
+    let matches: Vec<_> = evaluation.collect();
+    let names = matches
         .iter()
         .map(|Match { rule, .. }| rule.name().to_owned())
         .collect();
-    let Match { fees, .. } = evaluation
-        .matched
-        .into_iter()
-        .next()
-        .expect("expected a match");
+    let Match { fees, .. } = matches.into_iter().next().expect("expected a match");
     (names, fees)
 }
 
@@ -183,7 +179,7 @@ fn no_matching_rule_means_no_fee() {
                 canonical_batches: false,
                 native_prices: Default::default(),
             })
-            .matched
-            .is_empty()
+            .next()
+            .is_none()
     );
 }
