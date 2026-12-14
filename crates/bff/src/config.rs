@@ -32,18 +32,18 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CacheConfig {
-    /// Maximum number of token pairs in the cache. A full cache keeps the
-    /// pairs with the most lookups, so it can refuse a new pair.
+    /// Maximum number of token pairs in the cache. A new pair in a full
+    /// cache replaces the pair with the oldest lookup.
     #[serde(default = "default_max_size")]
     pub max_size: NonZeroUsize,
 
     /// How often the value of a cached pair is fetched again. The first time
     /// is up to 10% later, at a random time. It is not zero. A value that
-    /// is one hour old is not used, so keep the interval below one hour.
+    /// is one hour old is not used, so the interval plus 10% is below one hour.
     ///
     /// After a failed fetch the next one is sooner: after 30 s, then two times
     /// longer for each failed fetch in a row, up to this interval.
-    #[serde(with = "non_zero_duration", default = "default_refresh_interval")]
+    #[serde(with = "refresh_interval", default = "default_refresh_interval")]
     pub refresh_interval: Duration,
 
     /// A pair that no query asked for in this time leaves the cache. A
@@ -70,6 +70,27 @@ mod non_zero_duration {
     }
 }
 
+/// A refresh interval in the humantime format. It is not zero, and the first
+/// refresh, which is up to 10% late, comes before the value is too old.
+mod refresh_interval {
+    pub use humantime_serde::serialize;
+    use {
+        crate::client::{FIRST_REFRESH_JITTER, MAX_VALUE_AGE},
+        serde::{Deserializer, de::Error},
+        std::time::Duration,
+    };
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+        let interval = super::non_zero_duration::deserialize(deserializer)?;
+        if interval >= MAX_VALUE_AGE.div_f64(1. + FIRST_REFRESH_JITTER) {
+            return Err(D::Error::custom(
+                "the refresh interval plus 10% must be below one hour",
+            ));
+        }
+        Ok(interval)
+    }
+}
+
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
@@ -89,7 +110,7 @@ fn default_request_timeout() -> Duration {
 }
 
 fn default_max_size() -> NonZeroUsize {
-    NonZeroUsize::new(2000).unwrap()
+    NonZeroUsize::new(5000).unwrap()
 }
 
 fn default_refresh_interval() -> Duration {
@@ -114,7 +135,7 @@ mod tests {
                 max_concurrent_requests: NonZeroUsize::new(10).unwrap(),
                 request_timeout: Duration::from_secs(1),
                 cache: CacheConfig {
-                    max_size: NonZeroUsize::new(2000).unwrap(),
+                    max_size: NonZeroUsize::new(5000).unwrap(),
                     refresh_interval: Duration::from_mins(15),
                     max_idle: Duration::from_hours(6),
                 },
@@ -124,6 +145,21 @@ mod tests {
         // The serialized config reads back as the same config.
         let serialized = toml::to_string(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&serialized).unwrap(), config);
+    }
+
+    #[test]
+    fn refuses_a_refresh_interval_that_makes_a_value_too_old_before_its_refresh() {
+        let config = |interval: &str| {
+            let config = format!("url = 'http://bff'\n[cache]\nrefresh-interval = '{interval}'");
+            toml::from_str::<Config>(&config)
+        };
+        // 54 min plus 10% is 59 min 24 s, and 55 min plus 10% is 60 min 30 s.
+        assert!(config("54m").is_ok());
+        let error = config("55m").unwrap_err().to_string();
+        assert!(
+            error.contains("the refresh interval plus 10% must be below one hour"),
+            "{error}"
+        );
     }
 
     #[test]

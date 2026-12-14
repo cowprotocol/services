@@ -42,9 +42,9 @@ impl Api {
     }
 
     /// The slippage tolerance that the BFF proposes for the market of the two
-    /// tokens, in basis points. The BFF computes it from how much the price
-    /// of one token moves against the other, so the order of the tokens does
-    /// not change it. `None` when the BFF has no price history for a token.
+    /// tokens, in basis points. The other order of the tokens can give a
+    /// value that is about 1 bps different. `None` when the BFF has no price
+    /// history for a token.
     pub(crate) async fn slippage_tolerance_bps(
         &self,
         base_token: Address,
