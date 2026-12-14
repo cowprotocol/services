@@ -51,10 +51,10 @@ const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// mainnet slots, so a dropped copy delays the landing by at most that.
 const RESEND_INTERVAL: Duration = Duration::from_millis(400);
 
-/// Send the bundle to the endpoint, and again every [`RESEND_INTERVAL`] for
-/// as long as polled. Returns only when the endpoint refuses the first send,
-/// with its error: a failed copy of a bundle the endpoint took is only
-/// logged.
+/// Send the bundle to the endpoint, then again every [`RESEND_INTERVAL`] for as
+/// long as the future is polled. Returns only if the endpoint rejects the first
+/// send, with that error. Once the endpoint has accepted the bundle, failed
+/// resends are only logged.
 async fn keep_sending_bundle(endpoint: &SolanaRPC, bundle: &[VersionedTransaction]) -> Error {
     match endpoint.send_bundle(bundle).await {
         Ok(bundle_id) => tracing::debug!(bundle_id, "bundle sent"),
@@ -104,7 +104,7 @@ impl Solana {
         }
     }
 
-    /// Send bundles to `endpoints`, see [`Self::send_and_confirm_bundle`].
+    /// Set the endpoints that [`Self::send_and_confirm_bundle`] sends to.
     pub fn with_bundle_endpoints(mut self, endpoints: Vec<SolanaRPC>) -> Self {
         self.bundle_endpoints = endpoints;
         self
@@ -260,18 +260,19 @@ impl Solana {
         }
     }
 
-    /// Send the transactions to every bundle endpoint as one bundle, see
-    /// [`SolanaRPC::send_bundle`], and wait for the last one to land. An
-    /// endpoint tries a bundle once, so each endpoint that took the bundle
-    /// gets it again every [`RESEND_INTERVAL`] until then. The endpoints only
-    /// take the bundle: its landing shows on the RPC endpoint, like any
-    /// transaction's. No transaction can land twice, see
-    /// [`Self::send_and_confirm_transaction`]. The wait has no end of its
-    /// own, callers bound it.
+    /// Send the transactions to every bundle endpoint as one bundle (see
+    /// [`SolanaRPC::send_bundle`]) and wait until the last one lands. Endpoints
+    /// don't retry bundles, so each endpoint that accepted the bundle gets it
+    /// again every [`RESEND_INTERVAL`] until it lands. Resending is safe
+    /// because a transaction lands at most once. Endpoints don't report
+    /// landing, so the status checks go to the RPC endpoint. The wait has no
+    /// timeout of its own, so callers must bound it.
     ///
-    /// A bundle no endpoint takes fails at once, with one of their errors.
-    /// An `ErrorKind::TransactionError` means the last transaction landed
-    /// and failed, so it cannot land again.
+    /// If every endpoint rejects the bundle, the call fails right away with one
+    /// of their errors. A failed status check ends the call with that error.
+    /// `ErrorKind::TransactionError` means the last transaction landed but
+    /// failed. That outcome is final, since a landed transaction can't land
+    /// again.
     pub async fn send_and_confirm_bundle(
         &self,
         bundle: &[VersionedTransaction],
@@ -280,14 +281,14 @@ impl Solana {
             .last()
             .and_then(|transaction| transaction.signatures.first().copied())
             .ok_or_else(|| ErrorKind::Custom("bundle ends in no signed transaction".to_owned()))?;
-        // Each endpoint is sent to on its own, so a slow one delays neither
-        // the others nor the status reads.
-        let refused = futures::future::join_all(
+        // Each endpoint gets its own future, so a slow endpoint doesn't delay
+        // the others or the status checks.
+        let sending = futures::future::join_all(
             self.bundle_endpoints
                 .iter()
                 .map(|endpoint| keep_sending_bundle(endpoint, bundle)),
         );
-        let landed = async {
+        let landing = async {
             loop {
                 tokio::time::sleep(RESEND_INTERVAL).await;
                 if let Some(outcome) = self.rpc.signature_status(&signature).await? {
@@ -296,10 +297,13 @@ impl Solana {
             }
         };
         tokio::select! {
-            // A landed bundle does not go out again.
+            // Poll `landing` first, so the wakeup that sees the bundle land
+            // doesn't also resend it.
             biased;
-            landed = landed => landed,
-            mut refusals = refused => Err(refusals
+            result = landing => result,
+            // `sending` finishes only if every endpoint rejected the bundle, or
+            // right away if there are none.
+            mut errors = sending => Err(errors
                 .pop()
                 .unwrap_or_else(|| ErrorKind::Custom("no bundle endpoint".to_owned()).into())),
         }
@@ -388,8 +392,9 @@ mod tests {
         }
     }
 
-    /// A bundle endpoint that takes `bundles` bundles and refuses the rest:
-    /// the mock answers an unqueued `sendBundle` with no bundle id.
+    /// A mock bundle endpoint that accepts the first `bundles` sends. It
+    /// rejects the rest, because once its queue is empty the mock answers
+    /// `sendBundle` without a bundle id.
     fn bundle_endpoint(bundles: usize) -> SolanaRPC {
         SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(std::iter::repeat_n(
             (SEND_BUNDLE, json!("bundle id")),
@@ -397,9 +402,9 @@ mod tests {
         )))
     }
 
-    /// A node answering the status reads from `statuses`, `null` for a
-    /// transaction that has not landed, and then as the mock does unqueued:
-    /// landed and passed.
+    /// A mock node that answers status checks from `statuses` in order, `null`
+    /// for a transaction that hasn't landed. Once `statuses` runs out, it
+    /// reports every transaction as landed and successful.
     fn node(statuses: impl IntoIterator<Item = serde_json::Value>) -> Solana {
         let statuses = statuses.into_iter().map(|status| {
             (
@@ -413,9 +418,9 @@ mod tests {
         )
     }
 
-    /// The cluster confirms the bundle's last transaction at the third status
-    /// check, 1.2s in. The copies sent at 400ms and 800ms take the endpoint's
-    /// second and third answers, so it refuses the next bundle.
+    /// The bundle lands at the third status check, 1.2s in. The resends at
+    /// 400ms and 800ms use up the endpoint's last two accepted sends, so the
+    /// endpoint rejects the next bundle.
     #[tokio::test(start_paused = true)]
     async fn an_unlanded_bundle_goes_out_again() {
         let bundle = [signed(1), signed(2)];
@@ -430,9 +435,9 @@ mod tests {
         assert!(solana.send_and_confirm_bundle(&bundle).await.is_err());
     }
 
-    /// A bundle no endpoint takes fails before the first status check, which
-    /// would find it landed. One endpoint taking it is enough to wait for
-    /// that check.
+    /// If there are no endpoints or every endpoint rejects the bundle, the call
+    /// fails at once, before the first status check (which would report it
+    /// landed). If one endpoint accepts it, the call waits for that check.
     #[tokio::test(start_paused = true)]
     async fn a_bundle_waits_to_land_only_if_an_endpoint_took_it() {
         let bundle = [signed(1)];

@@ -66,7 +66,7 @@ pub struct Config {
     /// The priority fee policy for transactions.
     #[serde(default)]
     pub priority_fee: PriorityFeePolicy,
-    /// Bundle endpoints configuration. Absent, the driver sends no bundles.
+    /// Bundle endpoint settings. Without them, the driver sends no bundles.
     #[serde(default)]
     pub bundles: Option<Bundles>,
     /// HTTP API server configuration.
@@ -120,17 +120,16 @@ pub struct Rpc {
     pub request_timeout: Duration,
 }
 
-/// `sendBundle` endpoints, which land the transactions of a bundle in order
-/// within one slot or not at all.
+/// Settings for `sendBundle` endpoints. A bundle's transactions land in order
+/// in one slot, or none of them land.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Bundles {
     /// The `sendBundle` endpoints. Every bundle goes to all of them at once.
     #[serde(deserialize_with = "deserialize_nonempty_vec")]
     pub endpoints: Vec<url::Url>,
-    /// Sent to the endpoints in the `X-Api-Key` header: the key itself, or
-    /// `%NAME` to read it from that environment variable. Absent means no
-    /// key.
+    /// API key sent in the `X-Api-Key` header: the key itself, or `%NAME` to
+    /// read it from the `NAME` environment variable. Absent means no key.
     #[serde(default)]
     pub api_key: Option<Env<String, true>>,
 }
