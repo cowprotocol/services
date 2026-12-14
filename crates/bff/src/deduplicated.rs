@@ -46,7 +46,39 @@ type Tokens = (Address, Address);
 /// The requests in progress. A request is in progress from its start until
 /// it has a response or until no caller waits for it.
 #[derive(Default)]
-struct InFlightRequests(Arc<Mutex<HashMap<Tokens, WeakShared<BoxFuture<'static, Response>>>>>);
+struct InFlightRequests(Arc<Mutex<Requests>>);
+
+#[derive(Default)]
+struct Requests {
+    /// Each request in progress with its id.
+    in_flight: HashMap<Tokens, (u64, WeakShared<BoxFuture<'static, Response>>)>,
+    /// The number of requests that started. It is the id of the next request.
+    started: u64,
+}
+
+/// Removes a request from the requests in progress when the request ends:
+/// with a response, or without one when all its callers stop.
+struct RemoveOnDrop {
+    requests: Arc<Mutex<Requests>>,
+    tokens: Tokens,
+    id: u64,
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let mut requests = self.requests.lock().unwrap();
+        // A new request for the same tokens can start before this one is
+        // dropped. The id makes sure that this one removes only itself.
+        let is_this_request = |(id, _): &(u64, _)| *id == self.id;
+        if requests
+            .in_flight
+            .get(&self.tokens)
+            .is_some_and(is_this_request)
+        {
+            requests.in_flight.remove(&self.tokens);
+        }
+    }
+}
 
 impl InFlightRequests {
     /// The request of `tokens` that is in progress. If there is none,
@@ -63,21 +95,22 @@ impl InFlightRequests {
         // a request is negligible. If the lock is a problem, build the request
         // without the lock and then do the check again.
         let mut requests = self.0.lock().unwrap();
-        if let Some(request) = requests.get(&tokens).and_then(WeakShared::upgrade) {
+        let in_flight = requests.in_flight.get(&tokens);
+        if let Some(request) = in_flight.and_then(|(_, request)| request.upgrade()) {
             return request;
         }
 
-        // A request removes its entry only when it has a response. If all its
-        // callers stop before that, the entry stays. Remove those entries
-        // here, or the map grows with each cancelled request.
-        requests.retain(|_, request| request.upgrade().is_some());
-
         let request = new_request();
-        let all_requests = Arc::clone(&self.0);
+        let id = requests.started;
+        requests.started += 1;
+        let remove_on_drop = RemoveOnDrop {
+            requests: Arc::clone(&self.0),
+            tokens,
+            id,
+        };
         let request = async move {
-            let response = request.await;
-            all_requests.lock().unwrap().remove(&tokens);
-            response
+            let _remove_on_drop = remove_on_drop;
+            request.await
         }
         .boxed()
         .shared();
@@ -87,7 +120,7 @@ impl InFlightRequests {
         let weak = request
             .downgrade()
             .expect("the request did not start, so it did not end");
-        requests.insert(tokens, weak);
+        requests.in_flight.insert(tokens, (id, weak));
         request
     }
 }
@@ -203,7 +236,7 @@ mod tests {
 
         // A caller still holds the first request, but the next call starts a
         // new one.
-        assert!(requests.0.lock().unwrap().is_empty());
+        assert!(requests.0.lock().unwrap().in_flight.is_empty());
         let second = requests.in_flight_or_start((USDC, WETH), || async { Ok(Some(40.)) });
         assert_eq!(second.now_or_never().unwrap().unwrap(), Some(40.));
         assert_eq!(first.now_or_never().unwrap().unwrap(), Some(35.));
@@ -215,16 +248,31 @@ mod tests {
         let first = requests.in_flight_or_start((USDC, WETH), std::future::pending);
         assert!(first.clone().now_or_never().is_none());
         drop(first);
+        assert!(requests.0.lock().unwrap().in_flight.is_empty());
 
         let second = requests.in_flight_or_start((USDC, WETH), || async { Ok(Some(35.)) });
         assert_eq!(second.now_or_never().unwrap().unwrap(), Some(35.));
+    }
 
-        // The start of a request removes each request that no caller waits
-        // for.
-        let stopped = requests.in_flight_or_start((USDC, WETH), std::future::pending);
-        drop(stopped);
-        let _other = requests.in_flight_or_start((USDC, Address::ZERO), std::future::pending);
-        let in_flight: Vec<Tokens> = requests.0.lock().unwrap().keys().copied().collect();
-        assert_eq!(in_flight, [(USDC, Address::ZERO)]);
+    #[test]
+    fn request_that_ends_does_not_remove_a_newer_request_for_the_same_tokens() {
+        let requests = InFlightRequests::default();
+        let _newer = requests.in_flight_or_start((USDC, WETH), std::future::pending);
+        // The end of an older request for the same tokens.
+        drop(RemoveOnDrop {
+            requests: Arc::clone(&requests.0),
+            tokens: (USDC, WETH),
+            id: u64::MAX,
+        });
+
+        let in_flight: Vec<Tokens> = requests
+            .0
+            .lock()
+            .unwrap()
+            .in_flight
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(in_flight, [(USDC, WETH)]);
     }
 }
