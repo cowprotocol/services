@@ -5,7 +5,8 @@
 use {
     crate::{
         Config,
-        api::{self, Api},
+        api::Api,
+        deduplicated::{self, DeduplicatedClient},
     },
     alloy_primitives::Address,
     chain::Chain,
@@ -16,20 +17,15 @@ use {
         metrics::{counter::Counter, family::Family},
     },
     std::{
-        collections::HashSet,
         sync::{
             Arc,
-            Mutex,
             OnceLock,
             Weak,
             atomic::{AtomicU64, Ordering},
         },
         time::Duration,
     },
-    tokio::{
-        sync::{Semaphore, mpsc},
-        time::{Instant, MissedTickBehavior},
-    },
+    tokio::time::{Instant, MissedTickBehavior},
 };
 
 /// Two different tokens, the lower address first. The order of the tokens
@@ -52,39 +48,21 @@ impl TokenPair {
 /// tolerances of token pairs, in basis points. A query takes the two tokens in
 /// any order. A pair of one token has no value.
 pub struct Client {
-    api: Api,
-    slots: Slots,
-    /// The pairs that a query did not find in the cache and did not wait
-    /// for, for the task that fetches their slippage tolerance.
-    requested: mpsc::UnboundedSender<TokenPair>,
-    /// The pairs in `requested` that the task did not fetch yet. A pair is in
-    /// the queue one time at most.
-    queued: Mutex<HashSet<TokenPair>>,
-    /// One permit for each request that can run at one time.
-    request_permits: Semaphore,
+    bff: DeduplicatedClient,
+    cache: SlippageToleranceCache,
 }
 
 impl Client {
-    /// Starts an empty cache and the tasks that fetch the slippage
-    /// tolerances. The tasks stop when the client is dropped.
+    /// Starts an empty cache and the task that fetches the cached slippage
+    /// tolerances again. The task stops when the client is dropped.
     pub fn new(config: &Config, chain: Chain) -> Arc<Self> {
-        let (pair_request_snd, pair_request_rcv) = mpsc::unbounded_channel();
-        let max_concurrent_requests = config.max_concurrent_requests.get();
         let client = Arc::new(Self {
-            api: Api::new(config, chain),
-            slots: Slots::new(config.cache.max_size.get() as u64),
-            requested: pair_request_snd,
-            queued: Mutex::default(),
-            request_permits: Semaphore::new(max_concurrent_requests),
+            bff: DeduplicatedClient::new(Api::new(config, chain)),
+            cache: SlippageToleranceCache::new(config.cache.max_size.get() as u64),
         });
-        tokio::spawn(fetch_requested_pairs(
-            Arc::downgrade(&client),
-            max_concurrent_requests,
-            pair_request_rcv,
-        ));
         tokio::spawn(refresh_cached_pairs(
             Arc::downgrade(&client),
-            max_concurrent_requests,
+            config.cache.max_concurrent_refreshes.get(),
             config.cache.refresh_interval,
         ));
         client
@@ -97,52 +75,19 @@ impl Client {
     /// A failed request is not cached, so the next query tries again.
     pub async fn slippage_tolerance_bps(&self, token_a: Address, token_b: Address) -> Option<f64> {
         let pair = TokenPair::new(token_a, token_b)?;
-        match self.slots.get(pair) {
-            Some(slot) => slot.bps(),
-            None => self.fetch_and_cache(pair).await,
-        }
-    }
-
-    /// The cached slippage tolerance of the market of the two tokens.
-    /// A pair that is not in the cache stays out of it.
-    pub fn cached_slippage_tolerance_bps(&self, token_a: Address, token_b: Address) -> Option<f64> {
-        self.slots.get(TokenPair::new(token_a, token_b)?)?.bps()
-    }
-
-    /// The cached slippage tolerance of the market of the two tokens.
-    /// It never waits for the BFF: a background task fetches and caches a
-    /// pair that is not in the cache.
-    pub fn cached_slippage_tolerance_bps_or_request_fetch(
-        &self,
-        token_a: Address,
-        token_b: Address,
-    ) -> Option<f64> {
-        let pair = TokenPair::new(token_a, token_b)?;
-        if let Some(slot) = self.slots.get(pair) {
+        if let Some(slot) = self.cache.get(pair) {
             return slot.bps();
         }
-        if self.queued.lock().unwrap().insert(pair) {
-            Metrics::get().slippage_tolerance_requested_pairs.inc();
-            // The send only fails when the fetch task is gone.
-            let _ = self.requested.send(pair);
-        }
-        None
-    }
-
-    /// Fetches the slippage tolerance of `pair` and adds the pair to the
-    /// cache. A pair whose fetch failed stays out of the cache.
-    async fn fetch_and_cache(&self, pair: TokenPair) -> Option<f64> {
         let bps = self.fetch(pair).await.ok()?;
-        self.slots.insert(pair, bps);
+        self.cache.insert(pair, bps);
         bps
     }
 
-    /// Fetches the slippage tolerance of `pair` when a request permit is
-    /// free. It logs and counts the result.
-    async fn fetch(&self, pair: TokenPair) -> Result<Option<f64>, api::Error> {
-        let _permit = self.request_permits.acquire().await;
+    /// Fetches the slippage tolerance of `pair`. It logs and counts the
+    /// result.
+    async fn fetch(&self, pair: TokenPair) -> Result<Option<f64>, deduplicated::Error> {
         let TokenPair(token_a, token_b) = pair;
-        let response = self.api.slippage_tolerance_bps(token_a, token_b).await;
+        let response = self.bff.slippage_tolerance_bps(token_a, token_b).await;
         let result = match &response {
             Ok(Some(_)) => FetchResult::Value,
             Ok(None) => FetchResult::NoValue,
@@ -163,34 +108,13 @@ impl Client {
     }
 }
 
-/// Fetches and caches each pair that a query did not find in the cache and
-/// did not wait for. Only `max_concurrent_requests` pairs wait for a request
-/// permit at one time. It ends when the client is dropped.
-async fn fetch_requested_pairs(
-    client: Weak<Client>,
-    max_concurrent_requests: usize,
-    mut requests: mpsc::UnboundedReceiver<TokenPair>,
-) {
-    stream::poll_fn(|context| requests.poll_recv(context))
-        .for_each_concurrent(max_concurrent_requests, |pair| {
-            let client = client.upgrade();
-            async move {
-                let Some(client) = client else { return };
-                client.fetch_and_cache(pair).await;
-                // A pair whose fetch failed can enter the queue again.
-                client.queued.lock().unwrap().remove(&pair);
-            }
-        })
-        .await;
-}
-
 /// Fetches the slippage tolerance of every cached pair again, once in each
-/// `refresh_interval`. The limit of concurrent requests sets the rate of the
+/// `refresh_interval`. `max_concurrent_refreshes` sets the rate of the
 /// fetches. A failed fetch keeps the value that the pair has. It ends when
 /// the client is dropped.
 async fn refresh_cached_pairs(
     client: Weak<Client>,
-    max_concurrent_requests: usize,
+    max_concurrent_refreshes: usize,
     refresh_interval: Duration,
 ) {
     // The first tick is one interval after the start. A tick at the start
@@ -200,14 +124,12 @@ async fn refresh_cached_pairs(
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let Some(cached) = client.upgrade().map(|client| client.slots.all()) else {
+        let Some(cached) = client.upgrade().map(|client| client.cache.all()) else {
             return;
         };
-        // Only `max_concurrent_requests` pairs wait for a request permit at
-        // one time, so a long list delays a query by one turn at most. The
-        // client is held only during a fetch.
+        // The client is held only during a fetch.
         stream::iter(cached)
-            .for_each_concurrent(max_concurrent_requests, |(pair, slot)| {
+            .for_each_concurrent(max_concurrent_refreshes, |(pair, slot)| {
                 let client = client.upgrade();
                 async move {
                     let Some(client) = client else { return };
@@ -242,12 +164,12 @@ impl Slot {
     }
 }
 
-/// The slot of each cached pair. A cached pair has the last answer of the
-/// BFF, and that answer can be no value. A full cache drops the pair whose
-/// last lookup is the oldest.
-struct Slots(Cache<TokenPair, Arc<Slot>>);
+/// The cache: one slot for each cached pair. A cached pair has the last
+/// answer of the BFF, and that answer can be no value. A full cache drops the
+/// pair whose last lookup is the oldest.
+struct SlippageToleranceCache(Cache<TokenPair, Arc<Slot>>);
 
-impl Slots {
+impl SlippageToleranceCache {
     /// The cache is LRU, because the default policy can refuse a new pair
     /// when the cache is full.
     fn new(max_pairs: u64) -> Self {
@@ -278,7 +200,6 @@ impl Slots {
 #[derive(Default)]
 struct Metrics {
     slippage_tolerance_fetches: Family<FetchLabels, Counter>,
-    slippage_tolerance_requested_pairs: Counter,
 }
 
 impl Metrics {
@@ -292,11 +213,6 @@ impl Metrics {
                     "slippage_tolerance_fetches",
                     "Fetches of the slippage tolerance of a pair by result",
                     metrics.slippage_tolerance_fetches.clone(),
-                );
-                registry.register(
-                    "slippage_tolerance_requested_pairs",
-                    "Pairs that a lookup added to the cache of slippage tolerances",
-                    metrics.slippage_tolerance_requested_pairs.clone(),
                 );
             });
             metrics
@@ -345,8 +261,8 @@ mod tests {
         pair(Address::ZERO, Address::with_last_byte(byte))
     }
 
-    fn cached_pairs(slots: &Slots) -> HashSet<TokenPair> {
-        slots.all().into_iter().map(|(pair, _)| pair).collect()
+    fn cached_pairs(cache: &SlippageToleranceCache) -> HashSet<TokenPair> {
+        cache.all().into_iter().map(|(pair, _)| pair).collect()
     }
 
     #[test]
@@ -358,14 +274,12 @@ mod tests {
                 .get_or_create(&FetchLabels { result })
                 .inc();
         }
-        metrics.slippage_tolerance_requested_pairs.inc();
 
         let text = observe::client_metrics::encode();
         for line in [
             "bff_slippage_tolerance_fetches_total{result=\"value\"} 1",
             "bff_slippage_tolerance_fetches_total{result=\"no_value\"} 1",
             "bff_slippage_tolerance_fetches_total{result=\"error\"} 1",
-            "bff_slippage_tolerance_requested_pairs_total 1",
         ] {
             assert!(text.contains(line), "{line} is not in:\n{text}");
         }
@@ -389,90 +303,56 @@ mod tests {
 
     #[test]
     fn lookup_does_not_add_a_pair() {
-        let slots = Slots::new(10);
-        assert!(slots.get(pair(USDC, WETH)).is_none());
-        assert!(slots.all().is_empty());
+        let cache = SlippageToleranceCache::new(10);
+        assert!(cache.get(pair(USDC, WETH)).is_none());
+        assert!(cache.all().is_empty());
 
-        slots.insert(pair(USDC, WETH), Some(35.));
-        assert_eq!(slots.get(pair(WETH, USDC)).unwrap().bps(), Some(35.));
+        cache.insert(pair(USDC, WETH), Some(35.));
+        assert_eq!(cache.get(pair(WETH, USDC)).unwrap().bps(), Some(35.));
         // A cached pair can have no value.
-        slots.insert(pair(USDC, WETH), None);
-        assert_eq!(slots.get(pair(WETH, USDC)).unwrap().bps(), None);
-        assert_eq!(slots.all().len(), 1);
-    }
-
-    #[test]
-    fn pair_that_is_not_cached_enters_the_fetch_queue_one_time() {
-        let config = toml::from_str("url = 'https://bff.cow.fi'").unwrap();
-        let (requested, mut queue) = mpsc::unbounded_channel();
-        let client = Client {
-            api: Api::new(&config, Chain::Mainnet),
-            slots: Slots::new(10),
-            requested,
-            queued: Mutex::default(),
-            request_permits: Semaphore::new(1),
-        };
-
-        assert_eq!(
-            client.cached_slippage_tolerance_bps_or_request_fetch(USDC, WETH),
-            None
-        );
-        assert_eq!(
-            client.cached_slippage_tolerance_bps_or_request_fetch(WETH, USDC),
-            None
-        );
-        assert_eq!(queue.try_recv(), Ok(pair(USDC, WETH)));
-        assert!(queue.try_recv().is_err());
-        // The lookups did not add the pair to the cache.
-        assert!(client.slots.all().is_empty());
-
-        // A cached pair does not enter the queue.
-        client.slots.insert(pair(USDC, Address::ZERO), None);
-        assert_eq!(
-            client.cached_slippage_tolerance_bps_or_request_fetch(USDC, Address::ZERO),
-            None
-        );
-        assert!(queue.try_recv().is_err());
+        cache.insert(pair(USDC, WETH), None);
+        assert_eq!(cache.get(pair(WETH, USDC)).unwrap().bps(), None);
+        assert_eq!(cache.all().len(), 1);
     }
 
     #[test]
     fn full_cache_drops_the_pair_with_the_oldest_lookup() {
-        let slots = Slots::new(2);
-        slots.insert(numbered_pair(1), None);
-        slots.insert(numbered_pair(2), None);
-        slots.0.run_pending_tasks();
+        let cache = SlippageToleranceCache::new(2);
+        cache.insert(numbered_pair(1), None);
+        cache.insert(numbered_pair(2), None);
+        cache.0.run_pending_tasks();
         // A lookup of pair 1 makes pair 2 the oldest.
-        slots.get(numbered_pair(1));
-        slots.0.run_pending_tasks();
-        slots.insert(numbered_pair(3), None);
-        slots.0.run_pending_tasks();
+        cache.get(numbered_pair(1));
+        cache.0.run_pending_tasks();
+        cache.insert(numbered_pair(3), None);
+        cache.0.run_pending_tasks();
 
         assert_eq!(
-            cached_pairs(&slots),
+            cached_pairs(&cache),
             HashSet::from([numbered_pair(1), numbered_pair(3)])
         );
     }
 
     #[test]
     fn refresh_does_not_count_as_a_lookup() {
-        let slots = Slots::new(2);
-        slots.insert(numbered_pair(1), None);
-        slots.insert(numbered_pair(2), None);
-        slots.0.run_pending_tasks();
+        let cache = SlippageToleranceCache::new(2);
+        cache.insert(numbered_pair(1), None);
+        cache.insert(numbered_pair(2), None);
+        cache.0.run_pending_tasks();
         // The refresh reads every pair and writes a value to its slot.
-        for (_, slot) in slots.all() {
+        for (_, slot) in cache.all() {
             slot.store(Some(35.));
         }
-        slots.0.run_pending_tasks();
-        slots.insert(numbered_pair(3), None);
-        slots.0.run_pending_tasks();
+        cache.0.run_pending_tasks();
+        cache.insert(numbered_pair(3), None);
+        cache.0.run_pending_tasks();
 
         // Pair 1 still has the oldest lookup, so the cache drops it. Pair 2
         // keeps the value of the refresh.
         assert_eq!(
-            cached_pairs(&slots),
+            cached_pairs(&cache),
             HashSet::from([numbered_pair(2), numbered_pair(3)])
         );
-        assert_eq!(slots.get(numbered_pair(2)).unwrap().bps(), Some(35.));
+        assert_eq!(cache.get(numbered_pair(2)).unwrap().bps(), Some(35.));
     }
 }

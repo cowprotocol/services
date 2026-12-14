@@ -13,11 +13,6 @@ pub struct Config {
     /// the public address limits the request rate of a client.
     pub url: Url,
 
-    /// Maximum number of requests to the BFF that run at one time. A query
-    /// or a refresh that needs one more request waits for its turn.
-    #[serde(default = "default_max_concurrent_requests")]
-    pub max_concurrent_requests: NonZeroUsize,
-
     /// Maximum time for one request to the BFF, from the connection to the
     /// end of the response. It is not zero.
     #[serde(with = "non_zero_duration", default = "default_request_timeout")]
@@ -40,6 +35,10 @@ pub struct CacheConfig {
     /// zero.
     #[serde(with = "non_zero_duration", default = "default_refresh_interval")]
     pub refresh_interval: Duration,
+
+    /// Maximum number of cached pairs that a refresh fetches at one time.
+    #[serde(default = "default_max_concurrent_refreshes")]
+    pub max_concurrent_refreshes: NonZeroUsize,
 }
 
 /// A duration in the humantime format, e.g. `15m`, that is not zero.
@@ -64,12 +63,9 @@ impl Default for CacheConfig {
         Self {
             max_size: default_max_size(),
             refresh_interval: default_refresh_interval(),
+            max_concurrent_refreshes: default_max_concurrent_refreshes(),
         }
     }
-}
-
-fn default_max_concurrent_requests() -> NonZeroUsize {
-    NonZeroUsize::new(10).unwrap()
 }
 
 fn default_request_timeout() -> Duration {
@@ -84,6 +80,10 @@ fn default_refresh_interval() -> Duration {
     Duration::from_mins(15)
 }
 
+fn default_max_concurrent_refreshes() -> NonZeroUsize {
+    NonZeroUsize::new(10).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,11 +95,11 @@ mod tests {
             config,
             Config {
                 url: "http://bff".parse().unwrap(),
-                max_concurrent_requests: NonZeroUsize::new(10).unwrap(),
                 request_timeout: Duration::from_secs(10),
                 cache: CacheConfig {
                     max_size: NonZeroUsize::new(2000).unwrap(),
                     refresh_interval: Duration::from_mins(15),
+                    max_concurrent_refreshes: NonZeroUsize::new(10).unwrap(),
                 },
             }
         );
@@ -110,12 +110,12 @@ mod tests {
         let config: Config = toml::from_str(
             r#"
 url = "http://bff:3010"
-max-concurrent-requests = 4
 request-timeout = "2s"
 
 [cache]
 max-size = 500
 refresh-interval = "5m"
+max-concurrent-refreshes = 4
 "#,
         )
         .unwrap();
@@ -123,11 +123,11 @@ refresh-interval = "5m"
             config,
             Config {
                 url: "http://bff:3010".parse().unwrap(),
-                max_concurrent_requests: NonZeroUsize::new(4).unwrap(),
                 request_timeout: Duration::from_secs(2),
                 cache: CacheConfig {
                     max_size: NonZeroUsize::new(500).unwrap(),
                     refresh_interval: Duration::from_mins(5),
+                    max_concurrent_refreshes: NonZeroUsize::new(4).unwrap(),
                 },
             }
         );
@@ -143,8 +143,8 @@ refresh-interval = "5m"
             let error = error(zero_duration);
             assert!(error.contains("the duration must not be zero"), "{error}");
         }
-        error("url = 'http://bff'\nmax-concurrent-requests = 0");
         error("url = 'http://bff'\n[cache]\nmax-size = 0");
+        error("url = 'http://bff'\n[cache]\nmax-concurrent-refreshes = 0");
     }
 
     #[test]

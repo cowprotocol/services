@@ -16,7 +16,7 @@ prometheus-client = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 const-hex = {workspace = true}
