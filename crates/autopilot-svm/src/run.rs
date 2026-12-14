@@ -131,7 +131,13 @@ async fn run(config: Config) {
     let drivers: Vec<Arc<Driver>> = config
         .drivers
         .iter()
-        .map(|driver| Arc::new(Driver::new(driver.name.clone(), &driver.url)))
+        .map(|driver| {
+            Arc::new(Driver::new(
+                driver.name.clone(),
+                &driver.url,
+                driver.address.map(|address| Pubkey(address.to_bytes())),
+            ))
+        })
         .collect();
 
     let sponsor = match &config.sponsoring {
