@@ -4,10 +4,19 @@ use {
         providers::Provider,
     },
     configs::test_util::TestDefault,
-    e2e::setup::{API_HOST, OnchainComponents, Services, TIMEOUT, run_test, wait_for_condition},
+    e2e::setup::{
+        API_HOST,
+        OnchainComponents,
+        Services,
+        TIMEOUT,
+        run_test,
+        safe::Safe,
+        wait_for_condition,
+    },
     ethrpc::{Web3, alloy::CallBuilderExt},
     model::{
         order::{
+            BUY_ETH_ADDRESS,
             BuyTokenDestination,
             OrderCreation,
             OrderCreationAppData,
@@ -38,6 +47,93 @@ async fn local_node_custom_order_simulation() {
 #[ignore]
 async fn local_node_order_simulation_partial_fill() {
     run_test(order_simulation_partial_fill).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_node_custom_order_simulation_buy_eth_for_safe() {
+    run_test(custom_order_simulation_buy_eth_for_safe).await;
+}
+
+/// The settlement contract pays out native ETH with Solidity's `transfer`,
+/// whose 2300 gas stipend only suffices for a Safe receiver if the
+/// transaction's access list covers what the Safe's `receive` touches.
+async fn custom_order_simulation_buy_eth_for_safe(web3: Web3) {
+    let mut onchain = OnchainComponents::deploy(web3.clone()).await;
+
+    let [solver] = onchain.make_solvers(10u64.eth()).await;
+    let [trader] = onchain.make_accounts(1u64.eth()).await;
+    let safe = Safe::deploy(trader.clone(), web3.provider.clone()).await;
+    let [token] = onchain
+        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
+        .await;
+
+    let sell_amount = 1u64.eth();
+    token.mint(trader.address(), sell_amount).await;
+    token
+        .approve(onchain.contracts().allowance, sell_amount)
+        .from(trader.address())
+        .send_and_watch()
+        .await
+        .unwrap();
+
+    let services = Services::new(&onchain).await;
+    services
+        .start_protocol_with_args(
+            configs::autopilot::Configuration::test("test_solver", solver.address()),
+            configs::orderbook::Configuration::test_default(),
+            solver,
+        )
+        .await;
+
+    let app_data = "{}";
+    let signed = OrderCreation {
+        sell_token: *token.address(),
+        buy_token: BUY_ETH_ADDRESS,
+        sell_amount,
+        buy_amount: 1u64.eth(),
+        kind: OrderKind::Sell,
+        receiver: safe.address().into(),
+        valid_to: model::time::now_in_epoch_seconds() + 100,
+        app_data: OrderCreationAppData::Full {
+            full: app_data.to_string(),
+        },
+        ..Default::default()
+    }
+    .sign(
+        EcdsaSigningScheme::Eip712,
+        &onchain.contracts().domain_separator,
+        &trader.signer,
+    );
+    let request = orderbook::dto::OrderSimulationRequest {
+        sell_token: signed.sell_token,
+        buy_token: signed.buy_token,
+        sell_amount: signed.sell_amount.try_into().unwrap(),
+        buy_amount: signed.buy_amount,
+        kind: signed.kind,
+        owner: trader.address(),
+        receiver: signed.receiver,
+        sell_token_balance: signed.sell_token_balance,
+        buy_token_balance: signed.buy_token_balance,
+        app_data: app_data.to_string(),
+        block_number: None,
+        signature: signed.signature,
+        fee_amount: signed.fee_amount,
+        valid_to: signed.valid_to,
+        partially_fillable: signed.partially_fillable,
+    };
+
+    let response = services
+        .client()
+        .post(format!("{API_HOST}/restricted/api/v1/debug/simulation"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = response.json::<OrderSimulationResult>().await.unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.tenderly_request.access_list.is_some());
 }
 
 async fn custom_order_simulation(web3: Web3) {

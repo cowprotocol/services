@@ -454,6 +454,9 @@ pub struct EthCallInputs {
     pub to: Address,
     pub calldata: Bytes,
     pub state_overrides: StateOverride,
+    /// Lets smart contract wallets receive native ETH payouts within the
+    /// 2300 gas stipend, like the access lists the driver submits with.
+    pub access_list: eth_domain_types::AccessList,
     pub simulator: SettlementSimulator,
     pub block: u64,
     pub failed_state_overrides: Vec<AccountOverrideRequest>,
@@ -466,8 +469,13 @@ impl EthCallInputs {
             to: Some(self.to.into()),
             input: self.calldata.clone().into(),
             gas: Some(self.simulator.0.max_gas_limit),
+            access_list: self.optional_access_list().map(Into::into),
             ..Default::default()
         }
+    }
+
+    fn optional_access_list(&self) -> Option<eth_domain_types::AccessList> {
+        (!self.access_list.is_empty()).then(|| self.access_list.clone())
     }
 
     /// Runs the generated simulation using an `eth_call` and returns the
@@ -574,7 +582,7 @@ impl EthCallInputs {
                     })
                     .collect::<Result<_, ConversionError>>()?,
             ),
-            access_list: None,
+            access_list: self.optional_access_list().map(Into::into),
             save: Some(true),
             gas_price: None,
             save_if_fails: Some(true),

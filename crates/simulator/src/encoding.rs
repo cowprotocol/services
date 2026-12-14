@@ -8,26 +8,32 @@ use {
         MergeConflict,
         Order,
         PriceEncoding,
+        SettlementSimulator,
         SimulationBuilder,
         Solver,
         WrapperConfig,
     },
     alloy_primitives::{Address, B256, Bytes, U256, b256, keccak256},
-    alloy_rpc_types::state::{AccountOverride, StateOverride},
+    alloy_provider::Provider,
+    alloy_rpc_types::{
+        TransactionRequest,
+        state::{AccountOverride, StateOverride},
+    },
     alloy_sol_types::SolCall,
     app_data::AppDataHash,
     balance_overrides::{ApprovalOverrideRequest, BalanceOverrideRequest, StateOverriding},
     contracts::GPv2Settlement,
     derive_more::Debug,
-    eth_domain_types::Receiver,
+    eth_domain_types::{AccessList, Receiver},
     model::{
         interaction::InteractionData,
-        order::{BuyTokenDestination, OrderData, OrderKind, SellTokenSource},
+        order::{BUY_ETH_ADDRESS, BuyTokenDestination, OrderData, OrderKind, SellTokenSource},
         signature::{Signature, SigningScheme},
     },
     number::serialization::HexOrDecimalU256,
     serde::{Deserialize, Serialize},
     serde_with::serde_as,
+    std::collections::HashSet,
 };
 
 pub type EncodedTrade = (
@@ -517,23 +523,83 @@ pub(crate) async fn finish_simulation_builder(
         }
     }
 
-    let (state_overrides, state_override_errors) = build_final_state_overrides(
-        builder.account_override_requests,
-        builder.simulator.0.state_overrides.as_ref(),
-        builder.simulator.0.authenticator,
-        *builder.simulator.0.settlement.address(),
-    )
-    .await;
+    let ((state_overrides, state_override_errors), access_list) = futures::join!(
+        build_final_state_overrides(
+            builder.account_override_requests,
+            builder.simulator.0.state_overrides.as_ref(),
+            builder.simulator.0.authenticator,
+            *builder.simulator.0.settlement.address(),
+        ),
+        eth_payout_access_list(&builder.orders, &builder.simulator, block),
+    );
 
     Ok(EthCallInputs {
         from,
         to,
         calldata,
         state_overrides,
+        access_list,
         block,
         simulator: builder.simulator,
         failed_state_overrides: state_override_errors,
     })
+}
+
+/// The settlement contract pays out native ETH with Solidity's `transfer`,
+/// which forwards only 2300 gas to the receiver. That isn't enough for smart
+/// contract wallets (e.g. Safe proxies or EIP-7702 delegated accounts) to
+/// access cold state in their `receive`, unless the transaction's access list
+/// warms it up. The driver attaches such access lists to the settlements it
+/// submits, so the simulation needs them as well.
+async fn eth_payout_access_list(
+    orders: &[Order],
+    simulator: &SettlementSimulator,
+    block: u64,
+) -> AccessList {
+    let receivers: HashSet<Address> = orders
+        .iter()
+        .filter(|order| order.data.buy_token == BUY_ETH_ADDRESS)
+        .map(|order| order.data.receiver.resolve(order.owner))
+        .collect();
+
+    let access_lists =
+        futures::future::join_all(receivers.into_iter().map(|receiver| async move {
+            eth_transfer_access_list(simulator, receiver, block)
+                .await
+                .inspect_err(|err| {
+                    tracing::debug!(?err, ?receiver, "failed to compute ETH payout access list")
+                })
+                .ok()
+        }))
+        .await;
+
+    access_lists
+        .into_iter()
+        .flatten()
+        .fold(AccessList::default(), AccessList::merge)
+}
+
+async fn eth_transfer_access_list(
+    simulator: &SettlementSimulator,
+    receiver: Address,
+    block: u64,
+) -> anyhow::Result<AccessList> {
+    // A call without value runs the same `receive` logic but doesn't need the
+    // settlement contract to hold ETH at `block`. A `receive` needing more gas
+    // than this couldn't run within the 2300 gas stipend anyway.
+    let tx = TransactionRequest::default()
+        .from(*simulator.0.settlement.address())
+        .to(receiver)
+        .gas_limit(100_000);
+    let result = simulator
+        .0
+        .provider
+        .create_access_list(&tx)
+        .number(block)
+        .await?
+        .ensure_ok()
+        .map_err(|err| anyhow::anyhow!(err))?;
+    Ok(result.access_list.into())
 }
 
 /// Computes the exact amount the order should be filled with
