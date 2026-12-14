@@ -108,7 +108,19 @@ impl Node {
             None => return,
         };
 
-        if let Err(err) = process.kill().await {
+        // Anvil writes its fork cache to disk only on a clean shutdown, so
+        // later forks at the same block can skip the RPC.
+        if let Some(pid) = process.id() {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .await;
+        }
+        if tokio::time::timeout(tokio::time::Duration::from_secs(10), process.wait())
+            .await
+            .is_err()
+            && let Err(err) = process.kill().await
+        {
             tracing::error!(?err, "failed to kill node process");
         }
     }
