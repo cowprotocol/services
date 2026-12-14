@@ -1,6 +1,8 @@
 //! The client with its cache of the slippage tolerances of token pairs.
 //! A pair enters the cache when the BFF answers a request for it. A
-//! background task fetches every cached value again at an interval.
+//! background task fetches every cached value again at an interval. A value
+//! that is one hour old is not used: the pair then has no value until a
+//! fetch is successful.
 //!
 //! The client sends one request for a pair at a time, and it limits how many
 //! requests run at one time.
@@ -35,6 +37,10 @@ const DUE_PAIRS_CHECK_PERIOD: Duration = Duration::from_secs(1);
 /// at a random time. Pairs that enter the cache together are fetched again
 /// in a period of this length, not at one time.
 const FIRST_REFRESH_JITTER: f64 = 0.1;
+
+/// The age at which the value of a cached pair is no longer used. The age
+/// starts again at each successful fetch.
+const MAX_VALUE_AGE: Duration = Duration::from_hours(1);
 
 /// Two different tokens, the lower address first. The order of the tokens
 /// does not change the slippage tolerance of their market.
@@ -177,7 +183,8 @@ impl Client {
 
 /// Fetches the slippage tolerance of each cached pair again when the pair is
 /// due, one time in each refresh interval. A failed fetch keeps the value
-/// that the pair has. It ends when the client is dropped.
+/// that the pair has, until the value is [`MAX_VALUE_AGE`] old. It ends when
+/// the client is dropped.
 async fn refresh_cached_pairs(client: Weak<Client>, max_concurrent_requests: usize) {
     let mut check = tokio::time::interval(DUE_PAIRS_CHECK_PERIOD);
     check.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -212,6 +219,8 @@ async fn refresh_cached_pairs(client: Weak<Client>, max_concurrent_requests: usi
 struct Slot {
     /// The bits of a double. NaN is no value.
     bps: AtomicU64,
+    /// The time of the last successful fetch.
+    fetched_at: Mutex<Instant>,
     refresh_at: Mutex<Instant>,
 }
 
@@ -219,26 +228,35 @@ impl Slot {
     fn new(bps: Option<f64>, refresh_at: Instant) -> Self {
         let slot = Self {
             bps: AtomicU64::new(0),
+            fetched_at: Mutex::new(Instant::now()),
             refresh_at: Mutex::new(refresh_at),
         };
         slot.store(bps);
         slot
     }
 
+    /// The value of the pair. A value that is [`MAX_VALUE_AGE`] old is not
+    /// used, so the result is then `None`.
     fn bps(&self) -> Option<f64> {
+        if self.fetched_at.lock().unwrap().elapsed() >= MAX_VALUE_AGE {
+            return None;
+        }
         let bps = f64::from_bits(self.bps.load(Ordering::Relaxed));
         (!bps.is_nan()).then_some(bps)
     }
 
+    /// Stores the answer of the BFF. The age of the value starts again.
     fn store(&self, bps: Option<f64>) {
         let bits = bps.unwrap_or(f64::NAN).to_bits();
         self.bps.store(bits, Ordering::Relaxed);
+        *self.fetched_at.lock().unwrap() = Instant::now();
     }
 }
 
 /// The cache: one slot for each cached pair. A cached pair has the last
-/// answer of the BFF, and that answer can be no value. A full cache keeps the
-/// pairs with the most lookups (LFU), so it can refuse a new pair.
+/// answer of the BFF, and that answer can be no value. A pair whose value is
+/// one hour old also has no value. A full cache keeps the pairs with the most
+/// lookups (LFU), so it can refuse a new pair.
 struct SlippageToleranceCache {
     slots: Cache<TokenPair, Arc<Slot>>,
     refresh_interval: Duration,
@@ -345,6 +363,20 @@ mod tests {
         assert_eq!(slot.bps(), Some(35.));
         slot.store(None);
         assert_eq!(slot.bps(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slot_has_no_value_one_hour_after_the_last_successful_fetch() {
+        let slot = Slot::new(Some(35.), Instant::now());
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        assert_eq!(slot.bps(), Some(35.));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(slot.bps(), None);
+
+        // A successful fetch gives the slot a value again.
+        slot.store(Some(40.));
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        assert_eq!(slot.bps(), Some(40.));
     }
 
     #[test]
