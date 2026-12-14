@@ -111,12 +111,10 @@ impl SolverCompetition<SolanaCycle> for DriverCompetition {
                 // Before the duplicate check, or a solution under another
                 // driver's key would get that driver's own solution dropped as
                 // a duplicate.
-                if let Some(address) = driver.submission_address
-                    && address != dto_solution.solver
-                {
+                if dto_solution.solver != driver.submission_address {
                     tracing::warn!(
                         driver = %driver.name,
-                        submission_address = %address,
+                        submission_address = %driver.submission_address,
                         solver = %dto_solution.solver,
                         "the solution received is not from the driver submission address"
                     );

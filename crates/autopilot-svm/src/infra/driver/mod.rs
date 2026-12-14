@@ -18,9 +18,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Driver {
     /// Name for logs and metrics.
     pub name: String,
-    /// The solver key the driver's solutions have to carry. `None` accepts
-    /// any key.
-    pub submission_address: Option<Pubkey>,
+    /// The solver key the driver's solutions have to carry.
+    pub submission_address: Pubkey,
     solve_url: Url,
     settle_url: Url,
     client: reqwest::Client,
@@ -124,7 +123,7 @@ fn join(base: &Url, path: &str) -> Url {
 }
 
 impl Driver {
-    pub fn new(name: String, url: &Url, submission_address: Option<Pubkey>) -> Self {
+    pub fn new(name: String, url: &Url, submission_address: Pubkey) -> Self {
         Self {
             name,
             submission_address,

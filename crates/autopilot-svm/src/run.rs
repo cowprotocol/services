@@ -135,7 +135,7 @@ async fn run(config: Config) {
             Arc::new(Driver::new(
                 driver.name.clone(),
                 &driver.url,
-                driver.address.map(|address| Pubkey(address.to_bytes())),
+                Pubkey(driver.address.to_bytes()),
             ))
         })
         .collect();

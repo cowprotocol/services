@@ -289,7 +289,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
     let driver = Arc::new(Driver::new(
         "mock".to_string(),
         &Url::parse(&format!("http://{addr}")).unwrap(),
-        None,
+        Pubkey([0xCC; 32]),
     ));
 
     // Stage probes: pinpoint the failing phase before driving the loop.
@@ -610,11 +610,7 @@ async fn a_driver_address_drops_solutions_under_other_keys() {
         orders: vec![],
         native_prices: HashMap::new(),
     };
-    for (address, kept) in [
-        (None, 1),
-        (Some(Pubkey([0xCC; 32])), 1),
-        (Some(Pubkey([0xDD; 32])), 0),
-    ] {
+    for (address, kept) in [(Pubkey([0xCC; 32]), 1), (Pubkey([0xDD; 32]), 0)] {
         let driver = Arc::new(Driver::new("mock".to_string(), &url, address));
         let competition = DriverCompetition::new(vec![driver], Duration::from_secs(6), true);
         assert_eq!(competition.solve(&auction).await.len(), kept, "{address:?}");
