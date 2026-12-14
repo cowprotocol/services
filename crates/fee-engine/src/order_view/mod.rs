@@ -45,8 +45,9 @@ pub struct OrderView<'a> {
     /// them as given.
     pub native_prices: NativePrices,
     /// The volatility of the order's token pair in basis points. `None` when
-    /// the host has no value. The engine trusts it as given.
-    pub volatility: Option<f64>,
+    /// the host has no value. The engine trusts it as given, so the host must
+    /// give both directions of a pair the same value.
+    pub volatility_bps: Option<f64>,
 }
 
 /// The native prices that give an order's volume in USD. A token price is the
@@ -70,7 +71,7 @@ pub(crate) fn order_view(
         in_market,
         canonical_batches,
         native_prices,
-        volatility,
+        volatility_bps,
         ..
     }: OrderView,
 ) -> Box<dyn Val> {
@@ -96,7 +97,7 @@ pub(crate) fn order_view(
         ),
         ("inMarket", serialized(in_market)),
         ("volume", volume(data, native_prices).map(double)),
-        ("volatility", volatility.map(double)),
+        ("volatilityBps", volatility_bps.map(double)),
         (
             "ethflowData",
             meta.ethflow_data
@@ -262,7 +263,7 @@ mod tests {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         });
 
         assert_eq!(view["owner"], "0xabcdef0000000000000000000000000000000001");
@@ -293,7 +294,7 @@ mod tests {
                 in_market: false,
                 canonical_batches,
                 native_prices: Default::default(),
-                volatility: None,
+                volatility_bps: None,
             })["waitForCow"]
                 .clone()
         };
@@ -364,7 +365,7 @@ mod tests {
 
     /// Every view field is the API field of the same name, so a rule author
     /// can read the API docs. The API lacks `inMarket`, `volume` and
-    /// `volatility`, its `appData` is the hash, not the document, and its
+    /// `volatilityBps`, its `appData` is the hash, not the document, and its
     /// `waitForCow` ignores canonical batches.
     #[test]
     fn view_matches_the_api_json() {
@@ -376,13 +377,13 @@ mod tests {
             in_market: true,
             canonical_batches: true,
             native_prices: crate::rules::sample_native_prices(),
-            volatility: Some(1.),
+            volatility_bps: Some(1.),
         });
         let fields = view.as_object_mut().unwrap();
         fields.remove("inMarket");
         fields.remove("appData");
         fields.remove("volume");
-        fields.remove("volatility");
+        fields.remove("volatilityBps");
         assert_matches_api(&view, &serde_json::to_value(&order).unwrap(), "");
     }
 
@@ -414,7 +415,7 @@ mod tests {
             in_market: true,
             canonical_batches: true,
             native_prices: crate::rules::sample_native_prices(),
-            volatility: Some(1.),
+            volatility_bps: Some(1.),
         });
 
         let fields: BTreeSet<&str> = view
@@ -443,7 +444,7 @@ mod tests {
                 "waitForCow",
                 "inMarket",
                 "volume",
-                "volatility",
+                "volatilityBps",
                 "ethflowData",
             ])
         );
@@ -464,7 +465,7 @@ mod tests {
                 in_market: false,
                 canonical_batches: false,
                 native_prices: crate::rules::sample_native_prices(),
-                volatility: Some(1.),
+                volatility_bps: Some(1.),
             })
         };
         assert_eq!(
@@ -489,7 +490,7 @@ mod tests {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         });
 
         assert_eq!(view["ethflowData"], json!({ "userValidTo": 0 }));
@@ -504,7 +505,7 @@ mod tests {
             in_market: true,
             canonical_batches: true,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         });
         // An array and a negative number, which the view has none of.
         let view = json!({ "order": view, "others": [-1, null] });
@@ -528,7 +529,7 @@ mod tests {
             in_market: true,
             canonical_batches: true,
             native_prices: crate::rules::sample_native_prices(),
-            volatility: Some(1.),
+            volatility_bps: Some(1.),
         });
         assert_eq!(field_paths(&sample), field_paths(&view));
     }
@@ -553,7 +554,7 @@ mod tests {
                 in_market: false,
                 canonical_batches: false,
                 native_prices,
-                volatility: None,
+                volatility_bps: None,
             })
             .get("volume")
             .cloned()
@@ -601,7 +602,7 @@ mod tests {
 
     #[test]
     fn volatility_is_absent_without_a_value() {
-        let volatility = |volatility| {
+        let volatility = |volatility_bps| {
             order_view(OrderView {
                 order: &model::order::Order::default(),
                 app_data: &AppData::default(),
@@ -609,9 +610,9 @@ mod tests {
                 in_market: false,
                 canonical_batches: false,
                 native_prices: Default::default(),
-                volatility,
+                volatility_bps,
             })
-            .get("volatility")
+            .get("volatilityBps")
             .cloned()
         };
         assert_eq!(volatility(Some(35.)), Some(json!(35.)));

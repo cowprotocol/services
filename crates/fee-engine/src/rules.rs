@@ -189,7 +189,7 @@ pub struct SampleOrderError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
     /// Every optional field present, every timestamp `now`, amounts, `volume`
-    /// and `volatility` 1. It runs once for each partner fee kind.
+    /// and `volatilityBps` 1. It runs once for each partner fee kind.
     Full,
     /// No optional field present; otherwise the same.
     Bare,
@@ -400,7 +400,7 @@ impl RuleSet {
                     in_market: false,
                     canonical_batches: true,
                     native_prices: sample_native_prices(),
-                    volatility: Some(1.),
+                    volatility_bps: Some(1.),
                 }),
                 Sample::Full,
             );
@@ -412,7 +412,7 @@ impl RuleSet {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         });
         // Every rule runs, also the rules after a match.
         bare.by_ref().for_each(drop);
@@ -585,7 +585,7 @@ mod tests {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         });
         assert!(evaluation.next().is_some());
     }
@@ -625,7 +625,7 @@ mod tests {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         });
         let matches: Vec<_> = evaluation.by_ref().collect();
         assert_eq!(matches[0].fees, fees);
@@ -795,7 +795,7 @@ mod tests {
             ),
             rule(
                 "Volatile",
-                "order.?volatility.hasValue() && order.volatility >= 50.0",
+                "order.?volatilityBps.hasValue() && order.volatilityBps >= 50.0",
                 "volume(1)",
             ),
             rule(
@@ -821,7 +821,11 @@ mod tests {
             rule("Misspelt", "order.sellAmout > 0", "volume(1)"),
             rule("App code", "order.appData.appCode == 'sample'", "no_fee()"),
             rule("Unguarded volume", "order.volume > 0.0", "no_fee()"),
-            rule("Unguarded volatility", "order.volatility > 0.0", "no_fee()"),
+            rule(
+                "Unguarded volatility",
+                "order.volatilityBps > 0.0",
+                "no_fee()",
+            ),
             rule(
                 "Unguarded partner fee",
                 "order.appData.metadata.partnerFee.exists(fee, fee.volumeBps > 0u)",

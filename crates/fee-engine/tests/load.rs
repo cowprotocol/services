@@ -77,7 +77,7 @@ fn mainnet_sample_lists_reach_the_rules() {
         in_market: false,
         canonical_batches: false,
         native_prices: Default::default(),
-        volatility: None,
+        volatility_bps: None,
     });
     let Match { rule, fees } = evaluation.next().unwrap();
     assert!(evaluation.skipped.is_empty());
@@ -96,7 +96,7 @@ fn mainnet_sample_lists_reach_the_rules() {
         in_market: true,
         canonical_batches: false,
         native_prices: Default::default(),
-        volatility: None,
+        volatility_bps: None,
     });
     let Match { fees, .. } = evaluation.next().unwrap();
     assert!(matches!(
@@ -111,7 +111,7 @@ fn mainnet_sample_lists_reach_the_rules() {
         in_market: false,
         canonical_batches: false,
         native_prices: Default::default(),
-        volatility: None,
+        volatility_bps: None,
     });
     let Match { rule, .. } = evaluation.next().unwrap();
     assert_eq!(rule.name(), "Default: 2 bps");
@@ -131,7 +131,7 @@ fn mainnet_sample_waives_only_the_volume_fee_of_wait_for_cow_orders_in_canonical
             in_market: false,
             canonical_batches,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         });
         let fees = evaluation.next().unwrap().fees;
         assert!(evaluation.skipped.is_empty());
@@ -176,7 +176,7 @@ fn partner_fee_under(source: &str) -> Vec<Fee> {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         })
         .partner_fees
         .clone()
@@ -259,7 +259,7 @@ fn a_host_list_reaches_the_rules_and_may_not_be_defined() {
         in_market: false,
         canonical_batches: false,
         native_prices: Default::default(),
-        volatility: None,
+        volatility_bps: None,
     });
     assert!(evaluation.next().is_some());
     assert!(matches!(

@@ -290,7 +290,7 @@ mod tests {
             in_market,
             canonical_batches: false,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         })
     }
 
@@ -578,7 +578,7 @@ mod tests {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
-            volatility: None,
+            volatility_bps: None,
         });
         assert_eq!(evaluation.next().unwrap().rule.name(), "CoW Swap");
         assert!(evaluation.next().is_none());
@@ -607,7 +607,7 @@ mod tests {
                 in_market: false,
                 canonical_batches: false,
                 native_prices: Default::default(),
-                volatility: None,
+                volatility_bps: None,
             });
             let names: Vec<_> = evaluation.by_ref().map(|m| m.rule.name()).collect();
             assert!(evaluation.skipped.is_empty());
@@ -645,7 +645,7 @@ mod tests {
                 in_market: false,
                 canonical_batches: false,
                 native_prices: Default::default(),
-                volatility: None,
+                volatility_bps: None,
             });
             assert!(evaluation.next().is_none());
             evaluation.partner_fees.clone()
