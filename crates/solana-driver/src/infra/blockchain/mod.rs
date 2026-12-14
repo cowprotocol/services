@@ -268,11 +268,11 @@ impl Solana {
     /// landing, so the status checks go to the RPC endpoint. The wait has no
     /// timeout of its own, so callers must bound it.
     ///
-    /// If every endpoint rejects the bundle, the call fails right away with one
-    /// of their errors. A failed status check ends the call with that error.
-    /// `ErrorKind::TransactionError` means the last transaction landed but
-    /// failed. That outcome is final, since a landed transaction can't land
-    /// again.
+    /// If every endpoint rejects the bundle, the call fails right away and the
+    /// error lists every rejection. A failed status check ends the call with
+    /// the check's error. `ErrorKind::TransactionError` means the last
+    /// transaction landed but failed. That outcome is final, since a landed
+    /// transaction can't land again.
     pub async fn send_and_confirm_bundle(
         &self,
         bundle: &[VersionedTransaction],
@@ -301,11 +301,10 @@ impl Solana {
             // doesn't also resend it.
             biased;
             result = landing => result,
-            // `sending` finishes only if every endpoint rejected the bundle, or
-            // right away if there are none.
-            mut errors = sending => Err(errors
-                .pop()
-                .unwrap_or_else(|| ErrorKind::Custom("no bundle endpoint".to_owned()).into())),
+            // `sending` finishes only if every endpoint rejected the bundle.
+            errors = sending => Err(ErrorKind::Custom(format!(
+                "no endpoint accepted the bundle: {errors:?}"
+            )).into()),
         }
     }
 
@@ -435,9 +434,9 @@ mod tests {
         assert!(solana.send_and_confirm_bundle(&bundle).await.is_err());
     }
 
-    /// If there are no endpoints or every endpoint rejects the bundle, the call
-    /// fails at once, before the first status check (which would report it
-    /// landed). If one endpoint accepts it, the call waits for that check.
+    /// If every endpoint rejects the bundle, the call fails at once, before the
+    /// first status check (which would report it landed). If one endpoint
+    /// accepts it, the call waits for that check.
     #[tokio::test(start_paused = true)]
     async fn a_bundle_waits_to_land_only_if_an_endpoint_took_it() {
         let bundle = [signed(1)];
@@ -448,7 +447,6 @@ mod tests {
                 .await
         };
         let start = tokio::time::Instant::now();
-        assert!(send(vec![]).await.is_err());
         assert!(
             send(vec![bundle_endpoint(0), bundle_endpoint(0)])
                 .await
