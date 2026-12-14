@@ -11,16 +11,12 @@ use {
     chain::Chain,
     futures::{FutureExt, StreamExt, stream},
     moka::sync::Cache,
-    prometheus_client::{
-        encoding::{EncodeLabelSet, EncodeLabelValue, LabelValueEncoder},
-        metrics::{counter::Counter, family::Family},
-    },
+    prometheus::IntCounterVec,
     request_sharing::BoxRequestSharing,
     std::{
         sync::{
             Arc,
             Mutex,
-            OnceLock,
             Weak,
             atomic::{AtomicU64, Ordering},
         },
@@ -144,20 +140,20 @@ impl Client {
         };
         let response = self.in_flight.shared_or_else(pair, new_request).await;
         let result = match &response {
-            Ok(Some(_)) => FetchResult::Value,
-            Ok(None) => FetchResult::NoValue,
+            Ok(Some(_)) => "value",
+            Ok(None) => "no_value",
             Err(error) => {
                 tracing::warn!(
                     ?pair,
                     ?error,
                     "failed to fetch the slippage tolerance of a pair"
                 );
-                FetchResult::Error
+                "error"
             }
         };
         Metrics::get()
             .slippage_tolerance_fetches
-            .get_or_create(&FetchLabels { result })
+            .with_label_values(&[result])
             .inc();
         response
     }
@@ -287,51 +283,18 @@ impl SlippageToleranceCache {
     }
 }
 
-#[derive(Default)]
+#[derive(prometheus_metric_storage::MetricStorage)]
+#[metric(subsystem = "bff")]
 struct Metrics {
-    slippage_tolerance_fetches: Family<FetchLabels, Counter>,
+    /// Fetches of the slippage tolerance of a pair by result: value, no_value
+    /// (the BFF has no price history for a token) or error.
+    #[metric(labels("result"))]
+    slippage_tolerance_fetches: IntCounterVec,
 }
 
 impl Metrics {
     fn get() -> &'static Self {
-        static METRICS: OnceLock<Metrics> = OnceLock::new();
-        METRICS.get_or_init(|| {
-            let metrics = Self::default();
-            observe::client_metrics::register(|registry| {
-                let registry = registry.sub_registry_with_prefix("bff");
-                registry.register(
-                    "slippage_tolerance_fetches",
-                    "Fetches of the slippage tolerance of a pair by result",
-                    metrics.slippage_tolerance_fetches.clone(),
-                );
-            });
-            metrics
-        })
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct FetchLabels {
-    result: FetchResult,
-}
-
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-enum FetchResult {
-    Value,
-    /// The BFF has no price history for a token.
-    NoValue,
-    /// The request failed.
-    Error,
-}
-
-impl EncodeLabelValue for FetchResult {
-    fn encode(&self, encoder: &mut LabelValueEncoder) -> std::fmt::Result {
-        let value = match self {
-            Self::Value => "value",
-            Self::NoValue => "no_value",
-            Self::Error => "error",
-        };
-        EncodeLabelValue::encode(&value, encoder)
+        Self::instance(observe::metrics::get_storage_registry()).unwrap()
     }
 }
 
@@ -358,18 +321,18 @@ mod tests {
     #[test]
     fn metrics_have_the_bff_prefix_and_a_result_label() {
         let metrics = Metrics::get();
-        for result in [FetchResult::Value, FetchResult::NoValue, FetchResult::Error] {
+        for result in ["value", "no_value", "error"] {
             metrics
                 .slippage_tolerance_fetches
-                .get_or_create(&FetchLabels { result })
+                .with_label_values(&[result])
                 .inc();
         }
 
-        let text = observe::client_metrics::encode();
+        let text = observe::metrics::encode(observe::metrics::get_registry());
         for line in [
-            "bff_slippage_tolerance_fetches_total{result=\"value\"} 1",
-            "bff_slippage_tolerance_fetches_total{result=\"no_value\"} 1",
-            "bff_slippage_tolerance_fetches_total{result=\"error\"} 1",
+            "bff_slippage_tolerance_fetches{result=\"value\"} 1",
+            "bff_slippage_tolerance_fetches{result=\"no_value\"} 1",
+            "bff_slippage_tolerance_fetches{result=\"error\"} 1",
         ] {
             assert!(text.contains(line), "{line} is not in:\n{text}");
         }

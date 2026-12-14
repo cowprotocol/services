@@ -12,7 +12,8 @@ futures = { workspace = true }
 humantime-serde = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
 observe = { workspace = true }
-prometheus-client = { workspace = true }
+prometheus = { workspace = true }
+prometheus-metric-storage = { workspace = true }
 rand = { workspace = true }
 request-sharing = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
