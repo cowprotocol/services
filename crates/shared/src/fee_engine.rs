@@ -204,6 +204,7 @@ impl FeeEngineVolumeFees {
                 in_market,
                 canonical_batches: self.canonical_batches,
                 native_prices: self.quote_native_prices(quote),
+                volatility: None,
             });
         evaluation.count_skipped();
         // Each quote comes here, so a warning can flood the logs. The

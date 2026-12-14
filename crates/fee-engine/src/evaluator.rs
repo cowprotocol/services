@@ -253,6 +253,7 @@ mod tests {
             in_market,
             canonical_batches: false,
             native_prices: Default::default(),
+            volatility: None,
         })
     }
 
@@ -518,6 +519,7 @@ mod tests {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
+            volatility: None,
         });
         assert!(evaluation.skipped.is_empty());
         assert_eq!(names(&evaluation), ["CoW Swap"]);
@@ -545,6 +547,7 @@ mod tests {
                 in_market: false,
                 canonical_batches: false,
                 native_prices: Default::default(),
+                volatility: None,
             });
             assert!(evaluation.skipped.is_empty());
             names(&evaluation)
@@ -581,6 +584,7 @@ mod tests {
                 in_market: false,
                 canonical_batches: false,
                 native_prices: Default::default(),
+                volatility: None,
             });
             assert!(evaluation.matched.is_empty());
             evaluation.partner_fees

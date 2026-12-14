@@ -263,6 +263,7 @@ except for the app data (see `order.appData`), built field by field in
   "waitForCow": true,
   "inMarket": true,
   "volume": 2500.0,
+  "volatility": 35.0,
   "ethflowData": {
     "userValidTo": 1793284991
   }
@@ -301,6 +302,20 @@ when quoted and another in the auction, as with `inMarket`.
 ```
 when: order.?volume.orValue(0.0) >= 100000.0
 fee:  volume(1)
+```
+
+`volatility` is how much the price of the order's token pair moves, in basis
+points, as a double. The engine does not compute it: it is
+`OrderView::volatility` as the host passes it. The direction of the pair does
+not change the value: an order that sells A for B gets the value of an order
+that sells B for A.
+
+`volatility` is absent when the host has no value for the pair: read it with
+`.?`. No host passes a value yet.
+
+```
+when: order.?volatility.orValue(0.0) >= 50.0 && order.?volume.orValue(0.0) >= 100000.0
+fee:  volume(3)
 ```
 
 `fastPath` and `waitForCow` are the execution modes the order asks for with

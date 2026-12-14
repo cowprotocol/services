@@ -188,8 +188,8 @@ pub struct SampleOrderError {
 /// The sample order an expression failed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
-    /// Every optional field present, every timestamp `now`, amounts and
-    /// `volume` 1. It runs once for each partner fee kind.
+    /// Every optional field present, every timestamp `now`, amounts, `volume`
+    /// and `volatility` 1. It runs once for each partner fee kind.
     Full,
     /// No optional field present; otherwise the same.
     Bare,
@@ -400,6 +400,7 @@ impl RuleSet {
                     in_market: false,
                     canonical_batches: true,
                     native_prices: sample_native_prices(),
+                    volatility: Some(1.),
                 }),
                 Sample::Full,
             );
@@ -413,6 +414,7 @@ impl RuleSet {
                     in_market: false,
                     canonical_batches: false,
                     native_prices: Default::default(),
+                    volatility: None,
                 })
                 .skipped,
             Sample::Bare,
@@ -585,6 +587,7 @@ mod tests {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
+            volatility: None,
         });
         assert_eq!(evaluation.matched.len(), 1);
     }
@@ -624,6 +627,7 @@ mod tests {
             in_market: false,
             canonical_batches: false,
             native_prices: Default::default(),
+            volatility: None,
         });
         assert_eq!(evaluation.matched[0].fees, fees);
         assert_eq!(evaluation.skipped.len(), 1);
@@ -791,6 +795,11 @@ mod tests {
                 "volume(1)",
             ),
             rule(
+                "Volatile",
+                "order.?volatility.hasValue() && order.volatility >= 50.0",
+                "volume(1)",
+            ),
+            rule(
                 "Partner volume fee",
                 "order.appData.metadata.partnerFee.exists(fee, has(fee.volumeBps) && \
                  fee.volumeBps > 0u)",
@@ -813,6 +822,7 @@ mod tests {
             rule("Misspelt", "order.sellAmout > 0", "volume(1)"),
             rule("App code", "order.appData.appCode == 'sample'", "no_fee()"),
             rule("Unguarded volume", "order.volume > 0.0", "no_fee()"),
+            rule("Unguarded volatility", "order.volatility > 0.0", "no_fee()"),
             rule(
                 "Unguarded partner fee",
                 "order.appData.metadata.partnerFee.exists(fee, fee.volumeBps > 0u)",
@@ -844,6 +854,7 @@ mod tests {
                 ("Last field only", Field::When, Sample::Bare),
                 ("App code", Field::When, Sample::Bare),
                 ("Unguarded volume", Field::When, Sample::Bare),
+                ("Unguarded volatility", Field::When, Sample::Bare),
             ]
         );
         assert!(errors.iter().all(|error| matches!(
