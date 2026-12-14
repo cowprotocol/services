@@ -65,13 +65,15 @@ pub async fn run(args: Args) {
             bundles.endpoints.iter().map(|endpoint| {
                 let (timeout, commitment) =
                     (config.rpc.request_timeout, CommitmentConfig::confirmed());
+                // The host tells the endpoints apart in the request metrics.
+                let component = format!("bundle:{}", endpoint.host_str().unwrap_or_default());
                 match &bundles.api_key {
                     Some(api_key) => SolanaRPC::new_with_api_key(
-                        endpoint, timeout, commitment, "bundle", api_key,
+                        endpoint, timeout, commitment, &component, api_key,
                     )
                     .expect("bundles: api-key is no valid header value"),
                     None => SolanaRPC::new_with_timeout_and_commitment(
-                        endpoint, timeout, commitment, "bundle",
+                        endpoint, timeout, commitment, &component,
                     ),
                 }
             })
