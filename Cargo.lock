@@ -2377,6 +2377,7 @@ dependencies = [
  "observe",
  "prometheus-client",
  "rand 0.9.4",
+ "request-sharing",
  "reqwest 0.13.4",
  "serde",
  "serde_json",

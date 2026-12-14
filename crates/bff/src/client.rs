@@ -1,23 +1,21 @@
 //! The client with its cache of the slippage tolerances of token pairs.
 //! A pair enters the cache when the BFF answers a request for it. A
 //! background task fetches every cached value again at an interval.
+//!
+//! The client sends one request for a pair at a time, and it limits how many
+//! requests run at one time.
 
 use {
-    crate::{
-        CacheConfig,
-        Config,
-        api::Api,
-        deduplicated::{self, DeduplicatedClient},
-        permits::PermitClient,
-    },
+    crate::{CacheConfig, Config, api::Api},
     alloy_primitives::Address,
     chain::Chain,
-    futures::{StreamExt, stream},
+    futures::{FutureExt, StreamExt, stream},
     moka::sync::Cache,
     prometheus_client::{
         encoding::{EncodeLabelSet, EncodeLabelValue, LabelValueEncoder},
         metrics::{counter::Counter, family::Family},
     },
+    request_sharing::BoxRequestSharing,
     std::{
         sync::{
             Arc,
@@ -28,7 +26,10 @@ use {
         },
         time::Duration,
     },
-    tokio::time::{Instant, MissedTickBehavior},
+    tokio::{
+        sync::Semaphore,
+        time::{Instant, MissedTickBehavior},
+    },
 };
 
 /// How often the refresh task looks for the cached pairs that are due.
@@ -55,11 +56,34 @@ impl TokenPair {
     }
 }
 
+/// A request to the BFF that failed.
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    /// No response, an error status or a body that is not the expected JSON.
+    #[error(transparent)]
+    Request(#[from] reqwest::Error),
+    #[error("no response in the request timeout, which includes the wait for a request permit")]
+    Timeout,
+}
+
+/// The slippage tolerance in basis points, `None` when the BFF has no value.
+/// Each caller that waits for a request gets a copy, so the error is shared.
+type Response = Result<Option<f64>, Arc<Error>>;
+
 /// A client for the BFF endpoints of one chain. It caches the slippage
 /// tolerances of token pairs, in basis points. A query takes the two tokens in
 /// any order. A pair of one token has no value.
 pub struct Client {
-    bff: DeduplicatedClient,
+    api: Api,
+    /// One permit for each request that can run at one time. A fetch that
+    /// waits for a request in progress takes no permit.
+    request_permits: Semaphore,
+    /// Maximum time for one request, from the wait for a permit to the end
+    /// of the response.
+    request_timeout: Duration,
+    /// The requests in progress. A request is in progress from its start
+    /// until all its callers have the response or stop the wait.
+    in_flight: BoxRequestSharing<TokenPair, Response>,
     cache: SlippageToleranceCache,
 }
 
@@ -68,11 +92,10 @@ impl Client {
     /// tolerances again. The task stops when the client is dropped.
     pub fn new(config: &Config, chain: Chain) -> Arc<Self> {
         let client = Arc::new(Self {
-            bff: DeduplicatedClient::new(PermitClient::new(
-                Api::new(config, chain),
-                config.max_concurrent_requests.get(),
-                config.request_timeout,
-            )),
+            api: Api::new(config, chain),
+            request_permits: Semaphore::new(config.max_concurrent_requests.get()),
+            request_timeout: config.request_timeout,
+            in_flight: BoxRequestSharing::labelled("bff_slippage_tolerance".into()),
             cache: SlippageToleranceCache::new(&config.cache),
         });
         tokio::spawn(refresh_cached_pairs(
@@ -108,10 +131,18 @@ impl Client {
     }
 
     /// Fetches the slippage tolerance of `pair`. It logs and counts the
-    /// result.
-    async fn fetch(&self, pair: TokenPair) -> Result<Option<f64>, deduplicated::Error> {
-        let TokenPair(token_a, token_b) = pair;
-        let response = self.bff.slippage_tolerance_bps(token_a, token_b).await;
+    /// result. If a request for the pair is in progress, the fetch sends
+    /// nothing and gets the response of that request.
+    ///
+    /// Do not drop this future before it ends if another caller can wait for
+    /// the same request: `Shared` can then fail to wake the other caller.
+    async fn fetch(self: &Arc<Self>, pair: TokenPair) -> Response {
+        let new_request = |&pair: &TokenPair| {
+            // A request in progress holds the client until it ends.
+            let client = Arc::clone(self);
+            async move { client.request(pair).await.map_err(Arc::new) }.boxed()
+        };
+        let response = self.in_flight.shared_or_else(pair, new_request).await;
         let result = match &response {
             Ok(Some(_)) => FetchResult::Value,
             Ok(None) => FetchResult::NoValue,
@@ -129,6 +160,22 @@ impl Client {
             .get_or_create(&FetchLabels { result })
             .inc();
         response
+    }
+
+    /// Sends one request for the slippage tolerance of `pair`. The request
+    /// starts when a request permit is free. It fails if it does not end in
+    /// the request timeout.
+    async fn request(&self, pair: TokenPair) -> Result<Option<f64>, Error> {
+        let TokenPair(token_a, token_b) = pair;
+        let request = async {
+            // The semaphore is never closed, so the result is a permit.
+            let _permit = self.request_permits.acquire().await;
+            self.api.slippage_tolerance_bps(token_a, token_b).await
+        };
+        match tokio::time::timeout(self.request_timeout, request).await {
+            Ok(response) => Ok(response?),
+            Err(_) => Err(Error::Timeout),
+        }
     }
 }
 
@@ -326,6 +373,19 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line} is not in:\n{text}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_that_gets_no_permit_fails_at_the_request_timeout() {
+        let config = toml::from_str("url = 'http://bff'\nmax-concurrent-requests = 1").unwrap();
+        let client = Client::new(&config, Chain::Mainnet);
+        // The only permit is taken, so the request waits and sends nothing.
+        let _permit = client.request_permits.acquire().await.unwrap();
+
+        let start = Instant::now();
+        let response = client.request(pair(USDC, WETH)).await;
+        assert!(matches!(response, Err(Error::Timeout)), "{response:?}");
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
     }
 
     #[test]

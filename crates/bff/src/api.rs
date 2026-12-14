@@ -19,8 +19,8 @@ impl SlippageTolerance {
 pub(crate) struct Api {
     /// `{url}/{chain id}/markets/`.
     markets: Url,
-    /// The HTTP client has no timeout. [`crate::permits::PermitClient`] stops a
-    /// request at `request-timeout`, which starts before the wait for a permit.
+    /// The HTTP client has no timeout. [`crate::Client`] stops a request at
+    /// `request-timeout`, which starts before the wait for a request permit.
     http: reqwest::Client,
 }
 
