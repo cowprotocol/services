@@ -58,25 +58,27 @@ pub async fn run(args: Args) {
         futures::future::try_join_all(config.solvers.iter().map(solver::Solver::new))
             .await
             .expect("failed to load solver signers");
+    let api_key = config
+        .bundles
+        .as_ref()
+        .and_then(|bundles| bundles.api_key.as_ref());
     let bundle_endpoints = config
         .bundles
         .iter()
-        .flat_map(|bundles| {
-            bundles.endpoints.iter().map(|endpoint| {
-                let (timeout, commitment) =
-                    (config.rpc.request_timeout, CommitmentConfig::confirmed());
-                // The host tells the endpoints apart in the request metrics.
-                let component = format!("bundle:{}", endpoint.host_str().unwrap_or_default());
-                match &bundles.api_key {
-                    Some(api_key) => SolanaRPC::new_with_api_key(
-                        endpoint, timeout, commitment, &component, api_key,
-                    )
-                    .expect("bundles: api-key is no valid header value"),
-                    None => SolanaRPC::new_with_timeout_and_commitment(
-                        endpoint, timeout, commitment, &component,
-                    ),
+        .flat_map(|bundles| &bundles.endpoints)
+        .map(|endpoint| {
+            let (timeout, commitment) = (config.rpc.request_timeout, CommitmentConfig::confirmed());
+            // The host tells the endpoints apart in the request metrics.
+            let component = format!("bundle:{}", endpoint.host_str().unwrap_or_default());
+            match api_key {
+                Some(api_key) => {
+                    SolanaRPC::new_with_api_key(endpoint, timeout, commitment, &component, api_key)
+                        .expect("bundles: api-key is no valid header value")
                 }
-            })
+                None => SolanaRPC::new_with_timeout_and_commitment(
+                    endpoint, timeout, commitment, &component,
+                ),
+            }
         })
         .collect();
     let blockchain = Arc::new(
