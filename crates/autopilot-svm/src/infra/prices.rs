@@ -499,7 +499,12 @@ impl Inner {
                     Err(err) => {
                         failures += 1;
                         rate_limited |= err.is::<RateLimited>();
-                        tracing::warn!(source = source.name(), ?err, "price source failed");
+                        tracing::warn!(
+                            source = source.name(),
+                            tokens = ?asked,
+                            ?err,
+                            "price source failed"
+                        );
                     }
                 }
                 // Dropping the sources still in flight cancels their requests.

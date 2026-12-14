@@ -51,6 +51,8 @@ pub struct DbAuctionProvider {
     quote_link_grace_period: Duration,
     /// Orders each filter reason left out of the previous cut.
     filtered_orders: Mutex<HashMap<OrderFilterReason, HashSet<IntentHash>>>,
+    /// The mints that no source priced in the previous priced cut.
+    unpriced_tokens: Mutex<HashSet<Pubkey>>,
 }
 
 impl DbAuctionProvider {
@@ -77,6 +79,7 @@ impl DbAuctionProvider {
             last_block_height: Mutex::default(),
             quote_link_grace_period,
             filtered_orders: Mutex::default(),
+            unpriced_tokens: Mutex::default(),
         }
     }
 
@@ -208,6 +211,19 @@ impl DbAuctionProvider {
         if !uids.is_empty() {
             order_events::store_detached(self.pool.clone(), uids, OrderEventLabel::Filtered);
         }
+    }
+
+    /// Logs a warning only for a mint that became unpriced in this cut. This
+    /// stops a dead mint from logging on every cut.
+    fn track_unpriced_tokens(&self, tokens: HashSet<Pubkey>) {
+        metrics()
+            .unpriced_tokens
+            .set(i64::try_from(tokens.len()).unwrap_or(i64::MAX));
+        let mut previous = self.unpriced_tokens.lock().unwrap();
+        for token in tokens.difference(&previous) {
+            tracing::warn!(%token, "no source prices the token, leaving its orders out of auctions");
+        }
+        *previous = tokens;
     }
 }
 
@@ -386,23 +402,34 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
         self.track_filtered_orders(OrderFilterReason::UnreceivableBuyTokenAccount, unreceivable);
         self.track_filtered_orders(OrderFilterReason::UnfundedSellTokenAccount, unfunded);
         if orders.is_empty() {
+            // Without this reset, the gauges keep the values of the last priced
+            // cut after its orders expire. Then the unpriced alert continues to
+            // fire.
+            self.track_filtered_orders(OrderFilterReason::MissingNativePrice, Vec::new());
+            self.track_unpriced_tokens(HashSet::new());
             return NextAuction::Empty;
         }
         // A cut without prices would rank solutions on incomparable scores,
         // so a failed lookup skips the cycle instead. It counts as an empty
         // cut: only external sources fail it, and a restart cannot fix them.
-        let tokens = orders
+        let tokens: HashSet<Pubkey> = orders
             .iter()
             .flat_map(|order| [order.sell_token, order.buy_token])
             .map(|token| Pubkey::new_from_array(token.0))
             .collect();
-        let prices = match self.prices.prices(tokens).await {
+        let prices = match self.prices.prices(tokens.clone()).await {
             Ok(prices) => prices,
             Err(err) => {
                 tracing::warn!(?err, "native price lookup failed, skipping the cut");
                 return NextAuction::Empty;
             }
         };
+        self.track_unpriced_tokens(
+            tokens
+                .into_iter()
+                .filter(|token| !prices.contains_key(token))
+                .collect(),
+        );
         let (orders, unpriced) = priced_orders(orders, &prices);
         self.track_filtered_orders(OrderFilterReason::MissingNativePrice, unpriced);
         if orders.is_empty() {
@@ -521,6 +548,11 @@ struct Metrics {
     /// Orders the last auction cut left out, by reason.
     #[metric(labels("reason"))]
     filtered_orders: prometheus::IntGaugeVec,
+    /// The number of distinct sell and buy mints in the last priced cut that
+    /// no source prices. One wallet can put many orders on one dead mint. Thus
+    /// this count tells a source outage apart from one unpriceable mint better
+    /// than the `missing_native_price` order count.
+    unpriced_tokens: prometheus::IntGauge,
     /// Auction cuts skipped because the indexer lags beyond the watermark.
     /// The loop keeps spinning and stays live through a skip, so this
     /// counter is the alerting signal for a stalled indexer.
@@ -1131,6 +1163,17 @@ mod tests {
         assert_eq!(gauge(), 2);
         provider.track_filtered_orders(OrderFilterReason::InFlight, Vec::new());
         assert_eq!(gauge(), 0);
+    }
+
+    #[tokio::test]
+    async fn tracks_unpriced_tokens() {
+        let provider = provider(Mocks::default());
+        let tokens = HashSet::from([Pubkey::new_unique(), Pubkey::new_unique()]);
+        provider.track_unpriced_tokens(tokens.clone());
+        assert_eq!(metrics().unpriced_tokens.get(), 2);
+        assert_eq!(*provider.unpriced_tokens.lock().unwrap(), tokens);
+        provider.track_unpriced_tokens(HashSet::new());
+        assert_eq!(metrics().unpriced_tokens.get(), 0);
     }
 
     #[test]
