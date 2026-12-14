@@ -143,6 +143,7 @@ mod tests {
     use {
         super::*,
         chain_types::solana::{AppData, IntentHash, NATIVE_SOL},
+        proptest::prelude::*,
     };
 
     const WSOL: Pubkey = Pubkey([0xff; 32]);
@@ -208,6 +209,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
+            protocol_app_data: Default::default(),
             penalty_cap: None,
         }
     }
@@ -355,6 +357,62 @@ mod tests {
         );
     }
 
+    /// Edge values and every magnitude between them. Uniform `u64`s would
+    /// overflow nearly every volume and saturate nearly every bound, leaving
+    /// the factor untested.
+    fn magnitudes() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            1 => Just(0),
+            1 => Just(1),
+            1 => Just(u64::MAX),
+            // Picks the bit width first, to even out the distribution: small
+            // values come up as often as large ones.
+            7 => (0..u64::BITS).prop_flat_map(|shift| 0..=(u64::MAX >> shift)),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn cap_is_the_smaller_of_the_bound_and_the_factored_volume(
+            amount in magnitudes(),
+            price in magnitudes(),
+            sell_side in proptest::bool::ANY,
+            // Scaled by 10^6: a [`PenaltyFactor`] must be a multiple of it.
+            factor in prop_oneof![Just(0), Just(999_999), 0..1_000_000u64],
+            // An `f64` holds whole atoms exactly only up to 2^53.
+            absolute_cap_atoms in magnitudes().prop_map(|atoms| atoms >> 11),
+            usd_price in magnitudes(),
+        ) {
+            // Zero decimals make the USD bound the generated atoms.
+            let calculator = PenaltyCapCalculator::new(
+                &config::PenaltyCap {
+                    default_factor: (factor as f64 / 1_000_000.).try_into().unwrap(),
+                    absolute_cap_usd: absolute_cap_atoms as f64,
+                    ..config()
+                },
+                WSOL,
+                0,
+                usd_price,
+            );
+            let (kind, sell, buy) = if sell_side {
+                (OrderKind::Sell, (BONK, amount), (USDC, 1))
+            } else {
+                (OrderKind::Buy, (USDC, 1), (BONK, amount))
+            };
+            let cap = calculator.calculate(&order(kind, sell, buy), &bonk_at(price));
+            let bound = calculator.absolute_cap();
+
+            // The volume the cap is a fraction of, computed exactly rather
+            // than with the implementation's arithmetic.
+            let volume = u128::from(amount) * u128::from(price)
+                / u128::from(Solana::NATIVE_PRICE_DENOMINATOR);
+            let factored = u64::try_from(volume)
+                .map(|volume| u128::from(volume) * u128::from(factor) / 1_000_000)
+                .unwrap_or(u128::from(bound));
+            prop_assert_eq!(u128::from(cap), factored.min(u128::from(bound)));
+        }
+    }
+
     #[test]
     fn overflowing_volume_falls_back_to_the_absolute_cap() {
         // The zero factor tells the bound apart from a factor applied to a
@@ -366,6 +424,28 @@ mod tests {
         assert_eq!(
             calculator.calculate(&bonk_sell(u64::MAX), &bonk_at(u64::MAX)),
             BOUND
+        );
+        // At par the volume is the amount: the largest one that fits, and
+        // the first that does not.
+        assert_eq!(calculator.calculate(&bonk_sell(u64::MAX), &bonk_at(PAR)), 0);
+        assert_eq!(
+            calculator.calculate(&bonk_sell(u64::MAX), &bonk_at(PAR + 1)),
+            BOUND
+        );
+    }
+
+    #[test]
+    fn absolute_cap_saturates_instead_of_overflowing() {
+        // $2,000 is 2 * 10^9 atoms: twice `u64::MAX` lamports at this price.
+        let calculator = calculator_from(&config::PenaltyCap {
+            absolute_cap_usd: 2_000.,
+            ..config()
+        });
+        calculator.set_usd_price(u64::MAX);
+        assert_eq!(calculator.absolute_cap(), u64::MAX);
+        assert_eq!(
+            calculator.calculate(&bonk_sell(SOL), &bonk_at(PAR)),
+            400_000
         );
     }
 }

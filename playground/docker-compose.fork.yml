@@ -144,6 +144,12 @@ services:
         condition: service_started
       chain:
         condition: service_healthy
+      # The autopilot asks the driver for native prices as soon as it starts.
+      # Five failures in a row are cached for `max-age`, so the solver must be up first.
+      driver:
+        condition: service_healthy
+      baseline:
+        condition: service_healthy
     ports:
       - 9589:9589 # metrics
       - 6670:6669 # tokio console

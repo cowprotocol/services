@@ -158,27 +158,9 @@ paths:
           content:
             application/json:
               schema:
-                oneOf:
-                  - type: object
-                    properties:
-                      order:
-                        $ref: "#/components/schemas/Order"
-                    required:
-                      - order
-                  - type: object
-                    properties:
-                      error:
-                        type: object
-                        properties:
-                          uid:
-                            $ref: "#/components/schemas/UID"
-                          description:
-                            type: string
-                        required:
-                          - uid
-                          - description
-                    required:
-                      - error
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrderByUidResult"
         "400":
           description: Request array size larger than 128 or unable to parse request body as valid JSON.
         "422":
@@ -1499,6 +1481,31 @@ components:
                   type: array
                   items:
                     $ref: "#/components/schemas/InteractionData"
+    OrderByUidResult:
+      description: >
+        One element of the `POST /api/v1/orders/by_uids` response: either the
+        full order, or its UID and a description of what went wrong.
+      oneOf:
+        - type: object
+          properties:
+            order:
+              $ref: "#/components/schemas/Order"
+          required:
+            - order
+        - type: object
+          properties:
+            error:
+              type: object
+              properties:
+                uid:
+                  $ref: "#/components/schemas/UID"
+                description:
+                  type: string
+              required:
+                - uid
+                - description
+          required:
+            - error
     AuctionOrder:
       description: >
         A solvable order included in the current batch auction. Contains the

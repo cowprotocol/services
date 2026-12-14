@@ -89,13 +89,14 @@ impl DbAuctionProvider {
         }
     }
 
-    /// Refreshes the USD bound and returns the reference token once it is
-    /// priced. A failed lookup leaves the bound at its last price.
+    /// Returns the reference token even when the lookup fails so the batch
+    /// can retry it. The bound keeps its last price until a lookup succeeds.
     async fn refresh_usd_price(&self) -> Option<Pubkey> {
         let calculator = self.penalty_caps.as_ref()?;
         let token = Pubkey::new_from_array(calculator.usd_reference_token().0);
-        let price = self.prices.price(token).await.ok()??;
-        calculator.set_usd_price(price);
+        if let Ok(Some(price)) = self.prices.price(token).await {
+            calculator.set_usd_price(price);
+        }
         Some(token)
     }
 
@@ -404,10 +405,8 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
         self.track_filtered_orders(OrderFilterReason::UnsettleableMint, unsettleable);
         self.track_filtered_orders(OrderFilterReason::UnreceivableBuyTokenAccount, unreceivable);
         self.track_filtered_orders(OrderFilterReason::UnfundedSellTokenAccount, unfunded);
-        // Looked up apart from the orders' tokens: the auction lookup fails
-        // as a whole, and an unpriced reference token must not skip the cut.
-        // It also runs before the empty check, so the USD bound and its
-        // staleness metric do not age while the market is idle.
+        // Priced before the empty check, so the USD bound and its staleness
+        // metric stay fresh while no order is open.
         let usd_reference_token = self.refresh_usd_price().await;
         if orders.is_empty() {
             return NextAuction::Empty;
@@ -428,6 +427,15 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
                 return NextAuction::Empty;
             }
         };
+        // The batch can price the reference token after the dedicated lookup
+        // failed. Prefer that price so the bound follows the native prices
+        // stored with the auction.
+        if let Some(calculator) = self.penalty_caps.as_ref() {
+            let token = Pubkey::new_from_array(calculator.usd_reference_token().0);
+            if let Some(&price) = prices.get(&token) {
+                calculator.set_usd_price(price);
+            }
+        }
         let (orders, unpriced) = priced_orders(orders, &prices);
         self.track_filtered_orders(OrderFilterReason::MissingNativePrice, unpriced);
         if orders.is_empty() {
@@ -441,7 +449,7 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
         let orders = orders
             .into_iter()
             .map(|mut order| {
-                order.protocol_fees = self.protocol_fees.apply(&order, cut_time);
+                order.protocol_fees = self.protocol_fees.policies(&order, cut_time);
                 order.penalty_cap = self
                     .penalty_caps
                     .as_ref()
@@ -663,17 +671,25 @@ fn funded_orders(
 
 /// What the account can fund of the order's sell side: the amount both held
 /// and approved to the settlement state PDA, in an initialized, unfrozen
-/// account of either token program holding the order's sell mint. Anything
-/// else funds nothing, the pull at settlement fails.
+/// account. A settlement-owned order sells a buffer the state PDA owns, so the
+/// whole held amount funds it without an approval. Anything else funds nothing,
+/// the pull at settlement fails.
 fn funded_sell_balance(account: &Account, order: &Order, state_pda: &Pubkey) -> u64 {
     if ![spl_token_interface::ID, spl_token_2022_interface::ID].contains(&account.owner) {
         return 0;
     }
     StateWithExtensions::<TokenAccount>::unpack(&account.data).map_or(0, |state| {
+        // `BeginSettle` rejects a sell account the order's owner doesn't own.
         if state.base.state != AccountState::Initialized
             || state.base.mint.to_bytes() != order.sell_token.0
-            || Option::from(state.base.delegate) != Some(*state_pda)
+            || state.base.owner.to_bytes() != order.owner.0
         {
+            return 0;
+        }
+        if state.base.owner == *state_pda {
+            return state.base.amount;
+        }
+        if Option::from(state.base.delegate) != Some(*state_pda) {
             return 0;
         }
         state.base.amount.min(state.base.delegated_amount)
@@ -782,6 +798,7 @@ mod tests {
             sell_balance: None,
             quote: None,
             protocol_fees: Vec::new(),
+            protocol_app_data: Default::default(),
             penalty_cap: None,
         }
     }
@@ -817,9 +834,9 @@ mod tests {
     /// pending sponsored order and for a created one, absent at a custom
     /// receiver for a pending sponsored order, absent at a pending owner's
     /// associated token address, a lamports-only system account at another
-    /// owner's associated token address. The created orders' shared sell
-    /// token account follows, funded, then the sell and buy mints. Only the
-    /// two associated token accounts are the settlement's to create.
+    /// owner's associated token address. The created orders' sell token
+    /// accounts follow, funded, one per owner, then the sell and buy mints.
+    /// Only the two associated token accounts are the settlement's to create.
     /// Pending sponsored orders get the same check as any other.
     #[tokio::test]
     async fn drops_orders_with_unreceivable_buy_accounts() {
@@ -833,6 +850,13 @@ mod tests {
                 null,
                 account_json(&Account::empty(890_880, &solana_system_interface::program::ID)),
                 funded_sell_account(),
+                crate::tests::sell_token_account_json(
+                    [0x23; 32],
+                    [0x33; 32],
+                    1_000,
+                    Some(1_000),
+                    crate::tests::STATE_PDA,
+                ),
                 crate::tests::mint_account_json(6),
                 crate::tests::mint_account_json(6),
             ],
@@ -842,6 +866,7 @@ mod tests {
             associated_token_address(&order([0; 32], true), &spl_token_interface::ID).to_bytes();
         let prefunded = |buy_token_account| Order {
             owner: ChainPubkey([0x23; 32]),
+            sell_token_account: ChainPubkey([0x56; 32]),
             ..order(buy_token_account, true)
         };
         let prefunded_ata =
@@ -1234,6 +1259,7 @@ mod tests {
     /// amount.
     fn funded_sell_account() -> serde_json::Value {
         crate::tests::sell_token_account_json(
+            [0x22; 32],
             [0x33; 32],
             1_000,
             Some(1_000),
@@ -1249,11 +1275,13 @@ mod tests {
     /// 100, the price of one buy atom. The orders share one receivable buy
     /// token account, answered first — the pending sponsored order's is the
     /// same entry — and the sell and buy mints come last. An account
-    /// approving another delegate funds nothing.
+    /// approving another delegate, or owned by someone other than the order's
+    /// owner, funds nothing.
     #[tokio::test]
     async fn drops_created_orders_their_sell_account_cannot_fund() {
         let sell = |amount, approved| {
             crate::tests::sell_token_account_json(
+                [0x22; 32],
                 [0x33; 32],
                 amount,
                 approved,
@@ -1263,13 +1291,26 @@ mod tests {
         let mut token_2022 = sell(1_000, Some(1_000));
         token_2022["owner"] = spl_token_2022_interface::ID.to_string().into();
         let other_mint = crate::tests::sell_token_account_json(
+            [0x22; 32],
             [0x99; 32],
             1_000,
             Some(1_000),
             crate::tests::STATE_PDA,
         );
-        let other_delegate =
-            crate::tests::sell_token_account_json([0x33; 32], 1_000, Some(1_000), [0xBA; 32]);
+        let other_delegate = crate::tests::sell_token_account_json(
+            [0x22; 32],
+            [0x33; 32],
+            1_000,
+            Some(1_000),
+            [0xBA; 32],
+        );
+        let other_owner = crate::tests::sell_token_account_json(
+            [0xBB; 32],
+            [0x33; 32],
+            1_000,
+            Some(1_000),
+            crate::tests::STATE_PDA,
+        );
         let response = serde_json::json!({
             "context": {"slot": 1u64, "apiVersion": "2.0.0"},
             "value": [
@@ -1287,6 +1328,7 @@ mod tests {
                 sell(99, Some(99)),
                 sell(100, Some(100)),
                 other_delegate,
+                other_owner,
                 crate::tests::mint_account_json(6),
                 crate::tests::mint_account_json(6),
             ],
@@ -1327,6 +1369,7 @@ mod tests {
                 ..partial(0x5c)
             },
             selling(0x5d, true),
+            selling(0x5e, true),
         ];
         let CheckedOrders {
             orders: kept,
@@ -1355,10 +1398,61 @@ mod tests {
         assert_eq!(
             unfunded,
             (0x51..=0x56)
-                .chain([0x5b, 0x5d])
+                .chain([0x5b, 0x5d, 0x5e])
                 .map(|byte| IntentHash([byte; 32]))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// A settlement-owned order sells a buffer the state PDA owns, which has
+    /// no delegate: its held amount funds it. The same buffer funds nothing
+    /// for an order of anyone else. The orders share one receivable buy token
+    /// account, answered first, and the sell and buy mints come last.
+    #[tokio::test]
+    async fn funds_settlement_owned_orders_from_the_buffer() {
+        let buffer = |amount| {
+            crate::tests::sell_token_account_json(
+                crate::tests::STATE_PDA,
+                [0x33; 32],
+                amount,
+                None,
+                crate::tests::STATE_PDA,
+            )
+        };
+        let response = serde_json::json!({
+            "context": {"slot": 1u64, "apiVersion": "2.0.0"},
+            "value": [
+                crate::tests::token_account_json([0x44; 32]),
+                buffer(1_000),
+                buffer(999),
+                buffer(1_000),
+                crate::tests::mint_account_json(6),
+                crate::tests::mint_account_json(6),
+            ],
+        });
+        let provider = provider(Mocks::from([(RpcRequest::GetMultipleAccounts, response)]));
+        let selling = |account: u8, owner| Order {
+            uid: IntentHash([account; 32]),
+            owner: ChainPubkey(owner),
+            sell_token_account: ChainPubkey([account; 32]),
+            ..order([0x01; 32], true)
+        };
+        let orders = vec![
+            selling(0x60, crate::tests::STATE_PDA),
+            selling(0x61, crate::tests::STATE_PDA),
+            selling(0x62, [0x22; 32]),
+        ];
+        let CheckedOrders {
+            orders: kept,
+            unfunded,
+            ..
+        } = provider.checked_orders(orders).await;
+        let kept: Vec<(IntentHash, Option<u64>)> = kept
+            .iter()
+            .map(|order| (order.uid, order.sell_balance))
+            .collect();
+        assert_eq!(kept, [(IntentHash([0x60; 32]), Some(1_000))]);
+        assert_eq!(unfunded, [IntentHash([0x61; 32]), IntentHash([0x62; 32])]);
     }
 
     #[tokio::test]

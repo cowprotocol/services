@@ -308,6 +308,29 @@ async fn malformed_quote_body_keeps_the_error_shape() {
     );
 }
 
+/// `by_uids` answers 400 for more than 128 uids and for a uid that is not
+/// 32 bytes of hex. The test server has no database, so the handler must
+/// reject both before it reads one.
+#[tokio::test]
+async fn orders_by_uids_rejects_bad_bodies() {
+    let addr = spawn_server().await;
+    let uid = const_hex::encode_prefixed([0x11; 32]);
+    for (body, error_type) in [
+        (serde_json::json!(vec![uid; 129]), "TooManyOrderUids"),
+        (serde_json::json!(["0x11"]), "InvalidRequestBody"),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/orders/by_uids"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let json: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(json["errorType"], error_type);
+    }
+}
+
 /// A quote body with the given validity fields, otherwise well formed.
 fn quote_body(validity: serde_json::Value) -> serde_json::Value {
     let mut body = serde_json::json!({
@@ -467,8 +490,9 @@ async fn quote_reads_the_wallet_of_a_small_native_buy() {
 }
 
 /// With a volume fee configured, the quote nets its share of the amount the
-/// costs left and reports it under `costs.protocolFee`, in `total` and in
-/// `feeAmount`. A factor that is not yet effective takes nothing.
+/// costs left and reports it under `costs.protocolFee` and in `total`, with
+/// its basis points under `protocolFeeBps`. `feeAmount` stays the execution
+/// cost, as on EVM. A factor that is not yet effective takes nothing.
 #[tokio::test]
 async fn quote_nets_the_volume_fee_once_effective() {
     let driver = spawn_mock_driver(serde_json::json!({
@@ -480,9 +504,9 @@ async fn quote_nets_the_volume_fee_once_effective() {
     .await;
     let later = chrono::Utc::now() + chrono::TimeDelta::hours(1);
     // The costs leave 1_234_567 atoms, ten basis points of which are 1_234.
-    for (effective_from, sell_amount, buy_amount, fee_amount, protocol_fee, total) in [
-        (None, "7772126", "1233333", "2227874", "1234", "2227874"),
-        (Some(later), "7773360", "1234567", "2226640", "0", "2226640"),
+    for (effective_from, buy_amount, protocol_fee, total, bps) in [
+        (None, "1233333", "1234", "2227874", Some("10")),
+        (Some(later), "1234567", "0", "2226640", None),
     ] {
         let api = Api {
             quoter: Quoter::new(
@@ -507,11 +531,12 @@ async fn quote_nets_the_volume_fee_once_effective() {
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let json: serde_json::Value = response.json().await.unwrap();
         let quote = &json["quote"];
-        assert_eq!(quote["sellAmount"], sell_amount);
+        assert_eq!(quote["sellAmount"], "7773360");
         assert_eq!(quote["buyAmount"], buy_amount);
-        assert_eq!(quote["feeAmount"], fee_amount);
+        assert_eq!(quote["feeAmount"], "2226640");
         assert_eq!(quote["costs"]["protocolFee"], protocol_fee);
         assert_eq!(quote["costs"]["total"], total);
+        assert_eq!(json.get("protocolFeeBps").and_then(|bps| bps.as_str()), bps);
     }
 }
 
@@ -1279,12 +1304,11 @@ async fn quote_sells_an_after_fee_amount_as_is() {
     assert_eq!(json["quote"]["buyAmount"], "3461207");
 }
 
-/// With a volume fee, a `sellAmountAfterFee` quote still buys the route's
-/// full amount, so the fee on top is grossed up to the leg that comes down to
-/// that amount once the driver takes its share: ten basis points of 3_464_671
-/// are 3_464, which leave the route's 3_461_207.
+/// With a volume fee, a `sellAmountAfterFee` quote takes it off the route's
+/// buy amount, as on EVM: ten basis points of 3_461_207 are 3_461, which
+/// leave 3_457_746. The fee on top stays the execution cost.
 #[tokio::test]
-async fn quote_grosses_up_the_volume_fee_on_an_after_fee_amount() {
+async fn quote_takes_the_volume_fee_off_an_after_fee_quotes_buy_amount() {
     let driver = spawn_mock_driver(serde_json::json!({
         "sellAmount": "10000000",
         "buyAmount": "3461207",
@@ -1319,10 +1343,11 @@ async fn quote_grosses_up_the_volume_fee_on_an_after_fee_amount() {
     let json: serde_json::Value = response.json().await.unwrap();
     let quote = &json["quote"];
     assert_eq!(quote["sellAmount"], "10000000");
-    assert_eq!(quote["buyAmount"], "3461207");
-    assert_eq!(quote["feeAmount"], "2230104");
-    assert_eq!(quote["costs"]["protocolFee"], "3464");
-    assert_eq!(quote["costs"]["total"], "2230104");
+    assert_eq!(quote["buyAmount"], "3457746");
+    assert_eq!(quote["feeAmount"], "2226640");
+    assert_eq!(quote["costs"]["protocolFee"], "3461");
+    assert_eq!(quote["costs"]["total"], "2230101");
+    assert_eq!(json["protocolFeeBps"], "10");
 }
 
 /// A sell order's fee converts the cut at both native prices: the buy token
@@ -2715,6 +2740,11 @@ async fn create_order_checks_the_app_data() {
         ),
         (None, Some(hash_hex.as_str()), "InvalidRequestBody"),
         (Some("[]"), None, "InvalidAppData"),
+        (
+            Some(r#"{"metadata":{"partnerFee":{"bps":50}}}"#),
+            None,
+            "InvalidAppData",
+        ),
     ] {
         let (status, kind) =
             post_order_body(addr, body(&transaction, app_data, app_data_hash)).await;
@@ -4711,6 +4741,19 @@ async fn solana_db_orders_report_a_dead_creation_as_expired() {
             .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["status"], "expired");
+
+    let addr = spawn_sponsored_server(pool, funder, true).await;
+    let found: Vec<serde_json::Value> = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/orders/by_uids"))
+        .json(&[&uid])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["order"]["status"], "expired");
 }
 
 /// Spawn the API server over `pool`, without sponsoring.
@@ -4752,6 +4795,11 @@ async fn app_data_rejects_invalid_uploads() {
         ("/api/v1/app_data", "not json", "AppDataInvalid"),
         ("/api/v1/app_data", "[]", "AppDataInvalid"),
         ("/api/v1/app_data", oversized.as_str(), "AppDataInvalid"),
+        (
+            "/api/v1/app_data",
+            r#"{"metadata":{"partnerFee":{"bps":50}}}"#,
+            "AppDataInvalid",
+        ),
         (other.as_str(), "{}", "AppDataHashMismatch"),
         ("/api/v1/app_data/0x11", "{}", "InvalidAppDataHash"),
     ] {
@@ -4982,6 +5030,25 @@ async fn quote_decision(pool: &PgPool, uid: [u8; 32]) -> Option<i64> {
         .map(|id: Option<i64>| id.expect("a linked quote keeps its id"))
 }
 
+/// The `orderbook_orders` count of orders created as `kind`, read until it
+/// reaches `expected` or a second passes, since the count lags the stored
+/// decision.
+async fn orders_created(kind: &str, expected: u64) -> Option<u64> {
+    let series = format!(r#"orderbook_orders{{kind="{kind}",operation="created"}}"#);
+    let read = || {
+        observe::metrics::encode(observe::metrics::get_registry())
+            .lines()
+            .find_map(|line| line.strip_prefix(series.as_str())?.trim().parse().ok())
+    };
+    for _ in 0..50 {
+        if read() == Some(expected) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    read()
+}
+
 /// An order created on chain is linked to the best stored quote of its pair,
 /// side and amount, by an orderbook without sponsoring too.
 #[tokio::test]
@@ -5088,6 +5155,7 @@ async fn solana_db_on_chain_order_links_a_fresh_quote() {
     assert_eq!(linked, Some(stored.0));
     assert_eq!(stored.1, "3461207");
     assert_eq!(stored.2, solver.to_bytes().to_vec());
+    assert_eq!(orders_created("market", 1).await, Some(1));
 }
 
 /// An order created on chain that no driver routes is decided without a
@@ -5103,6 +5171,7 @@ async fn solana_db_on_chain_order_without_a_route_is_decided_unquoted() {
     spawn_on_chain_quoting_server(pool.clone(), routeless_quoter().await).await;
 
     assert_eq!(quote_decision(&pool, uid).await, None);
+    assert_eq!(orders_created("limit", 1).await, Some(1));
 }
 
 /// An order created on chain whose quote fails is decided without a quote

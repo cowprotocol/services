@@ -12,6 +12,7 @@ use {
     },
     app_data::Hook,
     contracts::{
+        ERC20,
         ERC20Mintable,
         GPv2AllowListAuthentication::GPv2AllowListAuthentication,
         test::CowProtocolToken,
@@ -190,15 +191,22 @@ pub struct OnchainComponents {
     accounts: AccountGenerator,
 }
 
+/// The price of WETH in the USDC of a local chain.
+pub const USD_PER_WETH: u64 = 2000;
+/// The WETH in the USDC-WETH pool of a local chain.
+pub(super) const USDC_POOL_WETH: u64 = 1000;
+
 impl OnchainComponents {
     pub async fn deploy(web3: Web3) -> Self {
         let contracts = Contracts::deploy(&web3).await;
 
-        Self {
+        let onchain = Self {
             web3,
             contracts,
             accounts: Default::default(),
-        }
+        };
+        onchain.add_usdc_weth_uni_v2_liquidity().await;
+        onchain
     }
 
     pub async fn deployed(web3: Web3) -> Self {
@@ -557,53 +565,84 @@ impl OnchainComponents {
         weth_amount: U256,
     ) -> CowToken {
         let cow = self.deploy_cow_token(cow_supply).await;
+        self.add_weth_uni_v2_liquidity(*cow.address(), cow.holder, cow_amount, weth_amount)
+            .await;
+        cow
+    }
 
+    /// Makes the `token`-WETH Uniswap V2 pool with the liquidity of `holder`,
+    /// who must have `token_amount`.
+    async fn add_weth_uni_v2_liquidity(
+        &self,
+        token: Address,
+        holder: Address,
+        token_amount: U256,
+        weth_amount: U256,
+    ) {
         self.contracts
             .weth
             .deposit()
             .value(weth_amount)
-            .from(cow.holder)
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
 
         self.contracts
             .uniswap_v2_factory
-            .createPair(*cow.address(), *self.contracts.weth.address())
-            .from(cow.holder)
+            .createPair(token, *self.contracts.weth.address())
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
-        cow.approve(*self.contracts.uniswap_v2_router.address(), cow_amount)
-            .from(cow.holder)
+        ERC20::Instance::new(token, self.web3.provider.clone())
+            .approve(*self.contracts.uniswap_v2_router.address(), token_amount)
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
         self.contracts
             .weth
             .approve(*self.contracts.uniswap_v2_router.address(), weth_amount)
-            .from(cow.holder)
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
         self.contracts
             .uniswap_v2_router
             .addLiquidity(
-                *cow.address(),
+                token,
                 *self.contracts.weth.address(),
-                cow_amount,
+                token_amount,
                 weth_amount,
                 U256::ZERO,
                 U256::ZERO,
-                cow.holder,
+                holder,
                 U256::MAX,
             )
-            .from(cow.holder)
+            .from(holder)
             .send_and_watch()
             .await
             .unwrap();
+    }
 
-        cow
+    /// Makes the USDC-WETH pool of a local chain at [`USD_PER_WETH`], which
+    /// gives USDC its native price.
+    async fn add_usdc_weth_uni_v2_liquidity(&self) {
+        // The first account holds the supply, see `Contracts::deploy`.
+        let holder = self
+            .web3
+            .provider
+            .get_accounts()
+            .await
+            .expect("getting accounts failed")[0];
+        self.add_weth_uni_v2_liquidity(
+            self.contracts.usdc,
+            holder,
+            (USDC_POOL_WETH * USD_PER_WETH).eth(),
+            USDC_POOL_WETH.eth(),
+        )
+        .await;
     }
 
     pub async fn send_wei(&self, to: Address, amount: U256) {
