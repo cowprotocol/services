@@ -4,10 +4,12 @@ use {
     crate::infra::api::ValidationParameters,
     configs::{
         database::DatabasePoolConfig,
+        order_quoting::ExternalSolver,
         orderbook::VolumeFeeConfig,
         price_estimation::QuoteVerificationMode,
         shared::LoggingConfig,
     },
+    observe::redact::PartiallyRedactedUrl,
     serde::Deserialize,
     serde_ext::{deserialize_solana_pubkey_b58, deserialize_url_with_trailing_slash},
     solana_sdk::pubkey::Pubkey,
@@ -92,11 +94,14 @@ impl Config {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Quoting {
-    /// Base URLs of the drivers asked to quote orders. A missing trailing
-    /// slash is added: routes resolve relative to these, so without it the
-    /// last path segment would be replaced rather than extended.
-    #[serde(deserialize_with = "deserialize_urls_with_trailing_slash")]
-    pub drivers: Vec<Url>,
+    /// The drivers asked to quote orders. An entry is a `name` and a `url`,
+    /// like the EVM orderbook's `price-estimation-drivers`, and the name
+    /// labels the driver's quotes in logs and metrics. A bare URL is named
+    /// after the last segment of its path. A missing trailing slash is added
+    /// to each URL: routes resolve relative to it, so without it the last
+    /// path segment would be replaced rather than extended.
+    #[serde(deserialize_with = "deserialize_drivers")]
+    pub drivers: Vec<ExternalSolver>,
     /// Base URL of the autopilot, whose native price cache gates quotes: a
     /// pair with a token no estimator prices answers `NoLiquidity`.
     #[serde(deserialize_with = "deserialize_url_with_trailing_slash")]
@@ -267,21 +272,47 @@ fn default_app_data_size_limit() -> usize {
     8192
 }
 
-/// Appends the trailing slash `Url::join` needs to every URL in the list.
-fn deserialize_urls_with_trailing_slash<'de, D>(deserializer: D) -> Result<Vec<Url>, D::Error>
+/// A `[quoting]` driver entry.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DriverEntry {
+    Named(ExternalSolver),
+    Url(Url),
+}
+
+/// Names each bare URL after its path and appends the trailing slash
+/// `Url::join` needs to every URL.
+fn deserialize_drivers<'de, D>(deserializer: D) -> Result<Vec<ExternalSolver>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let urls = Vec::<Url>::deserialize(deserializer)?;
-    Ok(urls
+    let entries = Vec::<DriverEntry>::deserialize(deserializer)?;
+    Ok(entries
         .into_iter()
-        .map(|mut url| {
+        .map(|entry| {
+            let (name, mut url) = match entry {
+                DriverEntry::Named(ExternalSolver { name, url }) => (name, url.0),
+                DriverEntry::Url(url) => (path_name(&url), url),
+            };
             if !url.path().ends_with('/') {
                 url.set_path(&format!("{}/", url.path()));
             }
-            url
+            ExternalSolver {
+                name,
+                url: PartiallyRedactedUrl(url),
+            }
         })
         .collect())
+}
+
+/// The last non-empty segment of a URL's path, or its host for a URL without
+/// a path.
+fn path_name(url: &Url) -> String {
+    url.path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+        .or(url.host_str())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn default_quote_timeout() -> Duration {
@@ -324,7 +355,11 @@ mod tests {
         assert!(config.database.read_url.is_none());
         assert_eq!(config.http.bind_address, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(config.logging.filter, "info,solana_orderbook=debug");
-        assert_eq!(config.quoting.drivers[0].as_str(), "http://localhost:8000/");
+        assert_eq!(config.quoting.drivers[0].name, "baseline");
+        assert_eq!(
+            config.quoting.drivers[0].url.as_str(),
+            "http://localhost:8000/"
+        );
         assert_eq!(config.quoting.autopilot.as_str(), "http://localhost:12088/");
         assert_eq!(config.quoting.timeout, Duration::from_secs(5));
         assert_eq!(config.quoting.min_validity, Duration::from_secs(60));
@@ -386,19 +421,42 @@ mod tests {
         let wrapper: Wrapper = toml::de::from_str(
             r#"
             [quoting]
-            drivers = ["http://driver/baseline"]
+            drivers = [{ name = "rizzolver", url = "http://driver/reqn" }]
             autopilot = "http://autopilot/base"
             "#,
         )
         .unwrap();
+        let driver = &wrapper.quoting.drivers[0];
+        assert_eq!(driver.name, "rizzolver");
+        assert_eq!(driver.url.as_str(), "http://driver/reqn/");
         assert_eq!(
-            wrapper.quoting.drivers[0].as_str(),
-            "http://driver/baseline/"
-        );
-        assert_eq!(
-            wrapper.quoting.drivers[0].join("quote").unwrap().as_str(),
-            "http://driver/baseline/quote"
+            driver.url.join("quote").unwrap().as_str(),
+            "http://driver/reqn/quote"
         );
         assert_eq!(wrapper.quoting.autopilot.as_str(), "http://autopilot/base/");
+    }
+
+    #[test]
+    fn names_bare_driver_urls_by_their_last_path_segment() {
+        let quoting: Quoting = toml::de::from_str(
+            r#"
+            drivers = [
+                "http://driver.svc/jupiter-quote-native",
+                "http://quoter.example:15090/SolverName/",
+                "http://quoter.example:15090",
+            ]
+            autopilot = "http://autopilot"
+            "#,
+        )
+        .unwrap();
+        let names: Vec<_> = quoting
+            .drivers
+            .iter()
+            .map(|driver| driver.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["jupiter-quote-native", "SolverName", "quoter.example"]
+        );
     }
 }
