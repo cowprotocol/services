@@ -173,6 +173,15 @@ impl SolanaRPC {
         }
     }
 
+    /// The host of the client's URL. `None` for a mocked client, whose URL is
+    /// a mock directive.
+    pub fn host(&self) -> Option<String> {
+        Url::parse(&self.inner.url())
+            .ok()?
+            .host_str()
+            .map(str::to_owned)
+    }
+
     /// Fetch accounts by key. Accounts that do not exist are absent from the
     /// map. Duplicate keys are fetched once, and batches above the server's
     /// per-request cap are split into parallel requests.
@@ -787,5 +796,17 @@ mod tests {
             metrics.requests_complete.with_label_values(&labels).get(),
             1
         );
+    }
+
+    #[test]
+    fn the_host_leaves_out_the_rest_of_the_url() {
+        let url = Url::parse("https://node.example:8899/path?api-key=secret").unwrap();
+        let client = SolanaRPC::new_with_timeout_and_commitment(
+            &url,
+            Duration::from_secs(1),
+            CommitmentConfig::confirmed(),
+            "test",
+        );
+        assert_eq!(client.host().as_deref(), Some("node.example"));
     }
 }

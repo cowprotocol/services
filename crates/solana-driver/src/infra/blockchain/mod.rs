@@ -29,6 +29,7 @@ use {
         transaction::{TransactionError, VersionedTransaction},
     },
     std::{collections::HashMap, time::Duration},
+    tracing::Instrument,
 };
 pub use {
     accounts::{AccountsSnapshot, InvalidMintReason, MintInfo, TokenAccountState},
@@ -58,7 +59,10 @@ const RESEND_INTERVAL: Duration = Duration::from_millis(400);
 async fn keep_sending_bundle(endpoint: &SolanaRPC, bundle: &[VersionedTransaction]) -> Error {
     match endpoint.send_bundle(bundle).await {
         Ok(bundle_id) => tracing::debug!(bundle_id, "bundle sent"),
-        Err(err) => return err,
+        Err(err) => {
+            tracing::debug!(?err, "bundle rejected");
+            return err;
+        }
     }
     loop {
         tokio::time::sleep(RESEND_INTERVAL).await;
@@ -282,12 +286,14 @@ impl Solana {
             .and_then(|transaction| transaction.signatures.first().copied())
             .ok_or_else(|| ErrorKind::Custom("bundle ends in no signed transaction".to_owned()))?;
         // Each endpoint gets its own future, so a slow endpoint doesn't delay
-        // the others or the status checks.
-        let sending = futures::future::join_all(
-            self.bundle_endpoints
-                .iter()
-                .map(|endpoint| keep_sending_bundle(endpoint, bundle)),
-        );
+        // the others or the status checks. Its span names the endpoint in the
+        // send logs.
+        let sending = futures::future::join_all(self.bundle_endpoints.iter().map(|endpoint| {
+            keep_sending_bundle(endpoint, bundle).instrument(tracing::info_span!(
+                "bundle_endpoint",
+                host = endpoint.host()
+            ))
+        }));
         let landing = async {
             loop {
                 tokio::time::sleep(RESEND_INTERVAL).await;
