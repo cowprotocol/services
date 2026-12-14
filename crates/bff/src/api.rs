@@ -19,6 +19,8 @@ impl SlippageTolerance {
 pub(crate) struct Api {
     /// `{url}/{chain id}/markets/`.
     markets: Url,
+    /// The HTTP client has no timeout. [`crate::permits::PermitClient`] stops a
+    /// request at `request-timeout`, which starts before the wait for a permit.
     http: reqwest::Client,
 }
 
@@ -32,10 +34,7 @@ impl Api {
             url.set_path(&with_slash);
         }
         Self {
-            http: reqwest::Client::builder()
-                .timeout(config.request_timeout)
-                .build()
-                .expect("reqwest client builder with default TLS settings is infallible"),
+            http: reqwest::Client::new(),
             markets: url
                 .join(&format!("{}/markets/", chain.id()))
                 .expect("base url is valid and the path has only digits and letters"),
