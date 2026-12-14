@@ -253,7 +253,7 @@ impl Quoter {
     /// Ask one driver to quote `order`. An error is the `price_estimates`
     /// result the failure counts as.
     async fn ask(&self, endpoint: &Url, order: &Order) -> Result<ResponseBody, &'static str> {
-        let url = endpoint.join("quote").expect("valid /quote path");
+        let url = quote_url(endpoint);
         let body = RequestBody {
             sell_token: order.sell_token,
             buy_token: order.buy_token,
@@ -288,6 +288,16 @@ impl Quoter {
         }
         Err(result)
     }
+}
+
+/// The driver's `/quote` route, with or without a trailing slash on its URL.
+fn quote_url(driver: &Url) -> Url {
+    let mut url = driver.clone();
+    url.path_segments_mut()
+        .expect("driver URL can be a base")
+        .pop_if_empty()
+        .push("quote");
+    url
 }
 
 /// The `price_estimates` result of a driver's answer that is no quote:
@@ -333,6 +343,20 @@ mod tests {
             signature::Signature,
         },
     };
+
+    #[test]
+    fn quote_route_extends_the_driver_path() {
+        for driver in ["http://driver/reqn", "http://driver/reqn/"] {
+            assert_eq!(
+                quote_url(&driver.parse().unwrap()).as_str(),
+                "http://driver/reqn/quote"
+            );
+        }
+        assert_eq!(
+            quote_url(&"http://driver".parse().unwrap()).as_str(),
+            "http://driver/quote"
+        );
+    }
 
     #[test]
     fn counts_only_quoting_failed_as_no_liquidity() {

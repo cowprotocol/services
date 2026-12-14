@@ -9,7 +9,6 @@ use {
         price_estimation::QuoteVerificationMode,
         shared::LoggingConfig,
     },
-    observe::redact::PartiallyRedactedUrl,
     serde::Deserialize,
     serde_ext::{deserialize_solana_pubkey_b58, deserialize_url_with_trailing_slash},
     solana_sdk::pubkey::Pubkey,
@@ -97,7 +96,6 @@ pub struct Quoting {
     /// The drivers asked to quote orders, as in the EVM orderbook's
     /// `price-estimation-drivers`. The name labels the driver's quotes in logs
     /// and metrics.
-    #[serde(deserialize_with = "deserialize_drivers")]
     pub drivers: Vec<ExternalSolver>,
     /// Base URL of the autopilot, whose native price cache gates quotes: a
     /// pair with a token no estimator prices answers `NoLiquidity`.
@@ -269,49 +267,6 @@ fn default_app_data_size_limit() -> usize {
     8192
 }
 
-/// A named driver, or a bare URL.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum DriverEntry {
-    Named(ExternalSolver),
-    Url(Url),
-}
-
-/// Names each bare URL after its path. Adds a trailing slash to every URL, so
-/// `Url::join` appends a route instead of replacing the last path segment.
-fn deserialize_drivers<'de, D>(deserializer: D) -> Result<Vec<ExternalSolver>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let entries = Vec::<DriverEntry>::deserialize(deserializer)?;
-    Ok(entries
-        .into_iter()
-        .map(|entry| {
-            let (name, mut url) = match entry {
-                DriverEntry::Named(ExternalSolver { name, url }) => (name, url.0),
-                DriverEntry::Url(url) => (path_name(&url), url),
-            };
-            if !url.path().ends_with('/') {
-                url.set_path(&format!("{}/", url.path()));
-            }
-            ExternalSolver {
-                name,
-                url: PartiallyRedactedUrl(url),
-            }
-        })
-        .collect())
-}
-
-/// The last non-empty segment of a URL's path, or its host for a URL without
-/// a path.
-fn path_name(url: &Url) -> String {
-    url.path_segments()
-        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
-        .or(url.host_str())
-        .unwrap_or_default()
-        .to_owned()
-}
-
 fn default_quote_timeout() -> Duration {
     Duration::from_secs(5)
 }
@@ -407,10 +362,10 @@ mod tests {
         assert!(!format!("{config:?}").contains("secret"));
     }
 
-    /// Routes resolve relative to the driver and autopilot URLs, so a base
-    /// URL with a path keeps it instead of having its last segment replaced.
+    /// Routes resolve relative to the autopilot URL, so a base URL with a path
+    /// keeps it instead of having its last segment replaced.
     #[test]
-    fn urls_get_a_trailing_slash() {
+    fn autopilot_url_gets_a_trailing_slash() {
         #[derive(Debug, Deserialize)]
         struct Wrapper {
             quoting: Quoting,
@@ -418,42 +373,11 @@ mod tests {
         let wrapper: Wrapper = toml::de::from_str(
             r#"
             [quoting]
-            drivers = [{ name = "rizzolver", url = "http://driver/reqn" }]
+            drivers = []
             autopilot = "http://autopilot/base"
             "#,
         )
         .unwrap();
-        let driver = &wrapper.quoting.drivers[0];
-        assert_eq!(driver.name, "rizzolver");
-        assert_eq!(driver.url.as_str(), "http://driver/reqn/");
-        assert_eq!(
-            driver.url.join("quote").unwrap().as_str(),
-            "http://driver/reqn/quote"
-        );
         assert_eq!(wrapper.quoting.autopilot.as_str(), "http://autopilot/base/");
-    }
-
-    #[test]
-    fn names_bare_driver_urls_by_their_last_path_segment() {
-        let quoting: Quoting = toml::de::from_str(
-            r#"
-            drivers = [
-                "http://driver.svc/jupiter-quote-native",
-                "http://quoter.example:15090/SolverName/",
-                "http://quoter.example:15090",
-            ]
-            autopilot = "http://autopilot"
-            "#,
-        )
-        .unwrap();
-        let names: Vec<_> = quoting
-            .drivers
-            .iter()
-            .map(|driver| driver.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            ["jupiter-quote-native", "SolverName", "quoter.example"]
-        );
     }
 }
