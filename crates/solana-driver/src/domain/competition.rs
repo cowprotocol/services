@@ -87,7 +87,7 @@ pub(crate) struct Competition {
     /// auction.
     buy_token_accounts: BuyTokenAccountCache,
     priority_fee: PriorityFeePolicy,
-    /// The bundle settings. `None` without bundle endpoints.
+    /// Bundle settings, `None` if bundles are off.
     bundles: Option<Bundles>,
     solutions: Cache<Key, CachedSolution>,
 }
@@ -114,8 +114,8 @@ impl Competition {
         self.solver.name()
     }
 
-    /// What a settlement tips, to one of the bundle endpoints' tip accounts
-    /// picked at random. `None` without bundle endpoints.
+    /// The tip for one settlement, paid to a tip account picked at random.
+    /// `None` if bundles are off.
     fn tip(&self) -> Option<Tip> {
         let bundles = self.bundles.as_ref()?;
         Some(Tip {
@@ -603,7 +603,7 @@ impl Competition {
             .saturating_add(self.tip_lamports())
     }
 
-    /// The lamports a settlement tips, none without bundle endpoints.
+    /// The tip per settlement in lamports, 0 if bundles are off.
     fn tip_lamports(&self) -> u64 {
         self.bundles
             .as_ref()
@@ -613,7 +613,7 @@ impl Competition {
     /// The network fee of settling `solution`, in lamports: the signature fee
     /// plus the priority fee over the accounts its interactions write, at its
     /// compute unit estimate, or else the policy's default, plus the bundle
-    /// tip. The tip is outside the priority fee budget.
+    /// tip. The tip doesn't count against the priority fee budget.
     pub async fn network_fee(&self, solution: &Solution) -> Result<u64, Error> {
         let fees = self.prioritization_fees(solution).await?;
         Ok(self.network_fee_at(&fees, solution)?)
@@ -962,8 +962,9 @@ impl Competition {
                 count("failed");
                 tracing::warn!(?error, "bundle failed, falling back to the RPC endpoint");
             }
-            // Nothing is left of the window, and a send would start all the
-            // same, see `until_slot`.
+            // The landing window ends at the deadline, so the RPC endpoint gets
+            // no time. Return here, since `submit` would still send the
+            // settlement once (see `until_slot`).
             None if landing_slot >= deadline_slot => {
                 count("not_landed");
                 tracing::warn!("bundle did not land by the deadline, it may still land");
@@ -986,8 +987,9 @@ impl Competition {
                 error => error,
             })?;
         let sent = self.submit(settlement, deadline_slot).await;
-        // The bundle can still land meanwhile, and the node then refuses the
-        // settlement as already processed.
+        // The bundle can still land during the fallback. The node then rejects
+        // the settlement as already processed, so read its status before
+        // reporting a failed send.
         if let (Err(Error::FailedToSubmit { .. }), Some(signature)) =
             (&sent, settlement.signatures.first())
             && let Ok(Some(outcome)) = self.blockchain.signature_status(signature).await
@@ -1361,11 +1363,11 @@ struct Metrics {
     /// Settlement attempts by final outcome and solver.
     #[metric(labels("outcome", "solver"))]
     outcomes: prometheus::IntCounterVec,
-    /// Settlements sent as a bundle, by the bundle's outcome and solver:
-    /// `landed`, `reverted` (the settlement landed and failed), `failed` (no
-    /// endpoint took the bundle, or its status could not be read) and
-    /// `not_landed` (not in time). After the last two the RPC endpoint takes
-    /// over.
+    /// Settlements sent as a bundle, by outcome and solver: `landed`,
+    /// `reverted` (landed but failed), `failed` (no endpoint accepted the
+    /// bundle, or a status check failed) and `not_landed` (didn't land in
+    /// time). After `failed`, and after `not_landed` with slots left before the
+    /// deadline, the driver falls back to the RPC endpoint.
     #[metric(labels("outcome", "solver"))]
     bundles: prometheus::IntCounterVec,
     /// Solve-time settlement simulations by outcome and solver.
@@ -1529,8 +1531,9 @@ mod tests {
         }
     }
 
-    /// A bundle endpoint that takes `bundles` bundles and refuses the rest:
-    /// the mock answers an unqueued `sendBundle` with no bundle id.
+    /// A mock bundle endpoint that accepts the first `bundles` sends. It
+    /// rejects the rest, because once its queue is empty the mock answers
+    /// `sendBundle` without a bundle id.
     fn bundle_endpoint(bundles: usize) -> SolanaRPC {
         SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(std::iter::repeat_n(
             (SEND_BUNDLE, json!("bundle id")),
@@ -1538,9 +1541,9 @@ mod tests {
         )))
     }
 
-    /// One answer to a read of the statuses of as many signatures, `null`
-    /// for one the cluster does not know. Unqueued, the mock answers every
-    /// signature as landed and passed.
+    /// A mock answer to a status check, one entry per signature, `null` for a
+    /// signature the cluster doesn't know. Once its queue is empty, the mock
+    /// reports every signature as landed and successful.
     fn statuses(statuses: impl IntoIterator<Item = serde_json::Value>) -> serde_json::Value {
         json!({
             "context": { "slot": 1 },
@@ -1558,8 +1561,8 @@ mod tests {
         })
     }
 
-    /// The answer of a node that takes the transaction. Unqueued, the mock
-    /// takes every transaction.
+    /// A mock node answer that accepts `transaction`. Once its queue is empty,
+    /// the mock accepts every transaction.
     fn taken(transaction: &VersionedTransaction) -> (RpcRequest, serde_json::Value) {
         (
             RpcRequest::SendTransaction,
@@ -1567,13 +1570,13 @@ mod tests {
         )
     }
 
-    /// The answer of a node that refuses a transaction: the client rejects a
-    /// signature other than the transaction's own.
+    /// A mock node answer that rejects a transaction. It returns another
+    /// transaction's signature, which the client treats as a failed send.
     fn refused() -> (RpcRequest, serde_json::Value) {
         taken(&signed(0xff))
     }
 
-    /// A competition on a node answering from `rpc`, whose settlements go out
+    /// A competition whose node answers from `rpc` and that sends settlements
     /// as bundles to `endpoints`.
     async fn competition(rpc: MocksMap, endpoints: Vec<SolanaRPC>) -> Competition {
         let keypair = solana_testlib::temp_keypair();
@@ -1609,9 +1612,9 @@ mod tests {
         )
     }
 
-    /// The bundle lands at the first status check, and the settlement's
-    /// outcome there is final. The node would refuse the settlement, and its
-    /// refusal is still queued afterwards.
+    /// The bundle lands at the first status check, and that result is final,
+    /// whether the settlement passed or failed. Nothing goes through the node:
+    /// the rejection queued on it is still there afterwards.
     #[tokio::test(start_paused = true)]
     async fn a_landed_bundle_stays_off_the_rpc_endpoint() {
         let settlement = signed(1);
@@ -1641,9 +1644,10 @@ mod tests {
         ));
     }
 
-    /// No endpoint takes the bundle, so the settlement goes through the node
-    /// without waiting for the landing slot and lands at the first status
-    /// check. Its send took the answer queued ahead of the refusal.
+    /// No endpoint accepts the bundle, so the settlement goes through the node
+    /// right away, without waiting for the landing slot, and lands at the first
+    /// status check. The node gets exactly one send: its second queued answer,
+    /// a rejection, is still there afterwards.
     #[tokio::test(start_paused = true)]
     async fn a_refused_bundle_goes_through_the_rpc_endpoint_at_once() {
         let settlement = signed(1);
@@ -1671,9 +1675,10 @@ mod tests {
     }
 
     /// The node reaches the landing slot at its sixth slot read, 500ms in,
-    /// after the bundle's one status check found nothing. The settlement then
-    /// goes through the node and lands at the next status check, 400ms
-    /// later. Its send took the answer queued ahead of the refusal.
+    /// after the bundle's only status check (at 400ms) found nothing. So the
+    /// settlement goes through the node and lands at the next status check,
+    /// 400ms later. The node gets exactly one send: its second queued answer, a
+    /// rejection, is still there afterwards.
     #[tokio::test(start_paused = true)]
     async fn a_bundle_that_does_not_land_in_time_goes_through_the_rpc_endpoint() {
         let settlement = signed(1);
@@ -1702,10 +1707,11 @@ mod tests {
         );
     }
 
-    /// The landing slot is the deadline and the node is at it, so the
-    /// settlement stays off the node, whose answer would be its outcome.
+    /// The landing slot is also the deadline, and the node is already there. So
+    /// the driver answers `DeadlineExceeded` without sending the settlement
+    /// through the node.
     #[tokio::test(start_paused = true)]
-    async fn a_bundle_that_runs_out_the_window_gives_way_to_nothing() {
+    async fn a_bundle_that_reaches_the_deadline_does_not_fall_back() {
         let settlement = signed(1);
         let rpc = MocksMap::from_iter([(RpcRequest::GetSlot, json!(8)), refused()]);
         assert!(matches!(
@@ -1717,11 +1723,12 @@ mod tests {
         ));
     }
 
-    /// The node is at the landing slot and refuses the settlement, as it
-    /// does one the bundle landed meanwhile. The settlement's status then
-    /// decides, and without one its fate stays open.
+    /// The node is at the landing slot and rejects the settlement, as it would
+    /// if the bundle had landed in the meantime. The driver then reads the
+    /// settlement's status: landed is success, landed with an error is a
+    /// revert, and no status is `FailedToSubmit`.
     #[tokio::test(start_paused = true)]
-    async fn a_settlement_the_rpc_endpoint_refuses_takes_the_outcome_of_its_bundle() {
+    async fn a_fallback_the_node_rejects_reads_the_settlement_status() {
         let settlement = signed(1);
         let submit = async |status: serde_json::Value| {
             let rpc = MocksMap::from_iter([

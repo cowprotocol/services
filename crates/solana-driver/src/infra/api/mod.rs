@@ -36,8 +36,8 @@ pub struct Api {
     pub solvers: Vec<Solver>,
     /// The priority fee policy for transactions.
     pub priority_fee: domain::priority_fee::PriorityFeePolicy,
-    /// The bundle settings, `None` without bundle endpoints. The endpoints
-    /// themselves are the blockchain adapter's.
+    /// Bundle settings, `None` if bundles are off. The blockchain adapter holds
+    /// the endpoints.
     pub bundles: Option<Bundles>,
 }
 
