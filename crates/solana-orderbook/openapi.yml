@@ -54,6 +54,39 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/orders/by_uids:
+    post:
+      operationId: getOrders
+      description: |
+        The orders with the given uids, each with its fill state, in no
+        particular order. Uids with no order are left out.
+      requestBody:
+        description: Up to 128 order uids.
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: "#/components/schemas/OrderUid"
+      responses:
+        "200":
+          description: One element per order found.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrderByUidResult"
+        "400":
+          description: |
+            The body is not an array of 32-byte hex uids
+            (`InvalidRequestBody`), or it names more than 128 uids
+            (`TooManyOrderUids`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/v1/orders/{uid}:
     get:
       operationId: getOrder
@@ -811,6 +844,14 @@ components:
             signature is needed.
           type: integer
           format: int64
+    OrderByUidResult:
+      description: One element of the `POST /api/v1/orders/by_uids` response.
+      type: object
+      required:
+        - order
+      properties:
+        order:
+          $ref: "#/components/schemas/Order"
     CompetitionOrderStatus:
       description: |
         Auction progress of an order. `solved`, `executing`, and `traded`
