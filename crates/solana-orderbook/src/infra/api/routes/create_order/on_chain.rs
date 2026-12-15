@@ -12,6 +12,7 @@ use {
     std::time::Duration,
     tokio::time::MissedTickBehavior,
     tokio_util::sync::CancellationToken,
+    tracing::Instrument,
 };
 
 /// How many orders are quoted at once, the number the EVM autopilot quotes
@@ -103,7 +104,13 @@ pub async fn quote_on_chain_orders(
                     let state = state.clone();
                     // A task of its own, so the decision goes on while this
                     // loop reads the next waiting orders.
-                    let decision = tokio::spawn(async move { decide(&state, pending).await });
+                    // Its own request id, so the quote events of one order
+                    // can be matched.
+                    let span = observe::tracing::distributed::request_id::info_span(
+                        observe::tracing::distributed::request_id::generate(),
+                    );
+                    let decision =
+                        tokio::spawn(async move { decide(&state, pending).await }.instrument(span));
                     quoting.push(async move {
                         if let Err(err) = decision.await {
                             tracing::error!(
