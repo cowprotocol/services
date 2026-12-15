@@ -19,8 +19,13 @@ impl Node {
             .map(String::from)
             .collect::<Vec<_>>();
 
-        if let Some(block_number) = block_number {
-            args.extend(["--fork-block-number".to_string(), block_number.to_string()]);
+        match block_number {
+            Some(block_number) => {
+                args.extend(["--fork-block-number".to_string(), block_number.to_string()])
+            }
+            // The latest block changes between runs, so its cache would never
+            // be read.
+            None => args.push("--no-storage-caching".to_string()),
         }
 
         Self::spawn_process(args).await
