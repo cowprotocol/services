@@ -513,6 +513,8 @@ components:
             Sponsored order creations the settlement depends on, already signed
             by their owners and countersigned by the funder. The driver lands
             them before the settlement, which reads the order PDAs they create.
+            It either sends them first or puts them ahead of the settlement in
+            one bundle.
           type: array
           items:
             $ref: "#/components/schemas/Transaction"

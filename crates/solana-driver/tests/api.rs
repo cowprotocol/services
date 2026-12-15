@@ -1819,12 +1819,12 @@ async fn quote_prices_the_bundle_tip_its_settlement_pays() {
     assert_tips(&wincode::deserialize(&bytes).unwrap(), account, 1_000);
 }
 
-/// With bundles on, the settlement goes to the bundle endpoint with the API key
-/// and pays the tip, after its creation landed through the node. The node
-/// rejects the settlement, so the signature the driver returns can only come
-/// from the bundle.
+/// With bundles on, the creation the cluster doesn't know and the settlement go
+/// to the bundle endpoint as one bundle, with the API key, and the settlement
+/// pays the tip. The node rejects every send, so the signature the driver
+/// returns can only come from the bundle.
 #[tokio::test]
-async fn settle_sends_the_tipping_settlement_as_a_bundle() {
+async fn settle_sends_the_creation_and_the_tipping_settlement_as_one_bundle() {
     let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;
     let (solver, account) = solver_with_keypair(engine).await;
     let (endpoint, requests) = spawn_bundle_endpoint().await;
@@ -1846,11 +1846,12 @@ async fn settle_sends_the_tipping_settlement_as_a_bundle() {
         "value": { "transactionResults": [passed, passed] },
     });
     let mocks = MocksMap::from_iter([
+        // One for `/solve` and one for `/settle`.
+        (SIMULATE_BUNDLE, simulation.clone()),
         (SIMULATE_BUNDLE, simulation),
-        // The node accepts the creation and rejects the settlement.
         (
-            RpcRequest::SendTransaction,
-            serde_json::json!(creation.signatures[0].to_string()),
+            RpcRequest::GetSignatureStatuses,
+            serde_json::json!({ "context": { "slot": 1 }, "value": [null] }),
         ),
         (
             RpcRequest::SendTransaction,
@@ -1904,9 +1905,10 @@ async fn settle_sends_the_tipping_settlement_as_a_bundle() {
             wincode::deserialize(&bytes).unwrap()
         })
         .collect();
-    let [settlement] = &bundle[..] else {
-        panic!("expected the settlement alone");
+    let [bundled_creation, settlement] = &bundle[..] else {
+        panic!("expected the creation and the settlement");
     };
+    assert_eq!(bundled_creation, &creation);
     assert_tips(settlement, account, 1_000);
     assert_eq!(json["txSignature"], settlement.signatures[0].to_string());
 }
