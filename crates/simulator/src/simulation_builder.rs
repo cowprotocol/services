@@ -1,8 +1,10 @@
 use {
     crate::{encoding::WrapperCall, report, tenderly},
+    alloy_eips::BlockId,
     alloy_primitives::{Address, B256, Bytes, U256, address, b256, keccak256},
     alloy_provider::{DynProvider, Provider, ext::DebugApi},
     alloy_rpc_types::{
+        AccessListResult,
         TransactionRequest,
         state::{AccountOverride, StateOverride},
         trace::geth::{CallConfig, GethDebugTracingCallOptions, GethDebugTracingOptions},
@@ -135,6 +137,7 @@ impl SettlementSimulator {
             account_override_requests: vec![],
             provide_buy_tokens: false,
             presign_orders: false,
+            full_access_list: false,
             block: Block::Latest,
         }
     }
@@ -167,6 +170,7 @@ pub struct SimulationBuilder {
     pub(crate) account_override_requests: Vec<AccountOverrideRequest>,
     pub(crate) provide_buy_tokens: bool,
     pub(crate) presign_orders: bool,
+    pub(crate) full_access_list: bool,
     pub(crate) block: Block,
 }
 
@@ -304,6 +308,18 @@ impl SimulationBuilder {
     /// you don't control.
     pub fn presign_orders(mut self) -> Self {
         self.presign_orders = true;
+        self
+    }
+
+    /// Simulates with an access list covering everything the settlement
+    /// touches. They move the cost of cold state accesses out of the runtime
+    /// cost into the transaction's upfront cost. Needed to not exceed
+    /// solidity's gas stiped on ETH transfers to smart contracts or tightly
+    /// budgeted hook gas limits.
+    /// Computing it needs at least one more simulation via
+    /// `eth_createAccessList`.
+    pub fn with_full_access_list(mut self) -> Self {
+        self.full_access_list = true;
         self
     }
 
@@ -454,8 +470,10 @@ pub struct EthCallInputs {
     pub to: Address,
     pub calldata: Bytes,
     pub state_overrides: StateOverride,
-    /// Lets smart contract wallets receive native ETH payouts within the
-    /// 2300 gas stipend, like the access lists the driver submits with.
+    /// Covers the entire settlement with
+    /// [`SimulationBuilder::with_full_access_list`]. Otherwise it only lets
+    /// smart contract wallets receive native ETH payouts within the 2300 gas
+    /// stipend, like the access lists the driver submits with.
     pub access_list: eth_domain_types::AccessList,
     pub simulator: SettlementSimulator,
     pub block: u64,
@@ -476,6 +494,52 @@ impl EthCallInputs {
 
     fn optional_access_list(&self) -> Option<eth_domain_types::AccessList> {
         (!self.access_list.is_empty()).then(|| self.access_list.clone())
+    }
+
+    /// Extends the access list with everything the simulated settlement
+    /// touches.
+    pub(crate) async fn add_settlement_access_list(&mut self) {
+        // Geth calls itself repeatedly with the access list found so far until
+        // the list stops growing, so a single call returns the complete list.
+        // Other nodes (e.g. reth, anvil) only trace the call once, so a hook
+        // that runs out of gas without the access list stops the trace early.
+        // Warming up what it touched so far lets the next call get further.
+        const MAX_ROUNDS: usize = 5;
+
+        for _ in 0..MAX_ROUNDS {
+            let result: AccessListResult = match self
+                .simulator
+                .0
+                .provider
+                .client()
+                // `Provider::create_access_list()` doesn't support state overrides.
+                .request(
+                    "eth_createAccessList",
+                    (
+                        self.as_transaction_request(),
+                        BlockId::number(self.block),
+                        self.state_overrides.clone(),
+                    ),
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    // Without the access list the simulation can reject orders
+                    // that settle fine on-chain.
+                    tracing::warn!(?err, "failed to compute settlement access list");
+                    return;
+                }
+            };
+            let extended = self.access_list.clone().merge(result.access_list.into());
+            let grew = extended != self.access_list;
+            self.access_list = extended;
+            // The settlement might revert regardless of the access list.
+            if result.error.is_none() || !grew {
+                return;
+            }
+        }
+        tracing::warn!("settlement access list might be incomplete after {MAX_ROUNDS} rounds");
     }
 
     /// Runs the generated simulation using an `eth_call` and returns the

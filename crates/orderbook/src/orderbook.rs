@@ -666,6 +666,7 @@ impl Orderbook {
             )
             .provide_sufficient_buy_tokens()
             .from_solver(simulation_builder::Solver::Fake(None))
+            .with_full_access_list()
             .build()
             .await
             .context("failed to finalize simulation")
@@ -731,6 +732,7 @@ impl Orderbook {
             )
             .provide_sufficient_buy_tokens()
             .from_solver(simulation_builder::Solver::Fake(None))
+            .with_full_access_list()
             .build()
             .await
             .context("failed to finalize simulation")

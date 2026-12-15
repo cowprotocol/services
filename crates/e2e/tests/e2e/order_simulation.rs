@@ -2,7 +2,13 @@ use {
     alloy::{
         primitives::{Address, ruint::aliases::U256},
         providers::Provider,
+        rpc::types::{
+            AccessList,
+            TransactionRequest,
+            state::{AccountOverride, StateOverride},
+        },
     },
+    app_data::Hook,
     configs::test_util::TestDefault,
     e2e::setup::{
         API_HOST,
@@ -28,6 +34,7 @@ use {
     number::units::EthUnit,
     orderbook::dto::OrderSimulationResult,
     reqwest::StatusCode,
+    serde_json::json,
     simulator::tenderly::dto::SimulationType,
 };
 
@@ -51,31 +58,51 @@ async fn local_node_order_simulation_partial_fill() {
 
 #[tokio::test]
 #[ignore]
-async fn local_node_custom_order_simulation_buy_eth_for_safe() {
-    run_test(custom_order_simulation_buy_eth_for_safe).await;
+async fn local_node_custom_order_simulation_needs_access_list() {
+    run_test(custom_order_simulation_needs_access_list).await;
 }
 
-/// The settlement contract pays out native ETH with Solidity's `transfer`,
-/// whose 2300 gas stipend only suffices for a Safe receiver if the
-/// transaction's access list covers what the Safe's `receive` touches.
-async fn custom_order_simulation_buy_eth_for_safe(web3: Web3) {
+/// Settlements can be submitted with access lists, which pay for cold state
+/// accesses upfront. This order only settles with such an access list:
+/// - its pre-hook (a Safe transaction approving the vault relayer) only fits
+///   its gas limit with it
+/// - the settlement pays out native ETH with Solidity's `transfer`, whose 2300
+///   gas stipend only suffices for a Safe receiver if the access list covers
+///   what the Safe's `receive` touches
+///
+/// The settlement only reaches the payout once the approval works, so nodes
+/// that trace `eth_createAccessList` calls only once (like anvil) need
+/// several calls to find the complete access list.
+async fn custom_order_simulation_needs_access_list(web3: Web3) {
+    // The hook needs ~52.5k gas with the access list and ~69.6k without it.
+    const HOOK_GAS_LIMIT: u64 = 61_000;
+
     let mut onchain = OnchainComponents::deploy(web3.clone()).await;
 
     let [solver] = onchain.make_solvers(10u64.eth()).await;
     let [trader] = onchain.make_accounts(1u64.eth()).await;
-    let safe = Safe::deploy(trader.clone(), web3.provider.clone()).await;
+    let owner = Safe::deploy(trader.clone(), web3.provider.clone()).await;
+    let receiver = Safe::deploy(trader.clone(), web3.provider.clone()).await;
     let [token] = onchain
         .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
         .await;
 
     let sell_amount = 1u64.eth();
-    token.mint(trader.address(), sell_amount).await;
-    token
-        .approve(onchain.contracts().allowance, sell_amount)
-        .from(trader.address())
-        .send_and_watch()
-        .await
-        .unwrap();
+    token.mint(owner.address(), sell_amount).await;
+    let approval = owner.sign_transaction(
+        *token.address(),
+        token
+            .approve(onchain.contracts().allowance, sell_amount)
+            .calldata()
+            .to_vec(),
+        owner.nonce().await,
+    );
+    let pre_hook = Hook {
+        target: owner.address(),
+        call_data: approval.calldata().to_vec(),
+        gas_limit: HOOK_GAS_LIMIT,
+    };
+    let app_data = json!({ "metadata": { "hooks": { "pre": [pre_hook] } } }).to_string();
 
     let services = Services::new(&onchain).await;
     services
@@ -86,41 +113,36 @@ async fn custom_order_simulation_buy_eth_for_safe(web3: Web3) {
         )
         .await;
 
-    let app_data = "{}";
-    let signed = OrderCreation {
+    let mut order = OrderCreation {
         sell_token: *token.address(),
         buy_token: BUY_ETH_ADDRESS,
         sell_amount,
         buy_amount: 1u64.eth(),
         kind: OrderKind::Sell,
-        receiver: safe.address().into(),
+        receiver: receiver.address().into(),
         valid_to: model::time::now_in_epoch_seconds() + 100,
         app_data: OrderCreationAppData::Full {
-            full: app_data.to_string(),
+            full: app_data.clone(),
         },
         ..Default::default()
-    }
-    .sign(
-        EcdsaSigningScheme::Eip712,
-        &onchain.contracts().domain_separator,
-        &trader.signer,
-    );
+    };
+    owner.sign_order(&mut order, &onchain);
     let request = orderbook::dto::OrderSimulationRequest {
-        sell_token: signed.sell_token,
-        buy_token: signed.buy_token,
-        sell_amount: signed.sell_amount.try_into().unwrap(),
-        buy_amount: signed.buy_amount,
-        kind: signed.kind,
-        owner: trader.address(),
-        receiver: signed.receiver,
-        sell_token_balance: signed.sell_token_balance,
-        buy_token_balance: signed.buy_token_balance,
-        app_data: app_data.to_string(),
+        sell_token: order.sell_token,
+        buy_token: order.buy_token,
+        sell_amount: order.sell_amount.try_into().unwrap(),
+        buy_amount: order.buy_amount,
+        kind: order.kind,
+        owner: owner.address(),
+        receiver: order.receiver,
+        sell_token_balance: order.sell_token_balance,
+        buy_token_balance: order.buy_token_balance,
+        app_data,
         block_number: None,
-        signature: signed.signature,
-        fee_amount: signed.fee_amount,
-        valid_to: signed.valid_to,
-        partially_fillable: signed.partially_fillable,
+        signature: order.signature,
+        fee_amount: order.fee_amount,
+        valid_to: order.valid_to,
+        partially_fillable: order.partially_fillable,
     };
 
     let response = services
@@ -133,7 +155,43 @@ async fn custom_order_simulation_buy_eth_for_safe(web3: Web3) {
     assert_eq!(response.status(), StatusCode::OK);
     let result = response.json::<OrderSimulationResult>().await.unwrap();
     assert!(result.error.is_none(), "{:?}", result.error);
-    assert!(result.tenderly_request.access_list.is_some());
+
+    // Replaying the simulation without its access list shows that the order
+    // needs it.
+    let simulation = result.tenderly_request;
+    let state_overrides: StateOverride = simulation
+        .state_objects
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(account, state)| {
+            let account_override = AccountOverride {
+                balance: state.balance,
+                code: state.code,
+                state_diff: state.storage,
+                ..Default::default()
+            };
+            (account, account_override)
+        })
+        .collect();
+    let tx = TransactionRequest::default()
+        .from(simulation.from)
+        .to(simulation.to)
+        .input(simulation.input.into())
+        .gas_limit(simulation.gas.unwrap());
+    // The tenderly request simulates at the start of the next block.
+    let block = simulation.block_number.unwrap() - 1;
+    let replay = |tx: TransactionRequest| {
+        web3.provider
+            .call(tx)
+            .overrides(state_overrides.clone())
+            .block(block.into())
+    };
+    let access_list: AccessList = simulation
+        .access_list
+        .expect("simulation has an access list")
+        .into();
+    replay(tx.clone().access_list(access_list)).await.unwrap();
+    replay(tx).await.unwrap_err();
 }
 
 async fn custom_order_simulation(web3: Web3) {

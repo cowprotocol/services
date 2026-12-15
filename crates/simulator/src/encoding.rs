@@ -523,6 +523,7 @@ pub(crate) async fn finish_simulation_builder(
         }
     }
 
+    let full_access_list = builder.full_access_list;
     let ((state_overrides, state_override_errors), access_list) = futures::join!(
         build_final_state_overrides(
             builder.account_override_requests,
@@ -530,10 +531,16 @@ pub(crate) async fn finish_simulation_builder(
             builder.simulator.0.authenticator,
             *builder.simulator.0.settlement.address(),
         ),
-        eth_payout_access_list(&builder.orders, &builder.simulator, block),
+        async {
+            match full_access_list {
+                // The full access list covers ETH payouts as well.
+                true => AccessList::default(),
+                false => eth_payout_access_list(&builder.orders, &builder.simulator, block).await,
+            }
+        },
     );
 
-    Ok(EthCallInputs {
+    let mut inputs = EthCallInputs {
         from,
         to,
         calldata,
@@ -542,7 +549,11 @@ pub(crate) async fn finish_simulation_builder(
         block,
         simulator: builder.simulator,
         failed_state_overrides: state_override_errors,
-    })
+    };
+    if full_access_list {
+        inputs.add_settlement_access_list().await;
+    }
+    Ok(inputs)
 }
 
 /// The settlement contract pays out native ETH with Solidity's `transfer`,
