@@ -1,5 +1,6 @@
 use {
     crate::simulation_builder::{
+        AccessLists,
         AccountOverrideRequest,
         Block,
         BuildError,
@@ -523,35 +524,43 @@ pub(crate) async fn finish_simulation_builder(
         }
     }
 
-    let full_access_list = builder.full_access_list;
-    let ((state_overrides, state_override_errors), access_list) = futures::join!(
-        build_final_state_overrides(
-            builder.account_override_requests,
-            builder.simulator.0.state_overrides.as_ref(),
-            builder.simulator.0.authenticator,
-            *builder.simulator.0.settlement.address(),
-        ),
-        async {
-            match full_access_list {
-                // The full access list covers ETH payouts as well.
-                true => AccessList::default(),
-                false => eth_payout_access_list(&builder.orders, &builder.simulator, block).await,
-            }
-        },
-    );
+    let (state_overrides, state_override_errors) = build_final_state_overrides(
+        builder.account_override_requests,
+        builder.simulator.0.state_overrides.as_ref(),
+        builder.simulator.0.authenticator,
+        *builder.simulator.0.settlement.address(),
+    )
+    .await;
 
     let mut inputs = EthCallInputs {
         from,
         to,
         calldata,
         state_overrides,
-        access_list,
+        access_list: AccessList::default(),
         block,
         simulator: builder.simulator,
         failed_state_overrides: state_override_errors,
     };
-    if full_access_list {
-        inputs.add_full_access_list().await;
+    match builder.access_lists {
+        None => {}
+        Some(AccessLists::EthTransfers) => {
+            inputs.access_list =
+                eth_payout_access_list(&builder.orders, &inputs.simulator, block).await;
+        }
+        Some(AccessLists::Full) => {
+            if let Err(err) = inputs.add_full_access_list().await {
+                tracing::warn!(?err, "failed to compute full access list");
+                // Most likely the node doesn't support state overrides for
+                // `eth_createAccessList` (e.g. Avalanche). Smart contract
+                // wallets still need the ETH payout access lists to receive
+                // native ETH.
+                if inputs.access_list.is_empty() {
+                    inputs.access_list =
+                        eth_payout_access_list(&builder.orders, &inputs.simulator, block).await;
+                }
+            }
+        }
     }
     Ok(inputs)
 }
@@ -595,11 +604,21 @@ async fn eth_transfer_access_list(
     receiver: Address,
     block: u64,
 ) -> anyhow::Result<AccessList> {
-    // A call without value runs the same `receive` logic but doesn't need the
-    // settlement contract to hold ETH at `block`. A `receive` needing more gas
-    // than this couldn't run within the 2300 gas stipend anyway.
+    // Geth based nodes (e.g. Avalanche, Linea, Arbitrum) charge the sender for
+    // gas in `eth_createAccessList`, and the settlement contract doesn't hold
+    // enough native tokens on every chain. Unlike in an `eth_call` we can't
+    // fund it with a state override because Avalanche doesn't support them
+    // here. That's why the call comes from the wrapped native token, which
+    // holds plenty. Caveats of sending from a different address:
+    // - A `receive` depending on the sender can behave differently, e.g. a
+    //   wallet only accepting ETH from the settlement contract reverts and gets
+    //   no access list.
+    // - The sender never ends up in the access list, so a `receive` touching
+    //   the wrapped native token still accesses it cold.
+    // A call without value runs the same `receive` logic. A `receive` needing
+    // more gas than this couldn't run within the 2300 gas stipend anyway.
     let tx = TransactionRequest::default()
-        .from(*simulator.0.settlement.address())
+        .from(simulator.0.native_token)
         .to(receiver)
         .gas_limit(100_000);
     let result = simulator
