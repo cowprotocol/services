@@ -17,7 +17,7 @@ pub use {
     app_data::{get_app_data, put_app_data, put_app_data_by_hash},
     create_order::{create_order, initialize_metrics, quote_on_chain_orders},
     healthz::healthz,
-    order::order,
+    order::{order, orders_by_uids},
     quote::quote,
     ready::ready,
     solver_competition::{
