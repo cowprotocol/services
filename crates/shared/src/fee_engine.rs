@@ -205,6 +205,7 @@ impl FeeEngineVolumeFees {
                 in_market,
                 canonical_batches: self.canonical_batches,
                 native_prices: self.quote_native_prices(quote),
+                volatility_bps: None,
             });
         let matched = evaluation.next();
         evaluation.count_skipped();

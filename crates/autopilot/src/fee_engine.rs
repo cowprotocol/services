@@ -87,6 +87,7 @@ impl FeeEngineFees {
             in_market,
             canonical_batches: self.canonical_batches,
             native_prices,
+            volatility_bps: None,
         })
     }
 
