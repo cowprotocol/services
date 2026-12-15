@@ -24,6 +24,7 @@ account-balances = { workspace = true }
 alloy = { workspace = true, features = ["contract", "provider-debug-api", "provider-trace-api", "rand", "signer-aws"] }
 anyhow = { workspace = true }
 app-data = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 bigdecimal = { workspace = true }
