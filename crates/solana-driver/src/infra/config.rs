@@ -59,6 +59,7 @@ pub async fn load(path: &Path) -> Config {
             "bundles: tip-accounts is empty"
         );
         assert!(bundles.tip_lamports > 0, "bundles: tip-lamports is 0");
+        assert!(bundles.landing_slots > 0, "bundles: landing-slots is 0");
     }
     config
 }
@@ -128,8 +129,10 @@ pub struct Rpc {
     pub request_timeout: Duration,
 }
 
-/// Settings for `sendBundle` endpoints. A bundle's transactions land in order
-/// in one slot, or none of them land.
+/// Bundle submission settings. Each settlement goes to the `sendBundle`
+/// endpoints as a bundle. If no endpoint accepts it, or it doesn't land in
+/// time, the driver sends the same transaction through the RPC endpoint
+/// instead.
 #[serde_as]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -150,6 +153,14 @@ pub struct Bundles {
     /// When the driver handles fees, it cuts the tip from the fills like the
     /// network fee.
     pub tip_lamports: u64,
+    /// How many slots a bundle gets to land before the RPC endpoint takes
+    /// over.
+    #[serde(default = "default_bundle_landing_slots")]
+    pub landing_slots: u64,
+}
+
+const fn default_bundle_landing_slots() -> u64 {
+    8
 }
 
 /// HTTP API server configuration.
@@ -259,6 +270,7 @@ mod tests {
             Some("secret")
         );
         assert_eq!(bundles.tip_accounts, [Pubkey::default()]);
+        assert_eq!(bundles.landing_slots, 8);
         assert!(!format!("{bundles:?}").contains("secret"));
     }
 
