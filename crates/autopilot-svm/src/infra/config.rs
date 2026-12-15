@@ -344,6 +344,10 @@ pub struct Driver {
     pub name: String,
     /// HTTP endpoint of the driver API.
     pub url: url::Url,
+    /// The solver key the driver's solutions have to carry, like the EVM
+    /// autopilot's `address`.
+    #[serde(deserialize_with = "deserialize_solana_pubkey_b58")]
+    pub address: Pubkey,
 }
 
 #[cfg(test)]
@@ -384,6 +388,10 @@ mod tests {
             "So11111111111111111111111111111111111111112"
                 .parse()
                 .unwrap()
+        );
+        assert_eq!(
+            config.drivers[0].address,
+            Pubkey::from_str_const("9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB")
         );
         assert_eq!(config.competition.max_winners.get(), 1);
         assert_eq!(config.competition.solve_deadline, Duration::from_secs(6));
