@@ -923,23 +923,24 @@ impl Competition {
         match sent.map(|sent| sent.map_err(submission_error)) {
             Some(Ok(signature)) => {
                 count("landed");
-                return Ok(signature);
+                Ok(signature)
             }
             Some(Err(reverted @ Error::Reverted { .. })) => {
                 count("reverted");
-                return Err(reverted);
+                Err(reverted)
             }
             Some(Err(error)) => {
                 count("failed");
                 tracing::warn!(?error, "bundle failed, falling back to the RPC endpoint");
+                self.submit_after_bundle(settlement, deadline_slot).await
             }
             // The landing window ends at the deadline, so the RPC endpoint gets
-            // no time. Return here, since `submit` would still send the
+            // no time. Skip the fallback, since `submit` would still send the
             // settlement once (see `until_slot`).
             None if landing_slot >= deadline_slot => {
                 count("not_landed");
                 tracing::warn!("bundle did not land by the deadline, it may still land");
-                return Err(Error::DeadlineExceeded);
+                Err(Error::DeadlineExceeded)
             }
             None => {
                 count("not_landed");
@@ -947,14 +948,23 @@ impl Competition {
                     landing_slot,
                     "bundle did not land in time, falling back to the RPC endpoint"
                 );
+                self.submit_after_bundle(settlement, deadline_slot).await
             }
         }
+    }
+
+    /// Send the settlement through the RPC endpoint after its bundle failed or
+    /// didn't land in time. The bundle can still land during this send. The
+    /// node then rejects the settlement as already processed, so a rejected
+    /// send takes the settlement's on-chain status if it has one.
+    async fn submit_after_bundle(
+        &self,
+        settlement: &VersionedTransaction,
+        deadline_slot: u64,
+    ) -> Result<Signature, Error> {
         let sent = self.submit(settlement, deadline_slot).await;
-        // The bundle can still land during the fallback. The node then rejects
-        // the settlement as already processed, so read its status before
-        // reporting a failed send.
-        if let (Err(Error::FailedToSubmit { .. }), Some(signature)) =
-            (&sent, settlement.signatures.first())
+        if let Err(Error::FailedToSubmit { .. }) = &sent
+            && let Some(signature) = settlement.signatures.first()
             && let Ok(Some(outcome)) = self.blockchain.signature_status(signature).await
         {
             return outcome
@@ -1565,7 +1575,7 @@ mod tests {
     /// The landing slot is also the deadline, and the node is already there. So
     /// the driver answers `DeadlineExceeded` without sending the settlement
     /// through the node.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_bundle_that_reaches_the_deadline_does_not_fall_back() {
         let settlement = signed(1);
         let rpc = MocksMap::from_iter([(RpcRequest::GetSlot, json!(8)), refused()]);
@@ -1582,7 +1592,7 @@ mod tests {
     /// if the bundle had landed in the meantime. The driver then reads the
     /// settlement's status: landed is success, landed with an error is a
     /// revert, and no status is `FailedToSubmit`.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_fallback_the_node_rejects_reads_the_settlement_status() {
         let settlement = signed(1);
         let submit = async |status: serde_json::Value| {
