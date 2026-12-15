@@ -201,7 +201,7 @@ impl Quoter {
         order: &Order,
     ) -> Result<Quote, &'static str> {
         let start = Instant::now();
-        let quoted = self.ask(&driver.url, order).await;
+        let quoted = self.ask(driver, order).await;
         let elapsed = start.elapsed();
         let metrics = metrics();
         metrics
@@ -252,8 +252,12 @@ impl Quoter {
 
     /// Ask one driver to quote `order`. An error is the `price_estimates`
     /// result the failure counts as.
-    async fn ask(&self, endpoint: &Url, order: &Order) -> Result<ResponseBody, &'static str> {
-        let url = quote_url(endpoint);
+    async fn ask(
+        &self,
+        driver: &ExternalSolver,
+        order: &Order,
+    ) -> Result<ResponseBody, &'static str> {
+        let url = quote_url(&driver.url);
         let body = RequestBody {
             sell_token: order.sell_token,
             buy_token: order.buy_token,
@@ -269,8 +273,14 @@ impl Quoter {
             .timeout(self.timeout)
             .send()
             .await
-            .inspect_err(|err| tracing::warn!(%endpoint, ?err, "driver quote request failed"))
-            .map_err(|_| "estimator_internal_error")?;
+            .map_err(|err| {
+                tracing::warn!(
+                    driver = %driver.name,
+                    err = ?err.without_url(),
+                    "driver quote request failed"
+                );
+                "estimator_internal_error"
+            })?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         // A driver may answer its error under a success status, so the body
@@ -282,9 +292,9 @@ impl Quoter {
         }
         let result = failure(status, &body);
         if result == NO_LIQUIDITY {
-            tracing::debug!(%endpoint, body, "driver found no quote");
+            tracing::debug!(driver = %driver.name, body, "driver found no quote");
         } else {
-            tracing::warn!(%endpoint, %status, body, "driver quote failed");
+            tracing::warn!(driver = %driver.name, %status, body, "driver quote failed");
         }
         Err(result)
     }
