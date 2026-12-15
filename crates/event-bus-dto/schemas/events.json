@@ -420,7 +420,7 @@
     "title": "Envelope",
     "type": "object"
   },
-  "simulation": {
+  "solanaSimulation": {
     "$defs": {
       "OrderKind": {
         "enum": [
@@ -455,9 +455,26 @@
         ],
         "type": "object"
       },
-      "SimulationEvent": {
-        "description": "A simulation of a solver's settlement, with what is needed to replay it.\nOnly on Solana. The envelope's `requestId` and `estimator` link a quote's\nsimulation to its [`crate::PriceEstimateEvent`].",
+      "SimulationKind": {
+        "description": "What was simulated.",
+        "enum": [
+          "quote",
+          "bid"
+        ],
+        "type": "string"
+      },
+      "SolanaSimulationEvent": {
+        "description": "A simulation of a solver's Solana settlement, with what is needed to replay\nit. The envelope's `requestId` and `estimator` link a quote's simulation to\nits [`crate::PriceEstimateEvent`].",
         "properties": {
+          "computeUnits": {
+            "description": "Compute units the settlement consumed, when the node reports them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "error": {
             "description": "The error of the failed transaction, when one failed.",
             "type": [
@@ -507,15 +524,6 @@
             },
             "type": "array"
           },
-          "unitsConsumed": {
-            "description": "Compute units the settlement consumed, when the node reports them.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "verdict": {
             "$ref": "#/$defs/Verdict"
           }
@@ -529,14 +537,6 @@
           "verdict"
         ],
         "type": "object"
-      },
-      "SimulationKind": {
-        "description": "What was simulated.",
-        "enum": [
-          "quote",
-          "bid"
-        ],
-        "type": "string"
       },
       "Verdict": {
         "description": "What the simulation concluded.",
@@ -563,7 +563,7 @@
     "description": "JSON envelope wrapping every event published to the bus. Consumers can\nrely on `version` to evolve their parsers, on `timestamp` for ordering,\nand on `requestId` to correlate events emitted while serving a single\ninbound request (e.g. all the price estimates and the resulting quote of\none quote request share the same `requestId`).",
     "properties": {
       "body": {
-        "$ref": "#/$defs/SimulationEvent"
+        "$ref": "#/$defs/SolanaSimulationEvent"
       },
       "requestId": {
         "type": [

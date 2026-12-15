@@ -15,7 +15,7 @@ pub mod price_estimate;
 pub mod query;
 pub mod quote_computed;
 pub mod quote_requested;
-pub mod simulation;
+pub mod solana_simulation;
 pub mod winning_native_price_estimate;
 pub mod winning_price_estimate;
 
@@ -26,7 +26,7 @@ pub use {
     query::{OrderKind, QueryFields},
     quote_computed::QuoteComputedEvent,
     quote_requested::QuoteRequestedEvent,
-    simulation::SimulationEvent,
+    solana_simulation::SolanaSimulationEvent,
     winning_native_price_estimate::WinningNativePriceEstimateEvent,
     winning_price_estimate::WinningPriceEstimateEvent,
 };
@@ -63,6 +63,6 @@ pub fn schemas() -> Vec<(&'static str, schemars::Schema)> {
         WinningPriceEstimateEvent,
         NativePriceEstimateEvent,
         WinningNativePriceEstimateEvent,
-        SimulationEvent
+        SolanaSimulationEvent
     ]
 }
