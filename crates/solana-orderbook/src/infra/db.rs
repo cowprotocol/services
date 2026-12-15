@@ -75,6 +75,40 @@ WHERE o.uid = $1 AND NOT COALESCE(p.is_reorged, false)
         .context("read solana.orders by uid")
 }
 
+/// Read the orders with the given uids, each with its fill state, in no
+/// particular order. Unknown uids are left out, and a uid named twice
+/// returns its order once.
+pub async fn find_orders_by_uids(
+    ex: impl PgExecutor<'_>,
+    uids: &[[u8; 32]],
+) -> Result<Vec<OrderRow>> {
+    let _timer = query_timer("find_orders_by_uids");
+    const QUERY: &str = r#"
+SELECT o.uid, o.owner, o.receiver, o.sell_token, o.buy_token, o.sell_token_account,
+       o.buy_token_account, o.sell_amount, o.buy_amount, o.valid_to,
+       o.kind, o.partially_fillable, o.app_data,
+       convert_from(a.full_app_data, 'UTF8') AS full_app_data,
+       o.creation_timestamp, o.order_pda,
+       COALESCE(p.amount_withdrawn, 0) AS amount_withdrawn,
+       COALESCE(p.amount_received, 0) AS amount_received,
+       COALESCE((SELECT SUM(e.executed_fee) FROM solana.order_execution e
+                 WHERE e.order_uid = o.uid), 0) AS executed_fee,
+       p.cancellation_timestamp, p.created_by_tx, p.cancelled_by_tx,
+       CASE WHEN o.presigned_transaction IS NOT NULL AND p.order_uid IS NULL
+            THEN o.last_valid_block_height END AS last_valid_block_height
+FROM solana.orders o
+LEFT JOIN solana.order_pda p ON p.order_uid = o.uid
+LEFT JOIN solana.app_data a ON a.contract_app_data = o.app_data
+WHERE o.uid = ANY($1) AND NOT COALESCE(p.is_reorged, false)
+    "#;
+    let uids: Vec<_> = uids.iter().copied().map(ByteArray).collect();
+    sqlx::query_as(QUERY)
+        .bind(uids)
+        .fetch_all(ex)
+        .await
+        .context("read solana.orders by uids")
+}
+
 /// A page of one owner's orders with their fill state, newest first.
 pub async fn get_orders_by_owner(
     ex: impl PgExecutor<'_>,
@@ -1031,6 +1065,49 @@ VALUES ($1, $2, $4, 400, CASE WHEN $3 THEN now() END, CASE WHEN $3 THEN $5::byte
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    /// The batch read returns each order once, however often its uid is
+    /// named, and leaves out unknown uids and rolled-back creations.
+    #[tokio::test]
+    #[ignore = "needs the solana.* schema applied to the local database"]
+    async fn solana_db_reads_orders_by_uids() {
+        let pool = PgPool::connect("postgresql://").await.unwrap();
+        seed(&pool, [0x11; 32], false).await;
+        // A second order, without a PDA row.
+        sqlx::query(
+            r#"
+INSERT INTO solana.orders (uid, owner, sell_token, buy_token, sell_token_account,
+    buy_token_account, sell_amount, buy_amount, valid_to, kind,
+    partially_fillable, app_data, creation_timestamp, order_pda)
+VALUES ($1, $1, $1, $1, $1, $1, 1000, 500, $2, 'sell'::solana.OrderKind, false, $1, now(), $1)
+            "#,
+        )
+        .bind(ByteArray([0x12; 32]))
+        .bind(i64::from(u32::MAX))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sorted_uids = |rows: Vec<OrderRow>| {
+            let mut uids: Vec<_> = rows.into_iter().map(|row| row.uid.0).collect();
+            uids.sort();
+            uids
+        };
+
+        let rows = find_orders_by_uids(&pool, &[[0x12; 32], [0x99; 32], [0x11; 32], [0x12; 32]])
+            .await
+            .unwrap();
+        assert_eq!(sorted_uids(rows), [[0x11; 32], [0x12; 32]]);
+
+        // Only the first order has a PDA row to roll back.
+        sqlx::query("UPDATE solana.order_pda SET is_reorged = true")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rows = find_orders_by_uids(&pool, &[[0x11; 32], [0x12; 32]])
+            .await
+            .unwrap();
+        assert_eq!(sorted_uids(rows), [[0x12; 32]]);
     }
 
     /// Pagination walks one owner's orders newest first, other owners and
