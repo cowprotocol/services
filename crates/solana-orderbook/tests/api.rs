@@ -308,6 +308,29 @@ async fn malformed_quote_body_keeps_the_error_shape() {
     );
 }
 
+/// `by_uids` answers 400 for more than 128 uids and for a uid that is not
+/// 32 bytes of hex. The test server has no database, so the handler must
+/// reject both before it reads one.
+#[tokio::test]
+async fn orders_by_uids_rejects_bad_bodies() {
+    let addr = spawn_server().await;
+    let uid = const_hex::encode_prefixed([0x11; 32]);
+    for (body, error_type) in [
+        (serde_json::json!(vec![uid; 129]), "TooManyOrderUids"),
+        (serde_json::json!(["0x11"]), "InvalidRequestBody"),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/orders/by_uids"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let json: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(json["errorType"], error_type);
+    }
+}
+
 /// A quote body with the given validity fields, otherwise well formed.
 fn quote_body(validity: serde_json::Value) -> serde_json::Value {
     let mut body = serde_json::json!({
@@ -4718,6 +4741,19 @@ async fn solana_db_orders_report_a_dead_creation_as_expired() {
             .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["status"], "expired");
+
+    let addr = spawn_sponsored_server(pool, funder, true).await;
+    let found: Vec<serde_json::Value> = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/orders/by_uids"))
+        .json(&[&uid])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["order"]["status"], "expired");
 }
 
 /// Spawn the API server over `pool`, without sponsoring.

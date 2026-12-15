@@ -4,7 +4,6 @@ use {
     super::{
         Auction,
         Order,
-        Side,
         auction::Id,
         buy_token_accounts::{BuyTokenAccountCache, BuyTokenAccounts},
         execution_cost::{Charge, ExecutionCost},
@@ -797,8 +796,6 @@ impl Competition {
             "settling orders"
         );
 
-        let volume_fees = solver_volume_fees(&orders, &solution);
-
         let settlement = super::Settlement::new(program_id, Some(auction_id), orders, solution)?;
 
         // Land the creations only after the solution validated: an invalid
@@ -878,16 +875,6 @@ impl Competition {
             None => self.submit(&transaction, submission_deadline_slot).await?,
         };
 
-        // TODO: drop this log once protocol fees are implemented.
-        for fee in &volume_fees {
-            tracing::info!(
-                order_uid = %fee.order_uid,
-                mint = %fee.mint,
-                fee_from_volume = fee.amount,
-                "calculated solver fee"
-            );
-        }
-
         Ok(signature)
     }
 
@@ -951,23 +938,25 @@ impl Competition {
         match sent.map(|sent| sent.map_err(submission_error)) {
             Some(Ok(signature)) => {
                 count("landed");
-                return Ok(signature);
+                Ok(signature)
             }
             Some(Err(reverted @ Error::Reverted { .. })) => {
                 count("reverted");
-                return Err(reverted);
+                Err(reverted)
             }
             Some(Err(error)) => {
                 count("failed");
                 tracing::warn!(?error, "bundle failed, falling back to the RPC endpoint");
+                self.submit_after_bundle(creations, settlement, deadline_slot)
+                    .await
             }
             // The landing window ends at the deadline, so the RPC endpoint gets
-            // no time. Return here, since `submit` would still send the
+            // no time. Skip the fallback, since `submit` would still send the
             // settlement once (see `until_slot`).
             None if landing_slot >= deadline_slot => {
                 count("not_landed");
                 tracing::warn!("bundle did not land by the deadline, it may still land");
-                return Err(Error::DeadlineExceeded);
+                Err(Error::DeadlineExceeded)
             }
             None => {
                 count("not_landed");
@@ -975,8 +964,23 @@ impl Competition {
                     landing_slot,
                     "bundle did not land in time, falling back to the RPC endpoint"
                 );
+                self.submit_after_bundle(creations, settlement, deadline_slot)
+                    .await
             }
         }
+    }
+
+    /// Send the creations and then the settlement through the RPC endpoint
+    /// after their bundle failed or didn't land in time. The bundle can still
+    /// land during these sends. The node then rejects the settlement as
+    /// already processed, so a rejected send takes the settlement's on-chain
+    /// status if it has one.
+    async fn submit_after_bundle(
+        &self,
+        creations: &[VersionedTransaction],
+        settlement: &VersionedTransaction,
+        deadline_slot: u64,
+    ) -> Result<Signature, Error> {
         // The bundle may already have sent the settlement, so a failed creation
         // doesn't prove it unsent. Report `FailedToSubmit`, not
         // `FailedToCreate`.
@@ -987,11 +991,8 @@ impl Competition {
                 error => error,
             })?;
         let sent = self.submit(settlement, deadline_slot).await;
-        // The bundle can still land during the fallback. The node then rejects
-        // the settlement as already processed, so read its status before
-        // reporting a failed send.
-        if let (Err(Error::FailedToSubmit { .. }), Some(signature)) =
-            (&sent, settlement.signatures.first())
+        if let Err(Error::FailedToSubmit { .. }) = &sent
+            && let Some(signature) = settlement.signatures.first()
             && let Ok(Some(outcome)) = self.blockchain.signature_status(signature).await
         {
             return outcome
@@ -1236,40 +1237,8 @@ async fn program_error_alone(
     ProgramError::from_logs(blockchain.program_id(), simulation.logs.as_deref()?)
 }
 
-struct VolumeFee {
-    order_uid: OrderUid,
-    mint: Pubkey,
-    amount: u64,
-}
-
 fn orders_by_uid(orders: &[Order]) -> HashMap<OrderUid, &Order> {
     orders.iter().map(|order| (order.uid, order)).collect()
-}
-
-/// The nonzero volume-based solver fees the solution's fills carry: in the buy
-/// mint for a sell order and the sell mint for a buy order.
-///
-/// Not what the settlement retains: these come off the engine's quoted legs,
-/// and the route's real cost is only known once it lands.
-fn solver_volume_fees(orders: &[Order], solution: &Solution) -> Vec<VolumeFee> {
-    let orders = orders_by_uid(orders);
-    solution
-        .trades
-        .iter()
-        .filter(|trade| trade.solver_fee > 0)
-        .filter_map(|trade| {
-            let order = orders.get(&trade.order_uid)?;
-            let mint = match order.side {
-                Side::Sell => order.buy_token,
-                Side::Buy => order.sell_token,
-            };
-            Some(VolumeFee {
-                order_uid: trade.order_uid,
-                mint,
-                amount: trade.solver_fee,
-            })
-        })
-        .collect()
 }
 
 /// The program settles exactly the orders passed to `BeginSettle`, so the
@@ -1715,7 +1684,7 @@ mod tests {
     /// The landing slot is also the deadline, and the node is already there. So
     /// the driver answers `DeadlineExceeded` without sending the settlement
     /// through the node.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_bundle_that_reaches_the_deadline_does_not_fall_back() {
         let settlement = signed(1);
         let rpc = MocksMap::from_iter([(RpcRequest::GetSlot, json!(8)), refused()]);
@@ -1732,7 +1701,7 @@ mod tests {
     /// if the bundle had landed in the meantime. The driver then reads the
     /// settlement's status: landed is success, landed with an error is a
     /// revert, and no status is `FailedToSubmit`.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_fallback_the_node_rejects_reads_the_settlement_status() {
         let settlement = signed(1);
         let submit = async |status: serde_json::Value| {
