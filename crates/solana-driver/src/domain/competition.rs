@@ -963,6 +963,8 @@ impl Competition {
         deadline_slot: u64,
     ) -> Result<Signature, Error> {
         let sent = self.submit(settlement, deadline_slot).await;
+        // `signature_status` is an RPC call. It sits last in the chain so that
+        // it only runs when the node rejected the send.
         if let Err(Error::FailedToSubmit { .. }) = &sent
             && let Some(signature) = settlement.signatures.first()
             && let Ok(Some(outcome)) = self.blockchain.signature_status(signature).await
