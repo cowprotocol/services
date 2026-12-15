@@ -99,16 +99,14 @@ jobs:
           echo "CARGO_INCREMENTAL=0" >> $GITHUB_ENV
 
       # A build cache key is a prefix plus the commit. The prefix hashes the
-      # compiler, the flags, the features and the Cargo files. After a change to
-      # one of them, the build starts empty, so that the cache does not keep the
-      # old artifacts.
+      # compiler, the flags and the features, because a change to any of them
+      # makes every cached output useless.
       - name: Build cache key
         id: build-cache
         env:
           CARGO_FEATURES: ${{ steps.features.outputs.cargo_features }}
-          CARGO_FILES: ${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
         run: |
-          hash=$(printf '%s\n' "$(rustc -vV)" "${RUSTFLAGS:-}" "$CARGO_FEATURES" "$CARGO_FILES" | sha256sum | cut -c1-16)
+          hash=$(printf '%s\n' "$(rustc -vV)" "${RUSTFLAGS:-}" "$CARGO_FEATURES" | sha256sum | cut -c1-16)
           echo "prefix=deploy-build-$RUNNER_ARCH-$hash-" >> "$GITHUB_OUTPUT"
 
       # Restores the newest build cache with the same prefix. Tag builds read the
@@ -132,11 +130,43 @@ jobs:
 
       - name: Build release binaries
         run: |
+          # The JSON messages list the outputs of the build, for the cleanup below
           cargo build --locked --release \
             -p autopilot -p driver -p orderbook -p refunder -p solvers -p pool-indexer \
             -p solana-indexer -p solana-orderbook -p solana-driver -p solana-solvers \
             -p autopilot-svm \
-            ${{ steps.features.outputs.cargo_features }}
+            ${{ steps.features.outputs.cargo_features }} \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/cargo-build.json"
+
+      # Cargo never deletes the outputs it stops using, such as those of an older
+      # dependency version. This step deletes every unit folder
+      # `target/release/build/<crate>/<hash>` that the build did not list, so that
+      # the cache keeps its size.
+      - name: Delete unused build outputs
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        # A failed cleanup must not stop the deploy
+        continue-on-error: true
+        shell: bash
+        run: |
+          export LC_ALL=C
+          jq -r '(select(.reason == "compiler-artifact") | .filenames[]), (select(.reason == "build-script-executed") | .out_dir)' \
+            "$RUNNER_TEMP/cargo-build.json" > "$RUNNER_TEMP/outputs"
+          : > "$RUNNER_TEMP/units"
+          while read -r path; do
+            # A binary is listed by its copy, a hard link to the file in its unit folder
+            [[ $path == */target/release/build/* ]] || path=$(find target/release/build -samefile "$path" || true)
+            if [[ ! $path =~ (target/release/build/[^/]+/[^/]+)/ ]]; then
+              echo "::warning::Keeping all build outputs, because an output has no unit folder"
+              exit 0
+            fi
+            echo "${BASH_REMATCH[1]}" >> "$RUNNER_TEMP/units"
+          done < "$RUNNER_TEMP/outputs"
+          if [[ ! -s $RUNNER_TEMP/units ]]; then
+            echo "::warning::Keeping all build outputs, because cargo listed none"
+            exit 0
+          fi
+          find target/release/build -mindepth 2 -maxdepth 2 -type d | sort |
+            comm -23 - <(sort -u "$RUNNER_TEMP/units") | xargs -r rm -rf
 
       # Every push to main saves its build, so that the next build compiles only
       # the changes of its own commit.
@@ -202,7 +232,10 @@ jobs:
           retention-days: 1
 
   # Every push to main saves a build cache for each architecture. A build
-  # restores only the newest one, so this job deletes the others.
+  # restores only the newest one, so this job deletes the others. The cleanup in
+  # the build job keeps a cache at about 2 GB. A cache past 5 GB means that the
+  # cleanup stopped working, so this job deletes it too and the next build
+  # starts empty.
   delete-old-build-caches:
     runs-on: ubuntu-latest
     needs: build
@@ -217,7 +250,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           for arch in X64 ARM64; do
-            gh cache list --key "deploy-build-$arch-" --sort created_at --order desc --json id --jq '.[1:][].id' |
+            gh cache list --key "deploy-build-$arch-" --sort created_at --order desc --json id,sizeInBytes \
+              --jq '(.[0] | select(.sizeInBytes > 5e9) | .id), .[1:][].id' |
               xargs -r -n1 gh cache delete
           done
 
