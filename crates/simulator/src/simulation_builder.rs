@@ -498,7 +498,7 @@ impl EthCallInputs {
 
     /// Extends the access list with everything the simulated settlement
     /// touches.
-    pub(crate) async fn add_settlement_access_list(&mut self) {
+    pub(crate) async fn add_full_access_list(&mut self) {
         // Geth calls itself repeatedly with the access list found so far until
         // the list stops growing, so a single call returns the complete list.
         // Other nodes (e.g. reth, anvil) only trace the call once, so a hook

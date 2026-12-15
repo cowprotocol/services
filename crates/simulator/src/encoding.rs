@@ -551,7 +551,7 @@ pub(crate) async fn finish_simulation_builder(
         failed_state_overrides: state_override_errors,
     };
     if full_access_list {
-        inputs.add_settlement_access_list().await;
+        inputs.add_full_access_list().await;
     }
     Ok(inputs)
 }
