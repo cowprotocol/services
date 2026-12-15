@@ -10,8 +10,9 @@ write-url = "postgresql://"
 bind-address = "0.0.0.0:8080"
 
 [quoting]
-# The drivers asked to quote orders. The best answer wins.
-drivers = ["http://localhost:8000"]
+# The drivers asked to quote orders. The best answer wins, and the name labels
+# the driver's quotes in logs and metrics.
+drivers = [{ name = "baseline", url = "http://localhost:8000" }]
 # The autopilot, whose native prices gate quotes: a pair with a token no
 # estimator prices answers NoLiquidity.
 autopilot = "http://localhost:12088"
