@@ -801,10 +801,10 @@ impl Competition {
         // Land the creations only after the solution validated: an invalid
         // solution must not cost the funder any fees. They get the full
         // remaining window: the settlement cannot run without them, so
-        // reserving time for it would only waste attempts, and the deadline
-        // check below aborts retryably when nothing remains. With bundles on,
-        // they wait instead and go out in one bundle with the settlement, if
-        // they fit.
+        // reserving time for it would only waste attempts. If they use it up,
+        // the settle fails with `DeadlineExceeded` before the settlement is
+        // sent. With bundles on, they wait instead and go out in one bundle
+        // with the settlement, if they fit.
         let creations = self
             .bundled_creations(creations, submission_deadline_slot)
             .await?;
@@ -1150,32 +1150,8 @@ impl Competition {
                 .map_err(Error::Rpc)?;
             (0, simulation)
         } else {
-            let bundle = [creations, std::slice::from_ref(transaction)].concat();
-            let BundleSimulation { slot, mut results } = self
-                .blockchain
-                .simulate_bundle(&bundle)
-                .await
-                .map_err(Error::Rpc)?;
-            // Bundle simulation stops at the first failed transaction, so only
-            // the last result can hold an error. A full pass has one result per
-            // transaction.
-            let executed = results.len();
-            match results.pop() {
-                Some(last) if last.err.is_some() || executed == bundle.len() => (
-                    executed - 1,
-                    TransactionSimulation {
-                        slot,
-                        err: last.err,
-                        logs: last.logs,
-                    },
-                ),
-                _ => {
-                    return Err(Error::IncompleteSimulation {
-                        executed,
-                        legs: bundle.len(),
-                    });
-                }
-            }
+            self.simulate_bundle(&[creations, std::slice::from_ref(transaction)].concat())
+                .await?
         };
         if let Some(err) = &simulation.err {
             // Creations come first, so a leg past them is the settlement.
@@ -1203,6 +1179,36 @@ impl Competition {
         }
         tracing::debug!("settlement simulation passed");
         Ok(())
+    }
+
+    /// Simulate `bundle` and return the index of the last transaction that
+    /// ran, with its result. The simulation stops at the first failed
+    /// transaction, so only that last result can hold an error. A full pass
+    /// has one result per transaction.
+    async fn simulate_bundle(
+        &self,
+        bundle: &[VersionedTransaction],
+    ) -> Result<(usize, TransactionSimulation), Error> {
+        let BundleSimulation { slot, mut results } = self
+            .blockchain
+            .simulate_bundle(bundle)
+            .await
+            .map_err(Error::Rpc)?;
+        let executed = results.len();
+        match results.pop() {
+            Some(last) if last.err.is_some() || executed == bundle.len() => Ok((
+                executed - 1,
+                TransactionSimulation {
+                    slot,
+                    err: last.err,
+                    logs: last.logs,
+                },
+            )),
+            _ => Err(Error::IncompleteSimulation {
+                executed,
+                legs: bundle.len(),
+            }),
+        }
     }
 }
 
