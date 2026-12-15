@@ -3,7 +3,12 @@
 
 use {
     crate::{
-        domain::{arbitrator::SolanaArbitrator, cycle::SolanaCycle, fee::ProtocolFees},
+        domain::{
+            arbitrator::SolanaArbitrator,
+            auction::Auction,
+            cycle::SolanaCycle,
+            fee::ProtocolFees,
+        },
         infra::{
             competition::DriverCompetition,
             driver::{Driver, dto},
@@ -284,6 +289,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
     let driver = Arc::new(Driver::new(
         "mock".to_string(),
         &Url::parse(&format!("http://{addr}")).unwrap(),
+        Pubkey([0xCC; 32]),
     ));
 
     // Stage probes: pinpoint the failing phase before driving the loop.
@@ -582,4 +588,31 @@ async fn solana_db_cut_holds_an_order_until_its_quote_grace_period_passes() {
         ),
         "order cut once the grace period passed"
     );
+}
+
+#[tokio::test]
+async fn a_driver_address_drops_solutions_under_other_keys() {
+    let (solves, _solved) = mpsc::unbounded_channel();
+    let (settles, _settled) = mpsc::unbounded_channel();
+    let addr = spawn_mock_driver(MockDriverState {
+        solution: dto::Solution {
+            solution_id: 1,
+            solver: Pubkey([0xCC; 32]),
+            orders: HashMap::new(),
+        },
+        solves,
+        settles,
+    })
+    .await;
+    let url = Url::parse(&format!("http://{addr}")).unwrap();
+    let auction = Auction {
+        id: 1,
+        orders: vec![],
+        native_prices: HashMap::new(),
+    };
+    for (address, kept) in [(Pubkey([0xCC; 32]), 1), (Pubkey([0xDD; 32]), 0)] {
+        let driver = Arc::new(Driver::new("mock".to_string(), &url, address));
+        let competition = DriverCompetition::new(vec![driver], Duration::from_secs(6), true);
+        assert_eq!(competition.solve(&auction).await.len(), kept, "{address:?}");
+    }
 }
