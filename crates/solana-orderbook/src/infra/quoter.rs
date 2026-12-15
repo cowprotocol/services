@@ -1,7 +1,9 @@
 //! Client for the drivers' quote routes.
 
 use {
+    super::verifier::Verifier,
     configs::order_quoting::ExternalSolver,
+    event_bus_dto::{OrderKind, PriceEstimateEvent, QueryFields, price_estimate::EstimateResult},
     futures::{StreamExt, stream::FuturesUnordered},
     observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::Client,
@@ -39,6 +41,43 @@ pub struct Order {
     /// The wallet the quoted order belongs to, for the driver to build its
     /// settlement against. `None` asks for no settlement.
     pub owner: Option<Pubkey>,
+    /// The account that asked for the quote.
+    pub from: Pubkey,
+}
+
+impl Order {
+    fn query_fields(&self) -> QueryFields {
+        QueryFields {
+            sell_token: self.sell_token.to_string(),
+            buy_token: self.buy_token.to_string(),
+            in_amount: self.amount.to_string(),
+            kind: match self.kind {
+                Kind::Sell => OrderKind::Sell,
+                Kind::Buy => OrderKind::Buy,
+            },
+        }
+    }
+
+    /// Emit one driver's answer to this order as a `priceEstimate` event.
+    fn emit_quote_event(
+        &self,
+        timeout: Duration,
+        driver: &str,
+        elapsed: Duration,
+        solver: Option<Pubkey>,
+        result: EstimateResult,
+    ) {
+        observe::event_bus::publish_event(PriceEstimateEvent {
+            query: self.query_fields(),
+            from: self.from.to_string(),
+            timeout: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            elapsed: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            estimator: driver.to_owned(),
+            solver: solver.map(|solver| solver.to_string()),
+            quote_id: None,
+            result,
+        });
+    }
 }
 
 /// Which amount the order fixes.
@@ -86,6 +125,27 @@ impl Quote {
 
 /// The `price_estimates` result of a driver without a route.
 const NO_LIQUIDITY: &str = "no_liquidity";
+
+/// The `price_estimates` result of a driver that rate limits.
+const RATE_LIMITED: &str = "rate_limited";
+
+/// The `price_estimates` result of a quote the verification dropped.
+const INACCURATE: &str = "inaccurate";
+
+/// The `priceEstimate` event error of a quote the verification dropped, the
+/// EVM trade verifier's.
+const BUFFERS_PAY_FOR_ORDER: &str = "buffers pay for order";
+
+/// The `priceEstimate` event error of a failed driver, in the wording of the
+/// EVM estimator errors.
+fn event_error(failure: &str) -> String {
+    match failure {
+        NO_LIQUIDITY => "No liquidity",
+        RATE_LIMITED => "Rate limited",
+        _ => "driver quote failed",
+    }
+    .to_owned()
+}
 
 /// Why no driver quoted.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -162,18 +222,20 @@ impl Quoter {
         }
     }
 
-    /// Quote `order` on every driver concurrently and return every answer.
-    /// With `early_return`, return as soon as that many drivers answered and
+    /// Quote `order` on every driver concurrently and return every answer,
+    /// each one checked by the `verifier` as soon as it arrives. With
+    /// `early_return`, return as soon as that many drivers answered and
     /// cancel the requests still running.
     pub async fn quotes(
         &self,
         order: &Order,
         early_return: Option<NonZero<usize>>,
+        verifier: Option<&Verifier>,
     ) -> Result<Vec<Quote>, Error> {
         let mut pending: FuturesUnordered<_> = self
             .drivers
             .iter()
-            .map(|driver| self.quote_one(driver, order))
+            .map(|driver| self.quote_one(driver, order, verifier))
             .collect();
         let mut quotes = Vec::new();
         let mut failures = Vec::new();
@@ -200,6 +262,7 @@ impl Quoter {
         &self,
         driver: &ExternalSolver,
         order: &Order,
+        verifier: Option<&Verifier>,
     ) -> Result<Quote, &'static str> {
         let start = Instant::now();
         let quoted = self.ask(driver, order).await;
@@ -227,7 +290,12 @@ impl Quoter {
             ?order,
             "new price estimate"
         );
-        let quoted = quoted?;
+        let quoted = quoted.inspect_err(|failure| {
+            let result = EstimateResult::Err {
+                error: event_error(failure),
+            };
+            order.emit_quote_event(self.timeout, &driver.name, elapsed, None, result);
+        })?;
         let transaction = quoted.transaction.as_deref().and_then(|bytes| {
             wincode::deserialize(bytes)
                 .inspect_err(|err| {
@@ -239,7 +307,7 @@ impl Quoter {
                 })
                 .ok()
         });
-        Ok(Quote {
+        let quote = Quote {
             sell_amount: quoted.sell_amount,
             buy_amount: quoted.buy_amount,
             solver: quoted.solver,
@@ -248,7 +316,42 @@ impl Quoter {
             verified: false,
             driver: driver.name.clone(),
             elapsed,
-        })
+        };
+        self.verify(order, quote, verifier, start).await
+    }
+
+    /// Verify `quote` of `order` when there is a `verifier`, and emit its
+    /// `priceEstimate` event. As on EVM, the event's elapsed time since
+    /// `start` includes the verification.
+    async fn verify(
+        &self,
+        order: &Order,
+        quote: Quote,
+        verifier: Option<&Verifier>,
+        start: Instant,
+    ) -> Result<Quote, &'static str> {
+        let (driver, solver) = (quote.driver.clone(), quote.solver);
+        let quote = match (verifier, order.owner) {
+            (Some(verifier), Some(owner)) => verifier.verify(order, owner, quote).await,
+            _ => Some(quote),
+        };
+        let result = match &quote {
+            Some(quote) => EstimateResult::Ok {
+                out_amount: match order.kind {
+                    Kind::Sell => quote.buy_amount,
+                    Kind::Buy => quote.sell_amount,
+                }
+                .to_string(),
+                gas: quote.network_fee.to_string(),
+                verified: quote.verified,
+            },
+            None => EstimateResult::Err {
+                error: BUFFERS_PAY_FOR_ORDER.to_owned(),
+            },
+        };
+        let elapsed = start.elapsed();
+        order.emit_quote_event(self.timeout, &driver, elapsed, Some(solver), result);
+        quote.ok_or(INACCURATE)
     }
 
     /// Ask one driver to quote `order`. An error is the `price_estimates`
@@ -317,7 +420,7 @@ fn quote_url(driver: &Url) -> Url {
 /// fault.
 fn failure(status: reqwest::StatusCode, body: &str) -> &'static str {
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return "rate_limited";
+        return RATE_LIMITED;
     }
     match serde_json::from_str::<ErrorBody>(body) {
         Ok(error) if error.kind == "QuotingFailed" => NO_LIQUIDITY,
@@ -410,9 +513,10 @@ mod tests {
             amount: 1_000,
             kind: Kind::Sell,
             owner: None,
+            from: Pubkey::new_unique(),
         };
         Quoter::new(drivers, Duration::from_secs(1))
-            .quotes(&order, None)
+            .quotes(&order, None, None)
             .await
     }
 

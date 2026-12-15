@@ -1,6 +1,5 @@
 use {
     crate::{Event, query::QueryFields},
-    alloy_primitives::Address,
     schemars::JsonSchema,
     serde::Serialize,
 };
@@ -19,13 +18,13 @@ pub struct WinningPriceEstimateEvent {
     pub query: QueryFields,
     /// Name of the estimator whose price estimate won the competition.
     pub estimator: String,
-    /// Settlement address of the solver behind `estimator`.
-    /// Absent for quotes no solver produced (trivial ETH/WETH quotes).
+    /// Settlement address of the solver behind `estimator` (base58 on
+    /// Solana). Absent for quotes no solver produced (trivial ETH/WETH quotes).
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
-    pub solver: Option<Address>,
+    pub solver: Option<String>,
     /// Absent for quotes no solver produced (trivial ETH/WETH quotes), which
-    /// are stored under a freshly allocated id instead.
+    /// are stored under a freshly allocated id instead, and for Solana quotes
+    /// not stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_id: Option<i64>,
 }
@@ -36,7 +35,7 @@ impl Event for WinningPriceEstimateEvent {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::query::OrderKind, alloy_primitives::address, serde_json::json};
+    use {super::*, crate::query::OrderKind, serde_json::json};
 
     #[test]
     fn matches_wire_format() {
@@ -48,7 +47,7 @@ mod tests {
                 kind: OrderKind::Sell,
             },
             estimator: "baseline".into(),
-            solver: Some(address!("0x0000000000000000000000000000000000000003")),
+            solver: Some("0x0000000000000000000000000000000000000003".into()),
             quote_id: Some(42),
         };
         assert_eq!(
