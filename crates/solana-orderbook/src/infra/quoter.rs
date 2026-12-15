@@ -7,9 +7,9 @@ use {
         OrderKind,
         PriceEstimateEvent,
         QueryFields,
-        SimulationEvent,
+        SolanaSimulationEvent,
         price_estimate::EstimateResult,
-        simulation::{SimulationKind, Verdict},
+        solana_simulation::{SimulationKind, Verdict},
     },
     futures::{StreamExt, stream::FuturesUnordered},
     observe::tracing::distributed::headers::{Destination, tracing_headers},
@@ -87,10 +87,10 @@ impl Order {
     }
 
     /// Emit the verifier's simulation of `driver`'s quote of this order as a
-    /// `simulation` event.
+    /// `solanaSimulation` event.
     fn emit_simulation_event(&self, driver: &str, solver: Pubkey, simulation: Simulation) {
         let judgement = simulation.judgement;
-        observe::event_bus::publish_event(SimulationEvent {
+        observe::event_bus::publish_event(SolanaSimulationEvent {
             kind: SimulationKind::Quote,
             query: Some(self.query_fields()),
             estimator: driver.to_owned(),
@@ -104,7 +104,7 @@ impl Order {
             },
             reason: judgement.reason.map(str::to_owned),
             error: judgement.error,
-            units_consumed: judgement.units_consumed,
+            compute_units: judgement.compute_units,
         });
     }
 }

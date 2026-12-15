@@ -72,7 +72,7 @@ pub struct Judgement {
     /// The error of the failed transaction, when one failed.
     pub error: Option<String>,
     /// Compute units the settlement consumed, when the node reports them.
-    pub units_consumed: Option<u64>,
+    pub compute_units: Option<u64>,
 }
 
 impl Judgement {
@@ -81,7 +81,7 @@ impl Judgement {
             verdict,
             reason: Some(reason),
             error: None,
-            units_consumed: None,
+            compute_units: None,
         }
     }
 }
@@ -453,12 +453,12 @@ impl Verifier {
             );
             return Judgement {
                 error: Some(err.to_string()),
-                units_consumed: settled.units_consumed,
+                compute_units: settled.units_consumed,
                 ..Judgement::new(Verdict::Unverified, "settlement fails")
             };
         }
         let judged = |verdict, reason| Judgement {
-            units_consumed: settled.units_consumed,
+            compute_units: settled.units_consumed,
             ..Judgement::new(verdict, reason)
         };
         let balances = |accounts: &[Account]| -> Option<[u64; 3]> {
@@ -514,7 +514,7 @@ impl Verifier {
             verdict: Verdict::Verified,
             reason: None,
             error: None,
-            units_consumed: settled.units_consumed,
+            compute_units: settled.units_consumed,
         }
     }
 

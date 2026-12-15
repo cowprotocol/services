@@ -4,12 +4,12 @@ use {
     serde::Serialize,
 };
 
-/// A simulation of a solver's settlement, with what is needed to replay it.
-/// Only on Solana. The envelope's `requestId` and `estimator` link a quote's
-/// simulation to its [`crate::PriceEstimateEvent`].
+/// A simulation of a solver's Solana settlement, with what is needed to replay
+/// it. The envelope's `requestId` and `estimator` link a quote's simulation to
+/// its [`crate::PriceEstimateEvent`].
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SimulationEvent {
+pub struct SolanaSimulationEvent {
     pub kind: SimulationKind,
     /// The quoted order. Only for quotes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -31,11 +31,11 @@ pub struct SimulationEvent {
     pub error: Option<String>,
     /// Compute units the settlement consumed, when the node reports them.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub units_consumed: Option<u64>,
+    pub compute_units: Option<u64>,
 }
 
-impl Event for SimulationEvent {
-    const SUBJECT: &'static str = "simulation";
+impl Event for SolanaSimulationEvent {
+    const SUBJECT: &'static str = "solanaSimulation";
 }
 
 /// What was simulated.
@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn matches_wire_format() {
-        let event = SimulationEvent {
+        let event = SolanaSimulationEvent {
             kind: SimulationKind::Quote,
             query: Some(QueryFields {
                 sell_token: "So11111111111111111111111111111111111111112".into(),
@@ -79,7 +79,7 @@ mod tests {
             verdict: Verdict::Unverified,
             reason: Some("settlement fails".into()),
             error: Some("InstructionError(0, Custom(1))".into()),
-            units_consumed: None,
+            compute_units: Some(5000),
         };
         assert_eq!(
             serde_json::to_value(&event).unwrap(),
@@ -98,6 +98,7 @@ mod tests {
                 "verdict": "unverified",
                 "reason": "settlement fails",
                 "error": "InstructionError(0, Custom(1))",
+                "computeUnits": 5000,
             }),
         );
     }
