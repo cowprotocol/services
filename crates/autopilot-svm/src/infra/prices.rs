@@ -762,8 +762,9 @@ fn current_multiplier(config: &ScaledUiAmountConfig, unix_timestamp: i64) -> f64
 /// Sell a fixed amount of wSOL for each token on the driver. The probe is
 /// denominated in the native token so its economic size is the same for every
 /// token, whatever one whole unit of it is worth. A token whose quote fails
-/// is unpriced, every quote failing fails the source. Each quote records its
-/// own `price_estimates` result and duration.
+/// is unpriced. A missing route is an answer, so the source fails only when
+/// no quote succeeded and one of them failed with another error. Each quote
+/// records its own `price_estimates` result and duration.
 async fn driver(
     name: &str,
     client: &reqwest::Client,
@@ -794,20 +795,20 @@ async fn driver(
                 (Ok(_), None) => "estimator_internal_error",
             };
             observe(name, result, 1, start.elapsed());
-            quote.is_ok().then_some((token, price))
+            (result, quote.is_ok().then_some((token, price)))
         }
     }))
     .buffer_unordered(DRIVER_CONCURRENCY)
     .collect()
     .await;
-    // Every quote failing while several tokens were asked reads as the
-    // driver being down rather than uniformly missing routes.
-    if quotes.iter().all(Option::is_none) {
+    if quotes.iter().all(|(_, quote)| quote.is_none())
+        && quotes.iter().any(|(result, _)| *result != "no_liquidity")
+    {
         return Err(anyhow!("no quote succeeded"));
     }
     Ok(quotes
         .into_iter()
-        .flatten()
+        .filter_map(|(_, quote)| quote)
         .filter_map(|(token, price)| Some((token, price?)))
         .collect())
 }
@@ -1740,6 +1741,38 @@ mod tests {
         );
         let result = prices.prices(HashSet::from([token])).await.unwrap();
         assert_eq!(result.get(&token), Some(&5_000_000_000));
+    }
+
+    /// With CoinGecko down and the driver finding no route, the lookup leaves
+    /// the token unpriced instead of failing.
+    #[tokio::test]
+    async fn a_missing_route_does_not_fail_the_lookup() {
+        let token = Pubkey::new_unique();
+        let app = axum::Router::new().route(
+            "/quote",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({ "kind": "QuotingFailed" })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dead: Url = "http://127.0.0.1:1/".parse().unwrap();
+        let no_route: Url = format!("http://{addr}/").parse().unwrap();
+        let prices = NativePrices::new(
+            &native_prices(
+                Some(dead),
+                vec![vec![COINGECKO], vec![driver("no-route", no_route)]],
+                1,
+            ),
+            SolanaRPC::new_mock_with_mocks(mint_mocks(1)),
+            Pubkey::new_unique(),
+        );
+        let result = prices.prices(HashSet::from([token])).await.unwrap();
+        assert!(result.is_empty());
     }
 
     /// A token no source prices is cached as unpriced even when a source
