@@ -10360,6 +10360,7 @@ dependencies = [
  "base64 0.22.1",
  "bigdecimal",
  "bincode",
+ "borsh",
  "chain-types",
  "chrono",
  "clap",

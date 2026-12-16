@@ -28,6 +28,7 @@ banned-users = { workspace = true, features = ["solana"] }
 base64 = { workspace = true }
 bigdecimal = { workspace = true }
 bincode = { workspace = true }
+borsh = { workspace = true }
 chain-types = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true }
