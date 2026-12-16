@@ -10,7 +10,7 @@ use {
         state::Mint,
     },
     spl_token_metadata_interface::state::TokenMetadata,
-    std::{collections::HashMap, time::Duration},
+    std::{collections::HashMap, sync::Arc, time::Duration},
 };
 
 /// The Metaplex token metadata program, which keeps the metadata of most SPL
@@ -24,8 +24,9 @@ const SYMBOL_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const CACHE_CAPACITY: u64 = 10_000;
 
 /// Reads and caches the symbols of mints.
+#[derive(Clone)]
 pub struct Symbols {
-    rpc: SolanaRPC,
+    rpc: Arc<SolanaRPC>,
     /// A mint's symbol, `None` for a mint without one.
     cache: Cache<Pubkey, Option<String>>,
 }
@@ -33,7 +34,7 @@ pub struct Symbols {
 impl Symbols {
     pub fn new(rpc: SolanaRPC) -> Self {
         Self {
-            rpc,
+            rpc: Arc::new(rpc),
             cache: Cache::builder()
                 .max_capacity(CACHE_CAPACITY)
                 .time_to_live(SYMBOL_TTL)
@@ -41,15 +42,18 @@ impl Symbols {
         }
     }
 
-    /// The symbols of `mints`, `None` for a mint without one or one not read.
-    pub async fn of<const N: usize>(&self, mints: [Pubkey; N]) -> [Option<String>; N] {
+    /// The cached symbols of `mints`, `None` for a mint without one or one not
+    /// read yet. Mints not read yet are read in the background, so the next
+    /// call has them.
+    pub fn of<const N: usize>(&self, mints: [Pubkey; N]) -> [Option<String>; N] {
         let unread: Vec<Pubkey> = mints
             .iter()
             .filter(|mint| **mint != ENCODED_NATIVE_SOL_TRANSFER && !self.cache.contains_key(*mint))
             .copied()
             .collect();
         if !unread.is_empty() {
-            self.read(&unread).await;
+            let symbols = self.clone();
+            tokio::spawn(async move { symbols.read(&unread).await });
         }
         mints.map(|mint| match mint {
             // The EVM token info fetcher's name for the native token.
