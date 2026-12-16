@@ -46,6 +46,7 @@ use {
         signature::SigningScheme,
     },
     number::conversions::u256_to_big_decimal,
+    observe::tracing::distributed::request_id,
     shared::{
         db_order_conversions::{
             buy_token_destination_into,
@@ -65,6 +66,7 @@ use {
         collections::{HashMap, HashSet},
         sync::Arc,
     },
+    tracing::Instrument,
 };
 
 pub struct OnchainOrderParser<EventData: Send + Sync, EventRow: Send + Sync> {
@@ -513,7 +515,12 @@ where
             // Orders that sign a fee upfront (the former market orders) are no
             // longer supported, so don't bother quoting them.
             let quote_result = if order_data.fee_amount.is_zero() {
-                get_quote(quoter, order_data, signing_scheme, &quote_id).await
+                // Its own request id, so the quote events and the driver
+                // logs of one order can be matched.
+                let span = request_id::info_span(request_id::generate());
+                get_quote(quoter, order_data, signing_scheme, &quote_id)
+                    .instrument(span)
+                    .await
             } else {
                 Err(OnchainOrderPlacementError::NonZeroFee)
             };
