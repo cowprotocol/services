@@ -3,6 +3,7 @@
 use {
     configs::order_quoting::ExternalSolver,
     futures::{StreamExt, stream::FuturesUnordered},
+    observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::Client,
     serde::{Deserialize, Serialize},
     serde_with::{DisplayFromStr, base64::Base64, serde_as},
@@ -271,6 +272,7 @@ impl Quoter {
             .post(url)
             .json(&body)
             .timeout(self.timeout)
+            .headers(tracing_headers(Destination::External))
             .send()
             .await
             .map_err(|err| {
