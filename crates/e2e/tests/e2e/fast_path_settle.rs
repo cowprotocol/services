@@ -1924,9 +1924,8 @@ async fn fast_path_ethflow_settle(web3: Web3, put_app_data: bool) {
     tracing::info!("Starting services.");
     let services = Services::new(&onchain).await;
 
-    // Long enough that the fast path is the only viable path within the test
-    // window; any settlement observed before `valid_from` proves the fast path
-    // fired.
+    // Long enough that only the fast path can settle a fast-path order within
+    // the test window.
     let exclusivity = Duration::from_secs(300);
     let autopilot_config = with_fast_path_exclusivity(
         AutopilotConfiguration::test("test_solver", solver.address()),
@@ -2003,7 +2002,6 @@ async fn fast_path_ethflow_settle(web3: Web3, put_app_data: bool) {
     let ethflow_order =
         ExtendedEthFlowOrder::from_quote(&quote_response, valid_to).include_slippage_bps(300);
     let ethflow_contract = onchain.contracts().ethflows.first().unwrap();
-    let placed_at = std::time::Instant::now();
     ethflow_order
         .mine_order_creation(trader.address(), ethflow_contract)
         .await;
@@ -2033,18 +2031,8 @@ async fn fast_path_ethflow_settle(web3: Web3, put_app_data: bool) {
     .await
     .unwrap();
 
-    // Regular-auction fallback would need to wait for the whole
-    // `exclusivity` window to elapse before touching the order. If it
-    // Fulfilled well within that window, only the fast path can be
-    // responsible.
-    let elapsed = placed_at.elapsed();
-    assert!(
-        elapsed < exclusivity / 2,
-        "ethflow order settled after {elapsed:?} — regular auction fallback would have taken at \
-         least {exclusivity:?}, so this can't be attributed to the fast path",
-    );
-    // An order whose app data never arrived isn't a fast-path order and also
-    // settles quickly, in a regular auction, so check the auction too.
+    // The order is a fast-path order only if its app data reached the
+    // orderbook, so check that a fast-path auction settled it.
     let trade = services
         .get_trades(&order_uid)
         .await

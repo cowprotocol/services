@@ -208,5 +208,16 @@ mod tests {
             registry.get_full_app_data(&hash).await.unwrap().as_deref(),
             Some(document)
         );
+
+        // The database is empty, so only the cache can report the document as
+        // registered.
+        assert!(matches!(
+            registry
+                .register(Some(hash), document.as_bytes())
+                .await
+                .unwrap()
+                .status,
+            RegistrationStatus::AlreadyExisted
+        ));
     }
 }
