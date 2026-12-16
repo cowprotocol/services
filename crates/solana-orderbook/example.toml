@@ -1,9 +1,5 @@
 # Example configuration for the Solana orderbook.
 
-# The id in the event bus subjects, event.<chain-id>.<event>. Required with
-# [event-bus].
-# chain-id = 1000000001
-
 [database]
 # The Postgres database the indexer writes to. Reads prefer read-url when set,
 # and a value like "%DB_READ_URL" reads the URL from that environment variable.

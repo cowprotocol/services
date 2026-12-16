@@ -76,10 +76,6 @@ pub struct Config {
     pub logging: LoggingConfig,
     /// The event bus the events go to. Absent, none are published.
     pub event_bus: Option<EventBusConfig>,
-    /// The id in the event bus subjects, `event.<chain-id>.<event>`. Required
-    /// with `event-bus`. Solana has no chain id, so it is the one the Solana
-    /// event bus stream subscribes to.
-    pub chain_id: Option<u64>,
 }
 
 impl Config {

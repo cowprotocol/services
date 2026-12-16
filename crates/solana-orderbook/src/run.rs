@@ -52,6 +52,10 @@ fn serve_probes(pool: PgPool, api_address: SocketAddr) -> JoinHandle<()> {
     )
 }
 
+/// The chain id of Solana in the event bus subjects. Solana has none, so this
+/// is the one the frontend gives it.
+const SOLANA_CHAIN_ID: u64 = 1_000_000_001;
+
 /// Fails the liveness probe when the database is unreachable.
 struct Liveness {
     pool: PgPool,
@@ -89,7 +93,7 @@ pub async fn run(args: Args) {
         observe::event_bus::init(observe::config::EventBusConfig {
             url: event_bus.url.clone(),
             stream_name: event_bus.channel.clone(),
-            chain_id: config.chain_id.expect("[event-bus] requires chain-id"),
+            chain_id: SOLANA_CHAIN_ID,
         })
         .await;
     }
