@@ -152,7 +152,7 @@
             "$ref": "#/$defs/QueryFields"
           },
           "quoteId": {
-            "description": "Absent when the estimator failed, for estimates no solver produced\n(trivial ETH/WETH quotes), and on Solana, which stores only the winner.",
+            "description": "On Ethereum this field is absent when the estimator failed or for\nestimates no solver produced (trivial ETH/WETH quotes). On Solana this\nfield is absent since only the winner is stored.",
             "format": "int64",
             "type": [
               "integer",

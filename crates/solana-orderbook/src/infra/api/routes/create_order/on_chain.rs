@@ -102,13 +102,13 @@ pub async fn quote_on_chain_orders(
                     let uid = pending.order.uid;
                     in_flight.push(uid);
                     let state = state.clone();
-                    // A task of its own, so the decision goes on while this
-                    // loop reads the next waiting orders.
                     // Its own request id, so the quote events of one order
                     // can be matched.
                     let span = observe::tracing::distributed::request_id::info_span(
                         observe::tracing::distributed::request_id::generate(),
                     );
+                    // A task of its own, so the decision goes on while this
+                    // loop reads the next waiting orders.
                     let decision =
                         tokio::spawn(async move { decide(&state, pending).await }.instrument(span));
                     quoting.push(async move {

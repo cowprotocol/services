@@ -21,8 +21,9 @@ pub struct PriceEstimateEvent {
     /// produced (trivial ETH/WETH quotes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub solver: Option<String>,
-    /// Absent when the estimator failed, for estimates no solver produced
-    /// (trivial ETH/WETH quotes), and on Solana, which stores only the winner.
+    /// On Ethereum this field is absent when the estimator failed or for
+    /// estimates no solver produced (trivial ETH/WETH quotes). On Solana this
+    /// field is absent since only the winner is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_id: Option<i64>,
     pub result: EstimateResult,
