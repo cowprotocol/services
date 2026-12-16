@@ -52,7 +52,8 @@ impl Symbols {
             self.read(&unread).await;
         }
         mints.map(|mint| match mint {
-            ENCODED_NATIVE_SOL_TRANSFER => Some("SOL".to_owned()),
+            // The EVM token info fetcher's name for the native token.
+            ENCODED_NATIVE_SOL_TRANSFER => Some("NATIVE_ASSET".to_owned()),
             mint => self.cache.get(&mint).flatten(),
         })
     }
