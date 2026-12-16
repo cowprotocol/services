@@ -492,17 +492,6 @@ impl<'a> Drop for QuoteInFlight<'a> {
     }
 }
 
-/// Start the timer for the time a quote spends in the driver before the
-/// solver call. A timer that is dropped before `finish` counts as cancelled.
-#[must_use]
-pub fn quote_pre_solve_timer(solver: &solver::Name) -> QuotePreSolveTimer<'_> {
-    QuotePreSolveTimer {
-        solver: solver.as_str(),
-        start: std::time::Instant::now(),
-        result: "cancelled",
-    }
-}
-
 /// Records the pre-solve time of a quote on drop, with its result.
 pub struct QuotePreSolveTimer<'a> {
     solver: &'a str,
@@ -510,7 +499,19 @@ pub struct QuotePreSolveTimer<'a> {
     result: &'static str,
 }
 
-impl QuotePreSolveTimer<'_> {
+impl<'a> QuotePreSolveTimer<'a> {
+    /// Start the timer for the time a quote spends in the driver before the
+    /// solver call. A timer that is dropped before `finish` counts as
+    /// cancelled.
+    #[must_use]
+    pub fn start(solver: &'a solver::Name) -> Self {
+        Self {
+            solver: solver.as_str(),
+            start: std::time::Instant::now(),
+            result: "cancelled",
+        }
+    }
+
     /// Record the pre-solve time with the result of the pre-solve steps.
     pub fn finish<T, E>(mut self, result: &Result<T, E>) {
         self.result = if result.is_ok() { "success" } else { "error" };

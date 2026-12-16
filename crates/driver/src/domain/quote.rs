@@ -165,7 +165,7 @@ impl Order {
             return Err(Error::QuotingFailed(QuotingFailed::FastPathNotSupported));
         }
 
-        let timer = infra::observe::quote_pre_solve_timer(solver.name());
+        let timer = infra::observe::QuotePreSolveTimer::start(solver.name());
         let liquidity = self.fetch_liquidity(solver, liquidity).await;
         let auction = self.prepare_auction(eth, solver, tokens, competition).await;
         timer.finish(&auction);
