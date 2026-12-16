@@ -118,6 +118,10 @@ async fn run(config: Config) {
     );
     // Windows a previous process dispatched lost their timeout waiters with
     // it. Sweep the overdue ones once the poller reports a slot.
+    //
+    // Copy the slot out before the sweep. The `Ref` from `wait_for` holds the
+    // channel's read lock, so the poller's next send blocks its runtime thread.
+    // If that thread drives the IO the DB query needs, the process deadlocks.
     let first_slot =
         match tokio::time::timeout(STARTUP_SWEEP_WAIT, trigger.tip().wait_for(|slot| *slot > 0))
             .await
