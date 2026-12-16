@@ -1,9 +1,10 @@
 # fee-engine
 
 Rule-based protocol fees. A `RuleSet` holds named lists and an ordered list
-of rules. For every order every rule runs; the engine reports each rule whose
-`when` is true, in rule order, with its fee. The caller picks which matches
-to act on, e.g. the first. The partner fees of the order's app data are not
+of rules. For every order the engine gives an iterator over the rules whose
+`when` is true, in rule order, with their fees. It runs a rule only when the
+caller asks for the next match, so a caller that needs only the first match
+runs no rule after it. The partner fees of the order's app data are not
 rules: the engine returns them apart, capped, to follow the picked fees.
 
 ## Rules
@@ -17,12 +18,14 @@ caller.
 
 `RuleSet::validate_on_sample_order` is a separate pass over two sample
 orders, so one run shows all the mistakes. On the full sample (every
-optional field present) both expressions of every rule run, whatever `when`
-says, and every `when` that does not return a bool and every `fee` that does
-not return valid fees is reported. This catches a misspelt name or a bad fee
+optional field present, run once for each partner fee kind with that fee
+alone) both expressions of every rule run, whatever `when` says, and every
+`when` that does not return a bool and every `fee` that does not return
+valid fees is reported. This catches a misspelt name or a bad fee
 argument such as `volume(0.001)` at load time instead of on the first order.
 On the bare sample (no optional field present) the rules run as on a real
-order, and every rule that is skipped is reported. This catches a rule that
+order, up to the last rule (not only to the first match), and every rule that
+is skipped is reported. This catches a rule that
 reads a field an order may lack, such as `order.ethflowData.userValidTo`,
 directly instead of through the optional operator
 (`order.?ethflowData.userValidTo`), which would be skipped on every order
@@ -131,9 +134,9 @@ name to the rule text in git, the host must log which rules file it loaded.
 
 ## Names bound once
 
-`RuleSet::evaluator` binds the names in this section once. Each order is
-then evaluated in a child scope on top of them, which adds the names of the
-next section.
+`RuleSet::new` binds the names in this section once, except `now`. Each
+order is then evaluated in a child scope on top of them, which adds `now` and
+the names of the next section.
 
 ### The CEL standard library
 
@@ -224,16 +227,16 @@ when: now > timestamp(order.creationDate) + duration("24h")
 
 ## Names bound per order
 
-`Evaluator::evaluate` binds these in a child scope and drops them after the
-order.
+`Evaluator::evaluate` binds these in a child scope. The `Evaluation` holds
+that scope and drops it with itself.
 
 ### `order`
 
 The fields of the API order that a fee can depend on, under the API names
 except for the app data (see `order.appData`), built field by field in
 `order_view/mod.rs`. Amounts are doubles, whole numbers
-(`validTo`, `validFrom`, `ethflowData.userValidTo`) are `uint`s and hex is
-lowercase. An order with every field set looks like this (hashes shortened):
+(`validTo`, `validFrom`, `ethflowData.userValidTo` and the basis points of
+`appData.metadata.partnerFee`) are `uint`s and hex is lowercase. An order with every field set looks like this (hashes shortened):
 
 ```json
 {
@@ -252,13 +255,17 @@ lowercase. An order with every field set looks like this (hashes shortened):
   "appData": {
     "appCode": "CoW Swap",
     "metadata": {
-      "flashloan": true
+      "flashloan": true,
+      "partnerFee": [
+        { "volumeBps": 50 }
+      ]
     }
   },
   "fastPath": false,
   "waitForCow": true,
   "inMarket": true,
   "volume": 2500.0,
+  "volatilityBps": 35.0,
   "ethflowData": {
     "userValidTo": 1793284991
   }
@@ -297,6 +304,20 @@ when quoted and another in the auction, as with `inMarket`.
 ```
 when: order.?volume.orValue(0.0) >= 100000.0
 fee:  volume(1)
+```
+
+`volatilityBps` is how much the price of the order's token pair moves, in basis
+points, as a double. The engine does not compute it: it is
+`OrderView::volatility_bps` as the host passes it. The engine does not check
+the direction of the pair. The host must give an order that sells A for B the
+value of an order that sells B for A.
+
+`volatilityBps` is absent when the host has no value for the pair: read it with
+`.?`. No host passes a value yet.
+
+```
+when: order.?volatilityBps.orValue(0.0) >= 50.0 && order.?volume.orValue(0.0) >= 100000.0
+fee:  volume(3)
 ```
 
 `fastPath` and `waitForCow` are the execution modes the order asks for with
@@ -343,13 +364,26 @@ reads no app-data text. In the order the API returns, `appData` is the hash
 and `fullAppData` is the document as text; the view has the parsed document
 as `appData`, and no hash.
 
-The order above shows every field: the `appCode`, and `metadata.flashloan`
-as `true` when the document asks for a flashloan. No other key of the
-document is here, hooks, wrappers and partner fees included (see `partner_fees` under
-Outcome). The host passes `AppData::default()` and no partner fees when the
-order has no document or the protocol cannot parse it. `appData` and
-`appData.metadata` are always present; every field under them is optional,
-so reach it with `.?` or guard it with `has`.
+The order above shows every field: the `appCode`, `metadata.flashloan`
+as `true` when the document asks for a flashloan, and `metadata.partnerFee`.
+No other key of the document is here, hooks and wrappers included. The host
+passes `AppData::default()` and no partner fees when the order has no
+document or the protocol cannot parse it. `appData`, `appData.metadata` and
+`metadata.partnerFee` are always present; every other field under them is
+optional, so reach it with `.?` or guard it with `has`.
+
+`metadata.partnerFee` is the list of the document's partner fees, also when
+the document has one fee or none. Each fee has the keys of its kind under
+the app-data schema's names, without the `recipient`:
+
+- volume: `volumeBps`
+- surplus: `surplusBps` and `maxVolumeBps`
+- price improvement: `priceImprovementBps` and `maxVolumeBps`
+
+Guard each key with `has`: a document can hold any kind. The keys are
+`uint`s, so arithmetic needs `uint` operands (`fee.volumeBps * 2u`) or a
+conversion. These are the fees as the document asks for them; the engine
+caps them apart (see `partner_fees` under Outcome).
 
 `metadata.enableFastPath`, `metadata.enableWaitForCow` and
 `metadata.validFrom` are not here: read `order.fastPath`, `order.waitForCow`
@@ -363,19 +397,22 @@ that spelling.
 ```
 when: order.appData.?appCode.orValue("").lowerAscii() == "cow swap"
 when: has(order.appData.metadata.flashloan)
+when: order.appData.metadata.partnerFee.exists(fee, has(fee.volumeBps) && fee.volumeBps >= 50)
 ```
 
 ## Outcome
 
-`Evaluator::evaluate` returns an `Evaluation` with the matches and the
-diagnostics, and logs nothing itself:
+`Evaluator::evaluate` returns an `Evaluation`, and logs nothing itself. One
+`Evaluator` can serve many threads; each order gets its own `Evaluation`.
 
-- `matched`: a `Match { rule, fees }` for every rule whose `when` held, in
-  rule order. Empty means no rule matched, so the order pays no protocol
-  fee. The caller decides which matches to act on.
+- As an iterator, the `Evaluation` gives a `Match { rule, fees }` for each
+  rule whose `when` held, in rule order. `next()` gives the first match. No
+  match means the order pays no protocol fee.
 - `skipped`: every rule that failed to evaluate, in rule order, each with
-  the field (`when` or `fee`) and the `RuleError`. The caller decides how to
-  log or count them.
+  the field (`when` or `fee`) and the `RuleError`. It holds only the rules
+  that ran, so read it after the last match you need. A rule whose `when`
+  held but whose `fee` failed is skipped, and the iteration goes on to the
+  next rule. The caller decides how to log or count them.
 - `partner_fees`: the fees `OrderView::partner_fees` asks for, in app-data
   order, also when no rule matched. The caller puts them after the fees of
   the match it picks. They are capped by `max-volume-bps` as the autopilot

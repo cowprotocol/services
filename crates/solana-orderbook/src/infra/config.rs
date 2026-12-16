@@ -4,6 +4,7 @@ use {
     crate::infra::api::ValidationParameters,
     configs::{
         database::DatabasePoolConfig,
+        order_quoting::ExternalSolver,
         orderbook::VolumeFeeConfig,
         price_estimation::QuoteVerificationMode,
         shared::LoggingConfig,
@@ -92,11 +93,10 @@ impl Config {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Quoting {
-    /// Base URLs of the drivers asked to quote orders. A missing trailing
-    /// slash is added: routes resolve relative to these, so without it the
-    /// last path segment would be replaced rather than extended.
-    #[serde(deserialize_with = "deserialize_urls_with_trailing_slash")]
-    pub drivers: Vec<Url>,
+    /// The drivers asked to quote orders, as in the EVM orderbook's
+    /// `price-estimation-drivers`. The name labels the driver's quotes in logs
+    /// and metrics.
+    pub drivers: Vec<ExternalSolver>,
     /// Base URL of the autopilot, whose native price cache gates quotes: a
     /// pair with a token no estimator prices answers `NoLiquidity`.
     #[serde(deserialize_with = "deserialize_url_with_trailing_slash")]
@@ -267,23 +267,6 @@ fn default_app_data_size_limit() -> usize {
     8192
 }
 
-/// Appends the trailing slash `Url::join` needs to every URL in the list.
-fn deserialize_urls_with_trailing_slash<'de, D>(deserializer: D) -> Result<Vec<Url>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let urls = Vec::<Url>::deserialize(deserializer)?;
-    Ok(urls
-        .into_iter()
-        .map(|mut url| {
-            if !url.path().ends_with('/') {
-                url.set_path(&format!("{}/", url.path()));
-            }
-            url
-        })
-        .collect())
-}
-
 fn default_quote_timeout() -> Duration {
     Duration::from_secs(5)
 }
@@ -324,7 +307,11 @@ mod tests {
         assert!(config.database.read_url.is_none());
         assert_eq!(config.http.bind_address, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(config.logging.filter, "info,solana_orderbook=debug");
-        assert_eq!(config.quoting.drivers[0].as_str(), "http://localhost:8000/");
+        assert_eq!(config.quoting.drivers[0].name, "baseline");
+        assert_eq!(
+            config.quoting.drivers[0].url.as_str(),
+            "http://localhost:8000/"
+        );
         assert_eq!(config.quoting.autopilot.as_str(), "http://localhost:12088/");
         assert_eq!(config.quoting.timeout, Duration::from_secs(5));
         assert_eq!(config.quoting.min_validity, Duration::from_secs(60));
@@ -375,10 +362,10 @@ mod tests {
         assert!(!format!("{config:?}").contains("secret"));
     }
 
-    /// Routes resolve relative to the driver and autopilot URLs, so a base
-    /// URL with a path keeps it instead of having its last segment replaced.
+    /// Routes resolve relative to the autopilot URL, so a base URL with a path
+    /// keeps it instead of having its last segment replaced.
     #[test]
-    fn urls_get_a_trailing_slash() {
+    fn autopilot_url_gets_a_trailing_slash() {
         #[derive(Debug, Deserialize)]
         struct Wrapper {
             quoting: Quoting,
@@ -386,19 +373,11 @@ mod tests {
         let wrapper: Wrapper = toml::de::from_str(
             r#"
             [quoting]
-            drivers = ["http://driver/baseline"]
+            drivers = []
             autopilot = "http://autopilot/base"
             "#,
         )
         .unwrap();
-        assert_eq!(
-            wrapper.quoting.drivers[0].as_str(),
-            "http://driver/baseline/"
-        );
-        assert_eq!(
-            wrapper.quoting.drivers[0].join("quote").unwrap().as_str(),
-            "http://driver/baseline/quote"
-        );
         assert_eq!(wrapper.quoting.autopilot.as_str(), "http://autopilot/base/");
     }
 }

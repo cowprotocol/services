@@ -1,7 +1,9 @@
 //! Client for the drivers' quote routes.
 
 use {
+    configs::order_quoting::ExternalSolver,
     futures::{StreamExt, stream::FuturesUnordered},
+    observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::Client,
     serde::{Deserialize, Serialize},
     serde_with::{DisplayFromStr, base64::Base64, serde_as},
@@ -23,7 +25,7 @@ const RESPONSE_RESERVE: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug)]
 pub struct Quoter {
     client: Client,
-    endpoints: Vec<Url>,
+    drivers: Vec<ExternalSolver>,
     timeout: Duration,
 }
 
@@ -152,10 +154,10 @@ struct ErrorBody {
 }
 
 impl Quoter {
-    pub fn new(endpoints: Vec<Url>, timeout: Duration) -> Self {
+    pub fn new(drivers: Vec<ExternalSolver>, timeout: Duration) -> Self {
         Self {
             client: Client::new(),
-            endpoints,
+            drivers,
             timeout,
         }
     }
@@ -169,9 +171,9 @@ impl Quoter {
         early_return: Option<NonZero<usize>>,
     ) -> Result<Vec<Quote>, Error> {
         let mut pending: FuturesUnordered<_> = self
-            .endpoints
+            .drivers
             .iter()
-            .map(|endpoint| self.quote_one(endpoint, order))
+            .map(|driver| self.quote_one(driver, order))
             .collect();
         let mut quotes = Vec::new();
         let mut failures = Vec::new();
@@ -194,15 +196,18 @@ impl Quoter {
     /// as its `price_estimates` result: a `QuotingFailed` reply means no
     /// route, which is a routine outcome, while anything else is that driver
     /// misbehaving.
-    async fn quote_one(&self, endpoint: &Url, order: &Order) -> Result<Quote, &'static str> {
-        let driver = driver_name(endpoint);
+    async fn quote_one(
+        &self,
+        driver: &ExternalSolver,
+        order: &Order,
+    ) -> Result<Quote, &'static str> {
         let start = Instant::now();
-        let quoted = self.ask(endpoint, order).await;
+        let quoted = self.ask(driver, order).await;
         let elapsed = start.elapsed();
         let metrics = metrics();
         metrics
             .price_estimation_times
-            .with_label_values(&[driver.as_str()])
+            .with_label_values(&[driver.name.as_str()])
             .observe(elapsed.as_secs_f64());
         let result = match &quoted {
             Ok(_) => "success",
@@ -210,13 +215,13 @@ impl Quoter {
         };
         metrics
             .price_estimates
-            .with_label_values(&[driver.as_str(), result])
+            .with_label_values(&[driver.name.as_str(), result])
             .inc();
         // Every driver that finishes, answered or failed: a driver that fails
         // never reaches the quote competition, and a request where they all
         // fail logs no competition at all.
         tracing::debug!(
-            driver = %driver,
+            driver = %driver.name,
             result,
             elapsed_ms = elapsed.as_millis() as u64,
             ?order,
@@ -226,7 +231,11 @@ impl Quoter {
         let transaction = quoted.transaction.as_deref().and_then(|bytes| {
             wincode::deserialize(bytes)
                 .inspect_err(|err| {
-                    tracing::warn!(driver, ?err, "driver quote transaction malformed")
+                    tracing::warn!(
+                        driver = %driver.name,
+                        ?err,
+                        "driver quote transaction malformed"
+                    )
                 })
                 .ok()
         });
@@ -237,15 +246,19 @@ impl Quoter {
             network_fee: quoted.network_fee.unwrap_or(0),
             transaction,
             verified: false,
-            driver,
+            driver: driver.name.clone(),
             elapsed,
         })
     }
 
     /// Ask one driver to quote `order`. An error is the `price_estimates`
     /// result the failure counts as.
-    async fn ask(&self, endpoint: &Url, order: &Order) -> Result<ResponseBody, &'static str> {
-        let url = endpoint.join("quote").expect("valid /quote path");
+    async fn ask(
+        &self,
+        driver: &ExternalSolver,
+        order: &Order,
+    ) -> Result<ResponseBody, &'static str> {
+        let url = quote_url(&driver.url);
         let body = RequestBody {
             sell_token: order.sell_token,
             buy_token: order.buy_token,
@@ -259,10 +272,17 @@ impl Quoter {
             .post(url)
             .json(&body)
             .timeout(self.timeout)
+            .headers(tracing_headers(Destination::External))
             .send()
             .await
-            .inspect_err(|err| tracing::warn!(%endpoint, ?err, "driver quote request failed"))
-            .map_err(|_| "estimator_internal_error")?;
+            .map_err(|err| {
+                tracing::warn!(
+                    driver = %driver.name,
+                    err = ?err.without_url(),
+                    "driver quote request failed"
+                );
+                "estimator_internal_error"
+            })?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         // A driver may answer its error under a success status, so the body
@@ -274,23 +294,22 @@ impl Quoter {
         }
         let result = failure(status, &body);
         if result == NO_LIQUIDITY {
-            tracing::debug!(%endpoint, body, "driver found no quote");
+            tracing::debug!(driver = %driver.name, body, "driver found no quote");
         } else {
-            tracing::warn!(%endpoint, %status, body, "driver quote failed");
+            tracing::warn!(driver = %driver.name, %status, body, "driver quote failed");
         }
         Err(result)
     }
 }
 
-/// A driver's metric label: the last segment of its URL path, which names the
-/// solver behind it, or the host for a URL without a path.
-fn driver_name(endpoint: &Url) -> String {
-    endpoint
-        .path_segments()
-        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
-        .or(endpoint.host_str())
-        .unwrap_or_default()
-        .to_owned()
+/// The driver's `/quote` route, with or without a trailing slash on its URL.
+fn quote_url(driver: &Url) -> Url {
+    let mut url = driver.clone();
+    url.path_segments_mut()
+        .expect("driver URL can be a base")
+        .pop_if_empty()
+        .push("quote");
+    url
 }
 
 /// The `price_estimates` result of a driver's answer that is no quote:
@@ -338,17 +357,17 @@ mod tests {
     };
 
     #[test]
-    fn labels_drivers_by_their_last_path_segment() {
-        let name = |url: &str| driver_name(&url.parse().unwrap());
+    fn quote_route_extends_the_driver_path() {
+        for driver in ["http://driver/reqn", "http://driver/reqn/"] {
+            assert_eq!(
+                quote_url(&driver.parse().unwrap()).as_str(),
+                "http://driver/reqn/quote"
+            );
+        }
         assert_eq!(
-            name("http://driver.svc/jupiter-quote-native"),
-            "jupiter-quote-native"
+            quote_url(&"http://driver".parse().unwrap()).as_str(),
+            "http://driver/quote"
         );
-        assert_eq!(
-            name("http://quoter.example:15090/SolverName/"),
-            "SolverName"
-        );
-        assert_eq!(name("http://quoter.example:15090"), "quoter.example");
     }
 
     #[test]
@@ -370,7 +389,7 @@ mod tests {
     }
 
     /// A driver stand-in answering every `/quote` with `status` and `body`.
-    async fn driver(status: StatusCode, body: &'static str) -> Url {
+    async fn driver(status: StatusCode, body: &'static str) -> ExternalSolver {
         let app = axum::Router::new().route(
             "/quote",
             axum::routing::post(move || async move { (status, body) }),
@@ -378,10 +397,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{addr}/").parse().unwrap()
+        ExternalSolver {
+            name: "test".to_owned(),
+            url: format!("http://{addr}/").parse().unwrap(),
+        }
     }
 
-    async fn quotes(drivers: Vec<Url>) -> Result<Vec<Quote>, Error> {
+    async fn quotes(drivers: Vec<ExternalSolver>) -> Result<Vec<Quote>, Error> {
         let order = Order {
             sell_token: Pubkey::new_unique(),
             buy_token: Pubkey::new_unique(),

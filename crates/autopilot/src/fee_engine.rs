@@ -70,29 +70,25 @@ impl FeeEngineFees {
         // TODO: keep the parsed documents by their hash; the parse is about
         // 1 µs per order, a quarter of the evaluation.
         // An order without a document that parses has no partner fee.
-        let (app_data, partner_fees) = order
+        let app_data = order
             .metadata
             .full_app_data
             .as_deref()
             .and_then(|document| {
                 let protocol = app_data::parse(document.as_bytes()).ok()?;
                 let app_code = app_data::app_code(document.as_bytes());
-                Some((
-                    shared::fee_engine::app_data(&protocol, app_code),
-                    shared::fee_engine::partner_fees(&protocol),
-                ))
+                Some(shared::fee_engine::app_data(&protocol, app_code))
             })
             .unwrap_or_default();
-        let evaluation = self.rules.evaluator(now).evaluate(fee_engine::OrderView {
+        self.rules.evaluator(now).evaluate(fee_engine::OrderView {
             order,
             app_data: &app_data,
-            partner_fees: &partner_fees,
+            partner_fees: &app_data.partner_fees,
             in_market,
             canonical_batches: self.canonical_batches,
             native_prices,
-        });
-        evaluation.count_skipped();
-        evaluation
+            volatility_bps: None,
+        })
     }
 
     /// The fee policies of an order in an auction, protocol then partner, and
@@ -111,12 +107,12 @@ impl FeeEngineFees {
             &(&quote).into(),
             order.data.kind,
         );
-        let Evaluation {
-            matched,
-            skipped,
-            partner_fees,
-        } = self.evaluate(order, in_market, native_prices, now);
-        (policies(&matched, &partner_fees, &quote), skipped)
+        let mut evaluation = self.evaluate(order, in_market, native_prices, now);
+        // The engine charges only the first match.
+        let matched = evaluation.next();
+        evaluation.count_skipped();
+        let policies = policies(matched.as_ref(), &evaluation.partner_fees, &quote);
+        (policies, std::mem::take(&mut evaluation.skipped))
     }
 }
 
@@ -136,15 +132,14 @@ fn group_skipped<'r>(skipped: impl IntoIterator<Item = Skipped<'r>>) -> BTreeMap
     groups
 }
 
-/// The fees of the first rule that matched, the one the engine charges, then
-/// the partner fees. `quote` is the reference of price improvement fees.
+/// The fees of the rule that matched, then the partner fees. `quote` is the
+/// reference of price improvement fees.
 fn policies(
-    matched: &[Match],
+    matched: Option<&Match>,
     partner_fees: &[Fee],
     quote: &domain::Quote,
 ) -> Vec<PolicyWithOrigin> {
     let protocol = matched
-        .first()
         .map(|matched| matched.fees.as_slice())
         .unwrap_or_default();
     let with_origin = |fees: &[Fee], origin| {

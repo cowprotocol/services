@@ -2,7 +2,7 @@
 
 use {
     base64::Engine,
-    configs::{fee_factor::FeeFactor, orderbook::VolumeFeeConfig},
+    configs::{fee_factor::FeeFactor, order_quoting::ExternalSolver, orderbook::VolumeFeeConfig},
     cow_solana_rpc::{Mocks, MocksMap, RpcRequest, SolanaRPC},
     database::{
         byte_array::ByteArray,
@@ -46,10 +46,18 @@ async fn mock_api() -> Api {
     }
 }
 
+/// A quote driver at `url`.
+fn quote_driver(url: impl AsRef<str>) -> ExternalSolver {
+    ExternalSolver {
+        name: "test".to_owned(),
+        url: url.as_ref().parse().unwrap(),
+    }
+}
+
 /// A quoter pointing at a dead endpoint: every quote attempt fails.
 fn dead_quoter() -> Quoter {
     Quoter::new(
-        vec!["http://127.0.0.1:1/".parse().unwrap()],
+        vec![quote_driver("http://127.0.0.1:1/")],
         Duration::from_secs(1),
     )
 }
@@ -308,6 +316,29 @@ async fn malformed_quote_body_keeps_the_error_shape() {
     );
 }
 
+/// `by_uids` answers 400 for more than 128 uids and for a uid that is not
+/// 32 bytes of hex. The test server has no database, so the handler must
+/// reject both before it reads one.
+#[tokio::test]
+async fn orders_by_uids_rejects_bad_bodies() {
+    let addr = spawn_server().await;
+    let uid = const_hex::encode_prefixed([0x11; 32]);
+    for (body, error_type) in [
+        (serde_json::json!(vec![uid; 129]), "TooManyOrderUids"),
+        (serde_json::json!(["0x11"]), "InvalidRequestBody"),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/orders/by_uids"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let json: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(json["errorType"], error_type);
+    }
+}
+
 /// A quote body with the given validity fields, otherwise well formed.
 fn quote_body(validity: serde_json::Value) -> serde_json::Value {
     let mut body = serde_json::json!({
@@ -391,7 +422,7 @@ async fn quote_rejects_a_native_buy_under_the_payout_floor() {
         }))
         .await;
         let addr = spawn_server_with(Quoter::new(
-            vec![format!("http://{driver}/").parse().unwrap()],
+            vec![quote_driver(format!("http://{driver}/"))],
             Duration::from_secs(1),
         ))
         .await;
@@ -442,7 +473,7 @@ async fn quote_reads_the_wallet_of_a_small_native_buy() {
         ]);
         let api = Api {
             quoter: Quoter::new(
-                vec![format!("http://{driver}/").parse().unwrap()],
+                vec![quote_driver(format!("http://{driver}/"))],
                 Duration::from_secs(1),
             ),
             sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
@@ -487,7 +518,7 @@ async fn quote_nets_the_volume_fee_once_effective() {
     ] {
         let api = Api {
             quoter: Quoter::new(
-                vec![format!("http://{driver}/").parse().unwrap()],
+                vec![quote_driver(format!("http://{driver}/"))],
                 Duration::from_secs(1),
             ),
             volume_fee: Some(VolumeFeeConfig {
@@ -530,7 +561,7 @@ async fn quote_answers_in_the_evm_shape() {
     }))
     .await;
     let addr = spawn_server_with(Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     ))
     .await;
@@ -644,7 +675,7 @@ async fn quote_names_the_funder_when_sponsoring_is_on() {
     let funder = solana_sdk::pubkey::Pubkey::new_from_array([0x77; 32]);
     let api = Api {
         quoter: Quoter::new(
-            vec![format!("http://{driver}/").parse().unwrap()],
+            vec![quote_driver(format!("http://{driver}/"))],
             Duration::from_secs(1),
         ),
         sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
@@ -717,7 +748,7 @@ async fn quote_prices_the_missing_buy_token_account_by_its_mint() {
         ]);
         let api = Api {
             quoter: Quoter::new(
-                vec![format!("http://{driver}/").parse().unwrap()],
+                vec![quote_driver(format!("http://{driver}/"))],
                 Duration::from_secs(1),
             ),
             sponsoring: Some(solana_orderbook::infra::api::Sponsoring {
@@ -769,9 +800,9 @@ async fn quote_picks_the_best_driver_answer() {
     .await;
     let addr = spawn_server_with(Quoter::new(
         vec![
-            format!("http://{worse}/").parse().unwrap(),
-            format!("http://{better}/").parse().unwrap(),
-            "http://127.0.0.1:1/".parse().unwrap(),
+            quote_driver(format!("http://{worse}/")),
+            quote_driver(format!("http://{better}/")),
+            quote_driver("http://127.0.0.1:1/"),
         ],
         Duration::from_secs(1),
     ))
@@ -809,7 +840,7 @@ async fn quote_fast_answers_from_the_first_drivers() {
     let addr = spawn_server_with(Quoter::new(
         [worse, better, best_but_slow]
             .iter()
-            .map(|driver| format!("http://{driver}/").parse().unwrap())
+            .map(|driver| quote_driver(format!("http://{driver}/")))
             .collect(),
         Duration::from_secs(3),
     ))
@@ -997,7 +1028,7 @@ async fn spawn_verifying_server(drivers: Vec<SocketAddr>, verifier: Verifier) ->
         quoter: Quoter::new(
             drivers
                 .iter()
-                .map(|driver| format!("http://{driver}/").parse().unwrap())
+                .map(|driver| quote_driver(format!("http://{driver}/")))
                 .collect(),
             Duration::from_secs(1),
         ),
@@ -1215,7 +1246,7 @@ async fn quote_charges_a_buy_order_on_the_sell_side() {
     }))
     .await;
     let addr = spawn_server_with(Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     ))
     .await;
@@ -1260,7 +1291,7 @@ async fn quote_sells_an_after_fee_amount_as_is() {
     }))
     .await;
     let addr = spawn_server_with(Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     ))
     .await;
@@ -1295,7 +1326,7 @@ async fn quote_takes_the_volume_fee_off_an_after_fee_quotes_buy_amount() {
     .await;
     let api = Api {
         quoter: Quoter::new(
-            vec![format!("http://{driver}/").parse().unwrap()],
+            vec![quote_driver(format!("http://{driver}/"))],
             Duration::from_secs(1),
         ),
         volume_fee: Some(VolumeFeeConfig {
@@ -1340,7 +1371,7 @@ async fn quote_converts_a_sell_orders_fee_at_both_native_prices() {
     .await;
     let api = Api {
         quoter: Quoter::new(
-            vec![format!("http://{driver}/").parse().unwrap()],
+            vec![quote_driver(format!("http://{driver}/"))],
             Duration::from_secs(1),
         ),
         prices: spawn_mock_autopilot(|mint| {
@@ -1382,7 +1413,7 @@ async fn quote_rejects_a_sell_amount_under_its_fee() {
     }))
     .await;
     let addr = spawn_server_with(Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     ))
     .await;
@@ -1408,7 +1439,7 @@ async fn quote_rejects_a_fill_the_cost_swallows() {
     }))
     .await;
     let addr = spawn_server_with(Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     ))
     .await;
@@ -1488,7 +1519,7 @@ async fn quote_without_a_native_price_is_no_liquidity() {
     .await;
     let api = Api {
         quoter: Quoter::new(
-            vec![format!("http://{driver}/").parse().unwrap()],
+            vec![quote_driver(format!("http://{driver}/"))],
             Duration::from_secs(1),
         ),
         prices: spawn_mock_autopilot(|_| None).await,
@@ -1580,7 +1611,7 @@ async fn solana_db_quote_stores_the_route_without_the_fee_on_top() {
     let api = Api {
         pool: pool.clone(),
         quoter: Quoter::new(
-            vec![format!("http://{driver}/").parse().unwrap()],
+            vec![quote_driver(format!("http://{driver}/"))],
             Duration::from_secs(1),
         ),
         ..mock_api().await
@@ -1651,7 +1682,7 @@ async fn solana_db_quote_is_persisted() {
     let api = Api {
         pool: pool.clone(),
         quoter: Quoter::new(
-            vec![format!("http://{driver}/").parse().unwrap()],
+            vec![quote_driver(format!("http://{driver}/"))],
             Duration::from_secs(1),
         ),
         prices: spawn_mock_autopilot(move |mint| {
@@ -1919,7 +1950,7 @@ async fn spawn_sponsored_server_with(
 ) -> SocketAddr {
     let driver = spawn_routeless_driver().await;
     let quoter = Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     );
     spawn_sponsored_quoting_server(pool, funder, mocks, quoter).await
@@ -2717,6 +2748,11 @@ async fn create_order_checks_the_app_data() {
         ),
         (None, Some(hash_hex.as_str()), "InvalidRequestBody"),
         (Some("[]"), None, "InvalidAppData"),
+        (
+            Some(r#"{"metadata":{"partnerFee":{"bps":50}}}"#),
+            None,
+            "InvalidAppData",
+        ),
     ] {
         let (status, kind) =
             post_order_body(addr, body(&transaction, app_data, app_data_hash)).await;
@@ -3985,7 +4021,7 @@ async fn solana_db_create_order_skips_a_stored_quote_without_prices() {
     }))
     .await;
     let quoter = Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     );
     let addr = spawn_sponsored_quoting_server(
@@ -4040,7 +4076,7 @@ async fn solana_db_create_order_quotes_an_order_no_stored_quote_matches() {
     }))
     .await;
     let quoter = Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     );
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
@@ -4116,7 +4152,7 @@ async fn solana_db_create_order_places_an_order_its_fresh_quote_cannot_net() {
     }))
     .await;
     let quoter = Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     );
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
@@ -4158,9 +4194,9 @@ async fn solana_db_create_order_rejects_an_order_a_driver_failed_to_quote() {
     let routeless = spawn_routeless_driver().await;
     let quoter = Quoter::new(
         vec![
-            format!("http://{routeless}/").parse().unwrap(),
+            quote_driver(format!("http://{routeless}/")),
             // Nothing listens here.
-            "http://127.0.0.1:1/".parse().unwrap(),
+            quote_driver("http://127.0.0.1:1/"),
         ],
         Duration::from_secs(1),
     );
@@ -4207,7 +4243,7 @@ async fn solana_db_create_order_links_a_native_buy_quoted_under_the_payout_floor
     }))
     .await;
     let quoter = Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     );
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
@@ -4713,6 +4749,19 @@ async fn solana_db_orders_report_a_dead_creation_as_expired() {
             .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["status"], "expired");
+
+    let addr = spawn_sponsored_server(pool, funder, true).await;
+    let found: Vec<serde_json::Value> = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/orders/by_uids"))
+        .json(&[&uid])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["order"]["status"], "expired");
 }
 
 /// Spawn the API server over `pool`, without sponsoring.
@@ -4754,6 +4803,11 @@ async fn app_data_rejects_invalid_uploads() {
         ("/api/v1/app_data", "not json", "AppDataInvalid"),
         ("/api/v1/app_data", "[]", "AppDataInvalid"),
         ("/api/v1/app_data", oversized.as_str(), "AppDataInvalid"),
+        (
+            "/api/v1/app_data",
+            r#"{"metadata":{"partnerFee":{"bps":50}}}"#,
+            "AppDataInvalid",
+        ),
         (other.as_str(), "{}", "AppDataHashMismatch"),
         ("/api/v1/app_data/0x11", "{}", "InvalidAppDataHash"),
     ] {
@@ -4870,7 +4924,7 @@ async fn spawn_on_chain_quoting_server(pool: PgPool, quoter: Quoter) {
 async fn routeless_quoter() -> Quoter {
     let driver = spawn_routeless_driver().await;
     Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     )
 }
@@ -5084,7 +5138,7 @@ async fn solana_db_on_chain_order_links_a_fresh_quote() {
     }))
     .await;
     let quoter = Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     );
     let uid = [0x11; 32];
@@ -5161,7 +5215,7 @@ async fn solana_db_on_chain_order_is_quoted_once_while_its_quote_is_slow() {
     )
     .await;
     let quoter = Quoter::new(
-        vec![format!("http://{driver}/").parse().unwrap()],
+        vec![quote_driver(format!("http://{driver}/"))],
         Duration::from_secs(1),
     );
     let uid = [0x11; 32];
@@ -5206,7 +5260,7 @@ async fn solana_db_on_chain_order_is_quoted_by_one_of_several_orderbooks() {
     .await;
     let quoter = || {
         Quoter::new(
-            vec![format!("http://{driver}/").parse().unwrap()],
+            vec![quote_driver(format!("http://{driver}/"))],
             Duration::from_secs(1),
         )
     };

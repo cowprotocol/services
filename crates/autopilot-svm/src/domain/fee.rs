@@ -1,7 +1,8 @@
-//! Which protocol fee policies apply to an order.
+//! Which fee policies an order is charged: the protocol's and its partners'.
 
 use {
     crate::domain::auction::Order,
+    app_data::solana::ProtocolAppData,
     chain_types::solana::{Pubkey, Solana},
     chrono::{DateTime, Utc},
     configs::autopilot::fee_policy::{
@@ -10,30 +11,80 @@ use {
         FeePolicyKind,
         FeePolicyOrderClass,
     },
+    fee_engine::{Fee, FeeFactor, PartnerFee},
 };
 
-/// A protocol fee policy as the driver applies it to a fill.
+/// A fee policy as the driver applies it to a fill.
 pub type FeePolicy = protocol_fees::FeePolicy<Solana>;
+
+/// A fee policy together with the party it is charged for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PolicyWithOrigin {
+    pub policy: FeePolicy,
+    pub origin: Origin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Configured by the protocol.
+    Protocol,
+    /// Requested by a partner via the order's app data.
+    Partner,
+}
 
 /// The quote an order was placed against. The quote's execution cost is
 /// netted into its amounts, so `fee` is zero.
 pub type Quote = protocol_fees::Quote<Solana>;
 
-/// The configured protocol fee policies, the EVM autopilot's `[fee-policies]`
-/// section. A policy applies by the order's class: market when the linked
-/// quote meets the order's limit, limit otherwise.
+/// The configured fee policies, the EVM autopilot's `[fee-policies]`
+/// section. A protocol policy applies by the order's class: market when the
+/// linked quote meets the order's limit, limit otherwise.
 #[derive(Clone, Debug, Default)]
 pub struct ProtocolFees {
     config: FeePoliciesConfig,
+    /// The share of an order's volume that its partner fees may take
+    /// together. `None` charges no partner fee.
+    max_partner_fee: Option<FeeFactor>,
 }
 
 impl ProtocolFees {
     pub fn new(config: FeePoliciesConfig) -> Self {
-        Self { config }
+        let max_partner_fee = config
+            .max_partner_fee
+            .map(|cap| FeeFactor::try_from(cap.get()).expect("a config factor is in [0, 1)"));
+        Self {
+            config,
+            max_partner_fee,
+        }
     }
 
-    /// The policies that apply to `order` at `now`, in application order.
-    pub fn apply(&self, order: &Order, now: DateTime<Utc>) -> Vec<FeePolicy> {
+    /// The fee policies of `order` at `now`, in application order: the
+    /// protocol's, then the partner fees its app data asks for, capped
+    /// together at `max-partner-fee`.
+    pub fn policies(&self, order: &Order, now: DateTime<Utc>) -> Vec<PolicyWithOrigin> {
+        let quote = reference_quote(order.sell_amount, order.quote);
+        let protocol = self
+            .protocol_policies(order, now)
+            .into_iter()
+            .map(|policy| PolicyWithOrigin {
+                policy,
+                origin: Origin::Protocol,
+            });
+        let partner = self
+            .max_partner_fee
+            .map(|cap| fee_engine::partner_fees(&partner_fees(&order.protocol_app_data), cap))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|fee| PolicyWithOrigin {
+                policy: policy(fee, quote),
+                origin: Origin::Partner,
+            });
+        protocol.chain(partner).collect()
+    }
+
+    /// The protocol's policies that apply to `order` at `now`, in application
+    /// order.
+    fn protocol_policies(&self, order: &Order, now: DateTime<Utc>) -> Vec<FeePolicy> {
         let quote = reference_quote(order.sell_amount, order.quote);
         let in_market = in_market(order, &quote);
         self.policies_at(now)
@@ -76,6 +127,56 @@ impl ProtocolFees {
             }
             _ => &self.config.policies,
         }
+    }
+}
+
+/// The partner fees of the app data, for the engine to cap.
+fn partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
+    protocol
+        .partner_fee
+        .iter()
+        .map(|fee| match fee.policy {
+            app_data::FeePolicy::Volume { bps } => PartnerFee::Volume { bps },
+            app_data::FeePolicy::Surplus {
+                bps,
+                max_volume_bps,
+            } => PartnerFee::Surplus {
+                bps,
+                max_volume_bps,
+            },
+            app_data::FeePolicy::PriceImprovement {
+                bps,
+                max_volume_bps,
+            } => PartnerFee::PriceImprovement {
+                bps,
+                max_volume_bps,
+            },
+        })
+        .collect()
+}
+
+/// A capped partner fee as a policy. A price improvement fee measures the
+/// fill against `quote`.
+fn policy(fee: Fee, quote: Quote) -> FeePolicy {
+    match fee {
+        Fee::Volume { factor } => FeePolicy::Volume {
+            factor: factor.to_f64(),
+        },
+        Fee::Surplus {
+            factor,
+            max_volume_factor,
+        } => FeePolicy::Surplus {
+            factor: factor.to_f64(),
+            max_volume_factor: max_volume_factor.to_f64(),
+        },
+        Fee::PriceImprovement {
+            factor,
+            max_volume_factor,
+        } => FeePolicy::PriceImprovement {
+            factor: factor.to_f64(),
+            max_volume_factor: max_volume_factor.to_f64(),
+            quote,
+        },
     }
 }
 
@@ -129,6 +230,30 @@ mod tests {
             sell_balance: None,
             quote,
             protocol_fees: Vec::new(),
+            protocol_app_data: Default::default(),
+        }
+    }
+
+    /// An unlinked sell order whose app data asks for `partner_fees`.
+    fn asking(partner_fees: &[app_data::FeePolicy]) -> Order {
+        let partner_fee = partner_fees
+            .iter()
+            .cloned()
+            .map(|policy| app_data::PartnerFee {
+                policy,
+                recipient: Default::default(),
+            })
+            .collect();
+        Order {
+            protocol_app_data: ProtocolAppData { partner_fee },
+            ..order(OrderKind::Sell, None)
+        }
+    }
+
+    fn partner(policy: FeePolicy) -> PolicyWithOrigin {
+        PolicyWithOrigin {
+            policy,
+            origin: Origin::Partner,
         }
     }
 
@@ -167,7 +292,8 @@ mod tests {
     fn a_policy_applies_by_the_orders_class() {
         let fees = from_toml(BY_CLASS);
         let now = Utc::now();
-        let market = fees.apply(&order(OrderKind::Sell, Some(quote(1_000, 2_000))), now);
+        let market =
+            fees.protocol_policies(&order(OrderKind::Sell, Some(quote(1_000, 2_000))), now);
         assert_eq!(
             market,
             vec![
@@ -187,18 +313,21 @@ mod tests {
             FeePolicy::Volume { factor: 0.001 },
         ];
         assert_eq!(
-            fees.apply(&order(OrderKind::Sell, Some(quote(1_000, 1_999))), now),
+            fees.protocol_policies(&order(OrderKind::Sell, Some(quote(1_000, 1_999))), now),
             limit
         );
-        assert_eq!(fees.apply(&order(OrderKind::Sell, None), now), limit);
+        assert_eq!(
+            fees.protocol_policies(&order(OrderKind::Sell, None), now),
+            limit
+        );
         // A buy order compares the same rate.
         assert!(matches!(
-            fees.apply(&order(OrderKind::Buy, Some(quote(999, 2_000))), now)[..],
+            fees.protocol_policies(&order(OrderKind::Buy, Some(quote(999, 2_000))), now)[..],
             [FeePolicy::PriceImprovement { quote: linked, .. }, FeePolicy::Volume { .. }]
                 if linked == quote(999, 2_000)
         ));
         assert_eq!(
-            fees.apply(&order(OrderKind::Buy, Some(quote(1_001, 2_000))), now),
+            fees.protocol_policies(&order(OrderKind::Buy, Some(quote(1_001, 2_000))), now),
             limit
         );
     }
@@ -215,7 +344,7 @@ mod tests {
             "#,
         );
         assert_eq!(
-            fees.apply(&order(OrderKind::Sell, None), Utc::now()),
+            fees.protocol_policies(&order(OrderKind::Sell, None), Utc::now()),
             vec![FeePolicy::PriceImprovement {
                 factor: 0.3,
                 max_volume_factor: 0.01,
@@ -246,7 +375,7 @@ mod tests {
             "#,
         );
         let order = order(OrderKind::Sell, None);
-        let at = |timestamp: &str| fees.apply(&order, timestamp.parse().unwrap());
+        let at = |timestamp: &str| fees.protocol_policies(&order, timestamp.parse().unwrap());
         assert_eq!(
             at("2025-12-31T23:59:59Z"),
             vec![FeePolicy::Volume { factor: 0.001 }]
@@ -267,7 +396,7 @@ mod tests {
             "#,
         );
         assert_eq!(
-            empty_upcoming.apply(&order, "2026-06-01T00:00:00Z".parse().unwrap()),
+            empty_upcoming.protocol_policies(&order, "2026-06-01T00:00:00Z".parse().unwrap()),
             vec![FeePolicy::Volume { factor: 0.001 }]
         );
     }
@@ -276,8 +405,174 @@ mod tests {
     fn no_config_means_no_policies() {
         assert!(
             ProtocolFees::default()
-                .apply(&order(OrderKind::Sell, Some(quote(1, 1))), Utc::now())
+                .protocol_policies(&order(OrderKind::Sell, Some(quote(1, 1))), Utc::now())
                 .is_empty()
+        );
+    }
+
+    /// Under a 1% cap the asks of 0.6% and 0.3% both fit: the first leaves
+    /// `1.01 / 1.006 - 1`, about 0.4%.
+    #[test]
+    fn partner_fees_follow_the_protocol_fees() {
+        let fees = from_toml(
+            r#"
+            max-partner-fee = 0.01
+
+            [[policies]]
+            kind.volume = { factor = 0.001 }
+            order-class = "any"
+            "#,
+        );
+        let order = asking(&[
+            app_data::FeePolicy::Volume { bps: 60 },
+            app_data::FeePolicy::Surplus {
+                bps: 5_000,
+                max_volume_bps: 30,
+            },
+        ]);
+        assert_eq!(
+            fees.policies(&order, Utc::now()),
+            vec![
+                PolicyWithOrigin {
+                    policy: FeePolicy::Volume { factor: 0.001 },
+                    origin: Origin::Protocol,
+                },
+                partner(FeePolicy::Volume { factor: 0.006 }),
+                partner(FeePolicy::Surplus {
+                    factor: 0.5,
+                    max_volume_factor: 0.003,
+                }),
+            ]
+        );
+    }
+
+    /// A fee past the cap stays, with a zero share, as on EVM.
+    #[test]
+    fn partner_fees_share_the_cap() {
+        let fees = from_toml("max-partner-fee = 0.01");
+        let order = asking(&[
+            app_data::FeePolicy::Volume { bps: 200 },
+            app_data::FeePolicy::Volume { bps: 50 },
+        ]);
+        assert_eq!(
+            fees.policies(&order, Utc::now()),
+            vec![
+                partner(FeePolicy::Volume { factor: 0.01 }),
+                partner(FeePolicy::Volume { factor: 0.0 }),
+            ]
+        );
+    }
+
+    /// The driver refuses a whole auction over one factor outside `[0, 1)`.
+    #[test]
+    fn no_ask_leaves_the_factor_range() {
+        let fees = from_toml("max-partner-fee = 0.99");
+        let order = asking(&[
+            app_data::FeePolicy::Surplus {
+                bps: u64::MAX,
+                max_volume_bps: u64::MAX,
+            },
+            app_data::FeePolicy::PriceImprovement {
+                bps: 10_000,
+                max_volume_bps: 10_000,
+            },
+            app_data::FeePolicy::Volume { bps: u64::MAX },
+        ]);
+        let policies = fees.policies(&order, Utc::now());
+        assert_eq!(policies.len(), 3);
+        for PolicyWithOrigin { policy, .. } in policies {
+            let factors = match policy {
+                FeePolicy::Volume { factor } => vec![factor],
+                FeePolicy::Surplus {
+                    factor,
+                    max_volume_factor,
+                }
+                | FeePolicy::PriceImprovement {
+                    factor,
+                    max_volume_factor,
+                    ..
+                } => vec![factor, max_volume_factor],
+            };
+            assert!(
+                factors.iter().all(|factor| (0.0..1.0).contains(factor)),
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_cap_no_partner_fee_is_charged() {
+        let order = asking(&[app_data::FeePolicy::Volume { bps: 60 }]);
+        let now = Utc::now();
+        assert!(ProtocolFees::default().policies(&order, now).is_empty());
+        let fees = from_toml(
+            r#"
+            [[policies]]
+            kind.volume = { factor = 0.001 }
+            order-class = "any"
+            "#,
+        );
+        assert_eq!(
+            fees.policies(&order, now),
+            vec![PolicyWithOrigin {
+                policy: FeePolicy::Volume { factor: 0.001 },
+                origin: Origin::Protocol,
+            }]
+        );
+    }
+
+    /// Like a protocol one: the linked quote, or the zero-buy reference.
+    #[test]
+    fn a_partner_price_improvement_fee_carries_the_orders_quote() {
+        let fees = from_toml("max-partner-fee = 0.01");
+        let ask = app_data::FeePolicy::PriceImprovement {
+            bps: 2_000,
+            max_volume_bps: 40,
+        };
+        let charged = |quote| {
+            vec![partner(FeePolicy::PriceImprovement {
+                factor: 0.2,
+                max_volume_factor: 0.004,
+                quote,
+            })]
+        };
+        let linked = Order {
+            quote: Some(quote(1_000, 2_000)),
+            ..asking(std::slice::from_ref(&ask))
+        };
+        let now = Utc::now();
+        assert_eq!(fees.policies(&linked, now), charged(quote(1_000, 2_000)));
+        assert_eq!(
+            fees.policies(&asking(&[ask]), now),
+            charged(reference_quote(1_000, None))
+        );
+    }
+
+    #[test]
+    fn a_document_asks_for_its_partner_fees_in_order() {
+        let recipient = solana_sdk::pubkey::Pubkey::new_unique();
+        let document = format!(
+            r#"{{"metadata":{{"partnerFee":[
+                {{"bps":25,"recipient":"{recipient}"}},
+                {{"volumeBps":10,"recipient":"{recipient}"}},
+                {{"surplusBps":5000,"maxVolumeBps":30,"recipient":"{recipient}"}},
+                {{"priceImprovementBps":2000,"maxVolumeBps":40,"recipient":"{recipient}"}}
+            ]}}}}"#
+        );
+        assert_eq!(
+            partner_fees(&app_data::solana::parse(document.as_bytes()).unwrap()),
+            vec![
+                PartnerFee::Volume { bps: 25 },
+                PartnerFee::Volume { bps: 10 },
+                PartnerFee::Surplus {
+                    bps: 5_000,
+                    max_volume_bps: 30,
+                },
+                PartnerFee::PriceImprovement {
+                    bps: 2_000,
+                    max_volume_bps: 40,
+                },
+            ]
         );
     }
 }
