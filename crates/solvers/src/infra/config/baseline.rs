@@ -47,6 +47,11 @@ struct Config {
     #[serde(default = "default_flashloan_gas_cost")]
     flashloan_gas_cost: u64,
 
+    /// Whether to internalize the solution interactions using the Settlement
+    /// contract buffers.
+    #[serde(default = "default_internalize_interactions")]
+    internalize_interactions: bool,
+
     /// The amount of the native token to use to estimate native price of a
     /// token
     native_token_price_estimation_amount: eth::U256,
@@ -96,6 +101,7 @@ pub async fn load(path: &Path) -> solver::Config {
         max_partial_attempts: config.max_partial_attempts,
         solution_gas_offset: config.solution_gas_offset.into(),
         flashloan_gas_cost: eth::Gas(eth::U256::from(config.flashloan_gas_cost)),
+        internalize_interactions: config.internalize_interactions,
         native_token_price_estimation_amount: config.native_token_price_estimation_amount,
         uni_v3_node_url: config.uni_v3_node_url,
         ethrpc: ethrpc::Config {
@@ -123,4 +129,8 @@ fn default_flashloan_gas_cost() -> u64 {
     // flashloan orders (with the `solution-gas-offset` configured at the
     // time).
     625_000
+}
+
+fn default_internalize_interactions() -> bool {
+    true
 }
