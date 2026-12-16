@@ -742,7 +742,7 @@ pub enum AccessLists {
     /// Lets smart contract wallets receive native ETH payouts within the 2300
     /// gas stipend, like the access lists the driver submits with.
     EthTransfers,
-    /// Covers everything the settlement touches. Falls back to
+    /// Tries to cover everything the settlement touches. Falls back to
     /// [`AccessLists::EthTransfers`] if computing it fails without finding
     /// anything, e.g. because the node doesn't support state overrides for
     /// `eth_createAccessList` (Avalanche).

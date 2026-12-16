@@ -34,7 +34,6 @@ use {
     number::serialization::HexOrDecimalU256,
     serde::{Deserialize, Serialize},
     serde_with::serde_as,
-    std::collections::HashSet,
 };
 
 pub type EncodedTrade = (
@@ -549,12 +548,18 @@ pub(crate) async fn finish_simulation_builder(
                 eth_payout_access_list(&builder.orders, &inputs.simulator, block).await;
         }
         Some(AccessLists::Full) => {
-            if let Err(err) = inputs.add_full_access_list().await {
+            let result = if inputs.simulator.0.chain_id == chain::Chain::Avalanche.id() {
+                Err(anyhow::anyhow!(
+                    "no avalanche client supports state overrides for eth_createAccessList"
+                ))
+            } else {
+                inputs.add_full_access_list().await
+            };
+
+            if let Err(err) = result {
                 tracing::warn!(?err, "failed to compute full access list");
-                // Most likely the node doesn't support state overrides for
-                // `eth_createAccessList` (e.g. Avalanche). Smart contract
-                // wallets still need the ETH payout access lists to receive
-                // native ETH.
+                // Smart contract wallets still need the ETH payout access
+                // lists to receive native ETH.
                 if inputs.access_list.is_empty() {
                     inputs.access_list =
                         eth_payout_access_list(&builder.orders, &inputs.simulator, block).await;
@@ -576,22 +581,20 @@ async fn eth_payout_access_list(
     simulator: &SettlementSimulator,
     block: u64,
 ) -> AccessList {
-    let receivers: HashSet<Address> = orders
+    let futures = orders
         .iter()
         .filter(|order| order.data.buy_token == BUY_ETH_ADDRESS)
         .map(|order| order.data.receiver.resolve(order.owner))
-        .collect();
-
-    let access_lists =
-        futures::future::join_all(receivers.into_iter().map(|receiver| async move {
+        .map(|receiver| async move {
             eth_transfer_access_list(simulator, receiver, block)
                 .await
                 .inspect_err(|err| {
                     tracing::debug!(?err, ?receiver, "failed to compute ETH payout access list")
                 })
                 .ok()
-        }))
-        .await;
+        });
+
+    let access_lists = futures::future::join_all(futures).await;
 
     access_lists
         .into_iter()
