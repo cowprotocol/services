@@ -19,9 +19,8 @@ const QUOTE_PATH: &str = "swap/v1/quote";
 const SWAP_INSTRUCTIONS_PATH: &str = "swap/v1/swap-instructions";
 const BUILD_PATH: &str = "swap/v2/build";
 
-/// Jupiter's quote direction: the `swapMode` query value, echoed back in the
-/// response.
-#[derive(Clone, Copy, Deserialize)]
+/// Jupiter's quote direction: the `swapMode` query value.
+#[derive(Clone, Copy)]
 pub enum SwapMode {
     ExactIn,
     ExactOut,
@@ -79,14 +78,14 @@ impl Jupiter {
                     Side::Buy => return Err(Error::OrderNotSupported),
                 };
                 let raw = self.fetch_quote(order, swap_mode).await?;
-                parse_v1_quote(raw, order.buy_destination)
+                parse_quote(raw, order.buy_destination)
             }
             JupiterApiVersion::V2 => {
                 if order.side == Side::Buy {
                     return Err(Error::OrderNotSupported);
                 }
                 let raw = self.build(order, taker).await?;
-                parse_v2_quote(raw, order.buy_destination)
+                parse_quote(raw, order.buy_destination)
             }
         }
     }
@@ -263,50 +262,20 @@ impl std::fmt::Display for SentRequest {
     }
 }
 
-/// Jupiter's `inAmount` and `outAmount` are what it expects the route to
-/// move. Its swap instruction enforces only `otherAmountThreshold`, that
-/// expectation moved by `slippageBps`. The settlement program pays the
-/// promised amount out of the buffer the swap delivers into, so a promise
-/// above the enforced bound reverts the payout whenever the pool moves
-/// between the quote and the landing and the buffer held less than the gap.
-/// The quote promises the bound and keeps `outAmount` as the expected output.
+/// The quote of a v1 `/quote` or v2 `/build` response: Jupiter's `inAmount`
+/// and `outAmount`, what it expects the route to move.
 ///
-/// The program recomputes that bound on chain from the quoted amount and
-/// `slippageBps`; its rounding is not published and may differ from the API's
-/// by one atom. Stepping the promise one atom past the threshold on each side
-/// keeps it within the bound under either rounding.
-fn parse_v1_quote(raw: serde_json::Value, destination: Pubkey) -> Result<Quote, Error> {
+/// The swap instruction enforces only `otherAmountThreshold`, that
+/// expectation moved by `slippageBps`. A swap that lands short within that
+/// bound still executes: a sell then pays the gap out of the buy-mint buffer
+/// and a buy swaps it out of the payer's sell ATA, and the settlement
+/// reverts when they hold less.
+fn parse_quote(raw: serde_json::Value, destination: Pubkey) -> Result<Quote, Error> {
     let amounts = dto::QuoteAmounts::deserialize(&raw)
-        .map_err(|err| Error::BadResponse(format!("quote: {err}")))?;
-    let (in_amount, out_amount) = match amounts.swap_mode {
-        SwapMode::ExactIn => (
-            amounts.in_amount,
-            amounts.other_amount_threshold.saturating_sub(1),
-        ),
-        SwapMode::ExactOut => (
-            amounts.other_amount_threshold.saturating_add(1),
-            amounts.out_amount,
-        ),
-    };
-    Ok(Quote {
-        in_amount,
-        out_amount,
-        expected_out_amount: amounts.out_amount,
-        destination,
-        raw,
-    })
-}
-
-/// The v2 counterpart of [`parse_v1_quote`]: `/build` is always ExactIn, so
-/// the promise is one atom below `otherAmountThreshold`, for the same
-/// reasons, and `outAmount` is the expected output.
-fn parse_v2_quote(raw: serde_json::Value, destination: Pubkey) -> Result<Quote, Error> {
-    let amounts = dto::BuildAmounts::deserialize(&raw)
         .map_err(|err| Error::BadResponse(format!("quote: {err}")))?;
     Ok(Quote {
         in_amount: amounts.in_amount,
-        out_amount: amounts.other_amount_threshold.saturating_sub(1),
-        expected_out_amount: amounts.out_amount,
+        out_amount: amounts.out_amount,
         destination,
         raw,
     })
@@ -473,7 +442,6 @@ mod tests {
         let quote = Quote {
             in_amount: 1,
             out_amount: 1,
-            expected_out_amount: 1,
             destination: taker(),
             raw: serde_json::json!({"inAmount": "1"}),
         };
@@ -530,53 +498,44 @@ mod tests {
     }
 
     #[test]
-    fn v1_sell_quote_commits_to_the_output_threshold() {
+    fn sell_quote_bids_the_expected_output() {
         let raw = serde_json::json!({
             "inAmount": "5000000",
             "outAmount": "483111998",
             "otherAmountThreshold": "480696439",
             "swapMode": "ExactIn",
         });
-        let quote = parse_v1_quote(raw, taker()).unwrap();
+        let quote = parse_quote(raw, taker()).unwrap();
         assert_eq!(
             (quote.in_amount, quote.out_amount),
-            (5_000_000, 480_696_438)
+            (5_000_000, 483_111_998)
         );
-        assert_eq!(quote.expected_out_amount, 483_111_998);
     }
 
     #[test]
-    fn v1_buy_quote_commits_to_the_input_threshold() {
+    fn buy_quote_bids_the_expected_input() {
         let raw = serde_json::json!({
             "inAmount": "1000",
             "outAmount": "1000000",
             "otherAmountThreshold": "1005",
             "swapMode": "ExactOut",
         });
-        let quote = parse_v1_quote(raw, taker()).unwrap();
-        assert_eq!((quote.in_amount, quote.out_amount), (1_006, 1_000_000));
-        assert_eq!(quote.expected_out_amount, 1_000_000);
+        let quote = parse_quote(raw, taker()).unwrap();
+        assert_eq!((quote.in_amount, quote.out_amount), (1_000, 1_000_000));
     }
 
     #[test]
-    fn v1_quote_without_amounts_is_a_bad_response() {
-        let result = parse_v1_quote(serde_json::json!({}), taker());
-        assert!(matches!(result, Err(Error::BadResponse(_))));
-    }
-
-    #[test]
-    fn v2_quote_commits_to_the_output_threshold() {
-        let quote = parse_v2_quote(build_response(serde_json::Value::Null), taker()).unwrap();
+    fn v2_quote_bids_the_expected_output() {
+        let quote = parse_quote(build_response(serde_json::Value::Null), taker()).unwrap();
         assert_eq!(
             (quote.in_amount, quote.out_amount),
-            (5_000_000, 480_696_438)
+            (5_000_000, 483_111_998)
         );
-        assert_eq!(quote.expected_out_amount, 483_111_998);
     }
 
     #[test]
-    fn v2_quote_without_amounts_is_a_bad_response() {
-        let result = parse_v2_quote(serde_json::json!({}), taker());
+    fn quote_without_amounts_is_a_bad_response() {
+        let result = parse_quote(serde_json::json!({}), taker());
         assert!(matches!(result, Err(Error::BadResponse(_))));
     }
 
@@ -587,7 +546,7 @@ mod tests {
             (serde_json::Value::Null, vec![1, 2]),
             (instruction(3, &[3]), vec![1, 2, 3]),
         ] {
-            let quote = parse_v2_quote(build_response(cleanup), taker()).unwrap();
+            let quote = parse_quote(build_response(cleanup), taker()).unwrap();
             let swap = jupiter.swap(&quote, &taker()).await.unwrap();
             assert_eq!(
                 (swap.in_amount, swap.out_amount),
@@ -612,7 +571,7 @@ mod tests {
         let jupiter = jupiter(JupiterApiVersion::V2, false);
         let mut raw = build_response(serde_json::Value::Null);
         raw.as_object_mut().unwrap().remove("swapInstruction");
-        let quote = parse_v2_quote(raw, taker()).unwrap();
+        let quote = parse_quote(raw, taker()).unwrap();
         let result = jupiter.swap(&quote, &taker()).await;
         assert!(matches!(result, Err(Error::BadResponse(_))));
     }
