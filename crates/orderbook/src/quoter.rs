@@ -299,8 +299,9 @@ impl QuoteHandler {
         self.order_validator.partial_validate(order).await?;
 
         // EthFlow orders only carry the app-data hash on-chain, so keep the
-        // document for when the order gets indexed. Detached, because the user
-        // still has to sign and mine the order after getting the quote.
+        // document for when the order gets indexed. The quote doesn't wait for
+        // the write. It only has to land before the indexing, and that waits
+        // for the user to sign and mine the order.
         if let OrderCreationAppData::Full { full } | OrderCreationAppData::Both { full, .. } =
             &request.app_data
         {
