@@ -1,6 +1,7 @@
 //! Token symbols, read from the mints' on-chain metadata.
 
 use {
+    borsh::BorshDeserialize,
     cow_settlement_interface::data::intent::ENCODED_NATIVE_SOL_TRANSFER,
     cow_solana_rpc::SolanaRPC,
     moka::sync::Cache,
@@ -18,7 +19,7 @@ use {
 const METAPLEX: Pubkey = Pubkey::from_str_const("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
 
 /// How long a mint's symbol is kept. Symbols almost never change.
-const SYMBOL_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const SYMBOL_TTL: Duration = Duration::from_hours(24);
 
 /// How many mints the cache keeps.
 const CACHE_CAPACITY: u64 = 10_000;
@@ -65,15 +66,15 @@ impl Symbols {
     /// Read the symbols of `mints` and their Metaplex metadata in one call.
     /// A failed read caches nothing.
     async fn read(&self, mints: &[Pubkey]) {
-        let accounts = match self
+        let accounts = self
             .rpc
             .multiple_accounts(
                 mints
                     .iter()
                     .flat_map(|mint| [*mint, metaplex_address(mint)]),
             )
-            .await
-        {
+            .await;
+        let accounts = match accounts {
             Ok(accounts) => accounts,
             Err(err) => {
                 tracing::debug!(?err, "token symbols not read");
@@ -94,13 +95,14 @@ fn symbol(mint: &Pubkey, accounts: &HashMap<Pubkey, Account>) -> Option<String> 
         let metadata = state.get_variable_len_extension::<TokenMetadata>().ok()?;
         Some(metadata.symbol)
     });
+    let on_missing_extension = || {
+        let account = accounts.get(&metaplex_address(mint))?;
+        (account.owner == METAPLEX)
+            .then(|| metaplex_symbol(&account.data))
+            .flatten()
+    };
     extension
-        .or_else(|| {
-            let account = accounts.get(&metaplex_address(mint))?;
-            (account.owner == METAPLEX)
-                .then(|| metaplex_symbol(&account.data))
-                .flatten()
-        })
+        .or_else(on_missing_extension)
         .map(|symbol| symbol.trim_matches(char::from(0)).trim().to_owned())
         .filter(|symbol| !symbol.is_empty())
 }
@@ -110,24 +112,20 @@ fn metaplex_address(mint: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"metadata", METAPLEX.as_ref(), mint.as_ref()], &METAPLEX).0
 }
 
-/// The symbol in a Metaplex metadata account: after the key (1 byte), the
-/// update authority and the mint (32 bytes each) and the name come the
-/// symbol, each string a little-endian `u32` length and its bytes.
-fn metaplex_symbol(data: &[u8]) -> Option<String> {
-    let rest = data.get(1 + 32 + 32..)?;
-    let (_name, rest) = borsh_string(rest)?;
-    let (symbol, _) = borsh_string(rest)?;
-    Some(symbol)
+/// The start of a Metaplex metadata account, up to the symbol.
+#[derive(BorshDeserialize)]
+struct MetaplexMetadata {
+    _key: u8,
+    _update_authority: [u8; 32],
+    _mint: [u8; 32],
+    _name: String,
+    symbol: String,
 }
 
-/// The string at the start of `data` and the bytes after it.
-fn borsh_string(data: &[u8]) -> Option<(String, &[u8])> {
-    let len = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
-    let bytes = data.get(4..4usize.checked_add(len)?)?;
-    Some((
-        String::from_utf8_lossy(bytes).into_owned(),
-        &data[4 + len..],
-    ))
+/// The symbol in a Metaplex metadata account.
+fn metaplex_symbol(data: &[u8]) -> Option<String> {
+    let metadata = MetaplexMetadata::deserialize(&mut &data[..]).ok()?;
+    Some(metadata.symbol)
 }
 
 #[cfg(test)]
