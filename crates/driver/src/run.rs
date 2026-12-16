@@ -173,6 +173,22 @@ fn simulator(
             cfg, blocks,
         ));
     }
+    if let Some(wrapper) = config.contracts.buffer_manager_wrapper {
+        // Simulations sign authorizations with a stand-in key; make the
+        // wrapper accept it in place of the autopilot's.
+        let account = alloy::rpc::types::state::AccountOverride {
+            state_diff: Some(
+                [(
+                    buffer_manager::AUTOPILOT_SIGNER_SLOT,
+                    buffer_manager::simulation_signer_slot_value(),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        simulator.add_static_overrides([(*wrapper, account)].into_iter().collect());
+    }
 
     simulator
 }

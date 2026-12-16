@@ -692,6 +692,7 @@ mod tests {
             settlement_contract,
             wrapped_native_token(Chain::Mainnet),
             &MockAuthenticator,
+            None,
         )
         .await
         .unwrap_err();
@@ -802,6 +803,7 @@ mod tests {
             settlement_contract,
             wrapped_native_token(Chain::Mainnet),
             &MockAuthenticator,
+            None,
         )
         .await
         .unwrap();
@@ -946,6 +948,7 @@ mod tests {
             settlement_contract,
             wrapped_native_token(Chain::Mainnet),
             &MockAuthenticator,
+            None,
         )
         .await
         .unwrap();
@@ -1122,6 +1125,7 @@ mod tests {
             settlement_contract,
             wrapped_native_token(Chain::Mainnet),
             &MockAuthenticator,
+            None,
         )
         .await
         .unwrap();
@@ -1284,6 +1288,7 @@ mod tests {
             settlement_contract,
             wrapped_native_token(Chain::Mainnet),
             &MockAuthenticator,
+            None,
         )
         .await
         .unwrap();
@@ -1458,6 +1463,7 @@ mod tests {
             settlement_contract,
             wrapped_native_token(Chain::Mainnet),
             &MockAuthenticator,
+            None,
         )
         .await
         .unwrap();
@@ -1686,6 +1692,7 @@ mod tests {
             settlement_contract,
             wrapped_native_token(Chain::Gnosis),
             &MockAuthenticator,
+            None,
         )
         .await
         .unwrap();

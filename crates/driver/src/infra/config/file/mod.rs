@@ -558,6 +558,11 @@ struct ContractsConfig {
     /// `/settle` time so that the settlement reverts on-chain if it is
     /// mined past its submission deadline.
     deadline_check: Option<eth::Address>,
+
+    /// The `BufferManagerWrapper`. When set, every settlement is wrapped in
+    /// it: simulated with a stand-in signature, and submitted with the
+    /// authorization the autopilot sends in `/settle`.
+    buffer_manager_wrapper: Option<eth::Address>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

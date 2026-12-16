@@ -1519,6 +1519,7 @@ dependencies = [
  "axum",
  "bigdecimal",
  "brotli",
+ "buffer-manager",
  "bytes",
  "bytes-hex",
  "chain",
@@ -2572,6 +2573,19 @@ checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
 dependencies = [
  "sha2 0.10.9",
  "tinyvec",
+]
+
+[[package]]
+name = "buffer-manager"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-signer",
+ "alloy-signer-local",
+ "alloy-sol-types",
+ "chain-types",
+ "protocol-fees",
+ "tokio",
 ]
 
 [[package]]
@@ -4576,6 +4590,7 @@ dependencies = [
  "balance-overrides",
  "bigdecimal",
  "brotli",
+ "buffer-manager",
  "bytes",
  "bytes-hex",
  "chain",

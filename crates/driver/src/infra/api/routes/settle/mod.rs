@@ -31,6 +31,7 @@ async fn route(
                 auction_id,
                 req.solution_id,
                 req.submission_deadline_latest_block.into(),
+                req.buffer_manager_authorization,
             )
             .await;
         result.map(|_| ()).map_err(Into::into)

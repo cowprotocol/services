@@ -28,14 +28,24 @@ use {
 pub struct Observer {
     eth: infra::Ethereum,
     persistence: infra::Persistence,
+    /// The `BufferManagerWrapper` settlements go through, if any.
+    buffer_manager_wrapper: Option<eth::Address>,
 }
 
 impl Observer {
     /// Creates a new Observer and asynchronously schedules the first update
     /// run.
-    pub fn new(eth: infra::Ethereum, persistence: infra::Persistence) -> Self {
+    pub fn new(
+        eth: infra::Ethereum,
+        persistence: infra::Persistence,
+        buffer_manager_wrapper: Option<eth::Address>,
+    ) -> Self {
         Metrics::init_settlement_math_errors();
-        Self { eth, persistence }
+        Self {
+            eth,
+            persistence,
+            buffer_manager_wrapper,
+        }
     }
 
     /// Post processes all outstanding settlements. This involves decoding the
@@ -110,6 +120,7 @@ impl Observer {
                     settlement_contract,
                     self.eth.contracts().wrapped_native_token(),
                     self.eth.contracts().authenticator(),
+                    self.buffer_manager_wrapper,
                 )
                 .await
             }

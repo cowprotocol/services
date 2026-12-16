@@ -11,4 +11,8 @@ pub struct Request {
     /// Auction ID in which the specified solution ID is competing.
     #[serde_as(as = "serde_with::DisplayFromStr")]
     pub auction_id: i64,
+    /// The signed wrapper data the driver settles with through the
+    /// `BufferManagerWrapper`: `abi.encode(authorization, signature)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_manager_authorization: Option<alloy::primitives::Bytes>,
 }

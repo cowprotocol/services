@@ -26,7 +26,17 @@ pub struct Contracts {
     /// Used to guarantee on-chain that a settlement cannot be included
     /// after its submission deadline.
     deadline_check: contracts::support::DeadlineCheck::Instance,
+
+    /// The wrapper every settlement goes through, if enabled.
+    buffer_manager: Option<BufferManager>,
     web3: Web3,
+}
+
+/// The `BufferManagerWrapper` and its EIP-712 domain.
+#[derive(Debug, Clone)]
+pub struct BufferManager {
+    pub address: eth::Address,
+    pub domain: buffer_manager::Eip712Domain,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -37,6 +47,7 @@ pub struct Addresses {
     pub balances: Option<eth::ContractAddress>,
     pub flashloan_router: Option<eth::ContractAddress>,
     pub deadline_check: Option<eth::ContractAddress>,
+    pub buffer_manager_wrapper: Option<eth::ContractAddress>,
 }
 
 impl Contracts {
@@ -106,6 +117,13 @@ impl Contracts {
             web3.provider.clone(),
         );
 
+        let buffer_manager = addresses
+            .buffer_manager_wrapper
+            .map(|address| BufferManager {
+                address: *address,
+                domain: buffer_manager::domain(chain.id(), *address),
+            });
+
         Ok(Self {
             settlement,
             vault_relayer: vault_relayer.into(),
@@ -115,6 +133,7 @@ impl Contracts {
             flashloan_router,
             balance_helper,
             deadline_check,
+            buffer_manager,
             web3: web3.clone(),
         })
     }
@@ -153,6 +172,10 @@ impl Contracts {
 
     pub fn deadline_check(&self) -> &contracts::support::DeadlineCheck::Instance {
         &self.deadline_check
+    }
+
+    pub fn buffer_manager(&self) -> Option<&BufferManager> {
+        self.buffer_manager.as_ref()
     }
 
     pub fn web3(&self) -> &Web3 {

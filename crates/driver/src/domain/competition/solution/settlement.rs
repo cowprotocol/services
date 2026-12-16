@@ -64,6 +64,10 @@ pub struct Settlement {
     /// [`Internalization::Disable`]. Fetched once in [`Settlement::new`].
     #[debug(ignore)]
     approvals_uninternalized: Vec<eth::allowance::Approval>,
+    /// The `BufferManagerWrapper` call with a stand-in authorization, for
+    /// simulations. `None` if the wrapper isn't enabled.
+    #[debug(ignore)]
+    buffer_manager_simulation: Option<simulator::encoding::WrapperCall>,
 }
 
 impl Settlement {
@@ -102,6 +106,23 @@ impl Settlement {
 
         let native_prices = auction.native_prices();
 
+        let buffer_manager_simulation = eth
+            .contracts()
+            .buffer_manager()
+            .map(|wrapper| {
+                let authorization = buffer_manager_authorization(
+                    &solution,
+                    &native_prices,
+                    auction_id,
+                    *eth.contracts().weth().address(),
+                )?;
+                Ok::<_, Error>(simulator::encoding::WrapperCall {
+                    address: wrapper.address,
+                    data: buffer_manager::simulation_wrapper_data(&authorization, &wrapper.domain),
+                })
+            })
+            .transpose()?;
+
         let (approvals_enable, approvals_disable) = futures::try_join!(
             solution.approvals(eth, Internalization::Enable),
             solution.approvals(eth, Internalization::Disable),
@@ -122,6 +143,7 @@ impl Settlement {
             Internalization::Enable,
             solution.solver().solver_native_token(),
             None,
+            buffer_manager_simulation.clone(),
         )?;
 
         // <address payable>.transfer(ETH) is allowed to use at most 2300 gas
@@ -204,6 +226,7 @@ impl Settlement {
             native_prices,
             approvals_internalized,
             approvals_uninternalized,
+            buffer_manager_simulation,
         })
     }
 
@@ -211,12 +234,29 @@ impl Settlement {
     ///
     /// If `deadline` is `Some`, an interaction will be inserted which will
     /// cause a revert when the tx gets mined after the deadline.
+    ///
+    /// With the `BufferManagerWrapper` enabled, the settlement goes through
+    /// it with `authorization`, the wrapper data the autopilot signed. A
+    /// submission (`deadline` is `Some`) needs it; otherwise a stand-in that
+    /// only simulations accept is used.
     #[instrument(name = "encode_settlement", skip_all)]
     pub fn encode(
         &self,
         eth: &Ethereum,
         deadline: Option<eth::BlockNo>,
+        authorization: Option<&alloy::primitives::Bytes>,
     ) -> Result<EncodedSettlement, Error> {
+        let buffer_manager = match (&self.buffer_manager_simulation, authorization) {
+            (None, _) => None,
+            (Some(simulation), Some(authorization)) => Some(simulator::encoding::WrapperCall {
+                address: simulation.address,
+                data: authorization.clone(),
+            }),
+            (Some(_), None) if deadline.is_some() => {
+                return Err(encoding::Error::MissingBufferManagerAuthorization.into());
+            }
+            (Some(simulation), None) => Some(simulation.clone()),
+        };
         let encode_one = |internalization| -> Result<eth::Tx, Error> {
             let approvals = match internalization {
                 Internalization::Enable => &self.approvals_internalized,
@@ -232,6 +272,7 @@ impl Settlement {
                 internalization,
                 self.solution.solver().solver_native_token(),
                 deadline,
+                buffer_manager.clone(),
             )?;
             tx.set_access_list(self.access_list.clone());
             Ok(tx)
@@ -332,6 +373,44 @@ impl Settlement {
             .map(|(token, amount)| (token, amount.into()))
             .collect()
     }
+}
+
+/// The authorization the autopilot will sign for `solution`, as the driver
+/// sees it: every traded order with its fee policies (none for JIT orders),
+/// and the native prices of the traded tokens. The driver only simulates with
+/// it; the autopilot builds and signs its own from the same data.
+fn buffer_manager_authorization(
+    solution: &Solution,
+    native_prices: &auction::Prices,
+    auction_id: auction::Id,
+    weth: eth::Address,
+) -> Result<buffer_manager::abi::SettlementAuthorization, encoding::Error> {
+    let orders = solution.trades().iter().map(|trade| {
+        let policies = trade
+            .protocol_fees()
+            .iter()
+            .map(protocol_fees::FeePolicy::from)
+            .collect();
+        buffer_manager::TradedOrder::new(&trade.uid().0.0, trade.side().into(), policies)
+    });
+    let tokens = solution
+        .trades()
+        .iter()
+        .flat_map(|trade| [trade.sell().token.into(), trade.buy().token.into()]);
+    let prices = buffer_manager::native_prices(tokens, weth, |token| {
+        native_prices.get(&token.into()).map(|price| price.0.0)
+    });
+    buffer_manager::authorization(
+        solution.solver().address(),
+        // Auction ids are never negative.
+        u64::try_from(auction_id.0).unwrap_or_default(),
+        // Simulations run in the current block; the autopilot signs the
+        // submission deadline.
+        U256::MAX,
+        orders,
+        prices,
+    )
+    .map_err(encoding::Error::BufferManagerAuthorization)
 }
 
 /// Fully-encoded settlement with all additional information the

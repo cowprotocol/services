@@ -894,7 +894,7 @@ impl Competition {
             .find(|s| s.solution().get() == solution_id && s.auction_id == auction_id)
             .cloned()
             .ok_or(Error::SolutionNotAvailable)?;
-        let encoded = settlement.encode(&self.eth, None).map_err(|err| {
+        let encoded = settlement.encode(&self.eth, None, None).map_err(|err| {
             tracing::warn!(?err, "failed to encode settlement for reveal");
             Error::EncodingFailed(err)
         })?;
@@ -911,6 +911,7 @@ impl Competition {
         auction_id: auction::Id,
         solution_id: u64,
         submission_deadline: BlockNo,
+        buffer_manager_authorization: Option<Bytes>,
     ) -> Result<Settled, Error> {
         let admission_permit = self.submitter_pool.try_admit().ok_or_else(|| {
             tracing::warn!("too many pending settlements; settle request rejected");
@@ -929,7 +930,12 @@ impl Competition {
         let handle = tokio::spawn(
             async move {
                 let result = this
-                    .process_settle_request(auction_id, solution_id, submission_deadline)
+                    .process_settle_request(
+                        auction_id,
+                        solution_id,
+                        submission_deadline,
+                        buffer_manager_authorization,
+                    )
                     .await;
                 observe::settled(this.solver.name(), &result);
                 drop(admission_permit);
@@ -954,6 +960,7 @@ impl Competition {
         auction_id: auction::Id,
         solution_id: u64,
         submission_deadline: BlockNo,
+        buffer_manager_authorization: Option<Bytes>,
     ) -> Result<Settled, Error> {
         let settlement = {
             let mut lock = self.settlements.lock().unwrap();
@@ -967,7 +974,11 @@ impl Competition {
         };
 
         let encoded = settlement
-            .encode(&self.eth, Some(submission_deadline))
+            .encode(
+                &self.eth,
+                Some(submission_deadline),
+                buffer_manager_authorization.as_ref(),
+            )
             .map_err(|err| {
                 tracing::warn!(?err, "failed to encode settlement for submission");
                 Error::EncodingFailed(err)
@@ -1037,7 +1048,7 @@ impl Competition {
 
     /// Returns whether the settlement can be executed or would revert.
     async fn simulate_settlement(&self, settlement: &Settlement) -> Result<(), SimulateError> {
-        let encoded = settlement.encode(&self.eth, None)?;
+        let encoded = settlement.encode(&self.eth, None, None)?;
         let gas_needed_for_tx = self.simulator.gas(encoded.internalized.clone()).await?;
         if gas_needed_for_tx > encoded.gas.limit {
             return Err(simulator::Error::Revert(Box::new(RevertError {

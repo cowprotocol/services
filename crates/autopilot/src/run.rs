@@ -566,8 +566,11 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     // updated in background task
     let trusted_tokens =
         AutoUpdatingTokenList::from_configuration(market_makable_token_list_configuration).await;
-    let settlement_observer =
-        crate::domain::settlement::Observer::new(eth.clone(), persistence.clone());
+    let settlement_observer = crate::domain::settlement::Observer::new(
+        eth.clone(),
+        persistence.clone(),
+        config.buffer_manager.as_ref().map(|config| config.wrapper),
+    );
 
     let mut maintenance = Maintenance::new(
         settlement_event_indexer,
@@ -634,6 +637,17 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     }
 
     let run_loop_config = run_loop::Config::from(config.run_loop);
+    let buffer_manager = match &config.buffer_manager {
+        Some(buffer_manager) => Some(Arc::new(
+            infra::BufferManager::new(
+                buffer_manager,
+                eth.chain().id(),
+                *eth.contracts().weth().address(),
+            )
+            .await,
+        )),
+        None => None,
+    };
 
     let shared_origins =
         &infra::solvers::shared_origins(config.drivers.iter().map(|driver| &driver.url));
@@ -704,6 +718,7 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         awaiter,
         wake_runloop,
         settle_coordinator,
+        buffer_manager,
     );
     run.run_forever(shutdown_controller).await;
 

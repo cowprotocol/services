@@ -33,6 +33,10 @@ pub enum Error {
     FlashloanSupportDisabled,
     #[error("both wrappers and flashloans cannot be encoded in the same auction")]
     FlashloanWrappersIncompatible,
+    #[error("could not compute the buffer manager authorization: {0:?}")]
+    BufferManagerAuthorization(chain_types::MathError),
+    #[error("the autopilot sent no buffer manager authorization to settle with")]
+    MissingBufferManagerAuthorization,
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -45,6 +49,7 @@ pub fn tx(
     internalization: settlement::Internalization,
     solver_native_token: ManageNativeToken,
     deadline_to_enforce: Option<eth::BlockNo>,
+    buffer_manager: Option<simulator::encoding::WrapperCall>,
 ) -> Result<eth::Tx, Error> {
     let mut tokens = Vec::with_capacity(solution.prices.len() + (solution.trades().len() * 2));
     let mut clearing_prices =
@@ -232,14 +237,20 @@ pub fn tx(
     // Append auction ID to settlement calldata
     settle_calldata.extend(auction_id.to_be_bytes());
     let has_flashloans = !solution.flashloans.is_empty();
-    let has_wrappers = !solution.wrappers.is_empty();
+    // The buffer manager checks that the solver calls it, so it goes first:
+    // the orders' own wrappers run inside it.
+    let wrappers: Vec<_> = buffer_manager
+        .into_iter()
+        .chain(solution.wrappers.iter().cloned())
+        .collect();
+    let has_wrappers = !wrappers.is_empty();
 
     let (to, calldata) = if has_flashloans && has_wrappers {
         return Err(Error::FlashloanWrappersIncompatible);
     } else if has_flashloans {
         encode_flashloan_settlement(solution, contracts, settle_calldata)?
     } else if has_wrappers {
-        simulator::encoding::encode_wrapper_settlement(&solution.wrappers, settle_calldata.into())
+        simulator::encoding::encode_wrapper_settlement(&wrappers, settle_calldata.into())
             .expect("wrappers is not empty")
     } else {
         (*contracts.settlement().address(), settle_calldata.into())

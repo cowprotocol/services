@@ -73,6 +73,7 @@ impl Transaction {
         settlement_contract: eth::Address,
         weth: eth::WrappedNativeToken,
         authenticator: &impl Authenticator,
+        buffer_manager_wrapper: Option<eth::Address>,
     ) -> Result<Self, Error> {
         // Find trace call to settlement contract
         let (calldata, callers) =
@@ -87,8 +88,18 @@ impl Transaction {
         // sender of the transaction. In cases of solvers using a smart
         // contract to submit solutions, the address is deduced from the
         // calldata.
+        //
+        // A settlement through the `BufferManagerWrapper` was settled by
+        // whoever called the wrapper: the wrapper only settles for callers
+        // with its `SOLVER_ROLE` and a matching autopilot authorization, and
+        // reverted calls aren't on the path. The solvers aren't on the
+        // settlement contract's allow list, but the wrapper is, so the
+        // allow list can't tell them apart.
         let block = BlockId::from(transaction.block.0);
-        let solver = find_solver_address(authenticator, callers, block).await?;
+        let solver = match wrapper_caller(&callers, buffer_manager_wrapper) {
+            Some(solver) => Some(solver),
+            None => find_solver_address(authenticator, callers, block).await?,
+        };
 
         /// Number of bytes that may be appended to the calldata to store an
         /// auction id.
@@ -260,6 +271,13 @@ fn is_settlement_trace(trace: &blockchain::CallFrame, settlement_contract: eth::
         && trace.input.0.starts_with(settle_selector)
 }
 
+/// The account that called `wrapper` on the path to the settlement call, if
+/// the path goes through it.
+fn wrapper_caller(callers: &[eth::Address], wrapper: Option<eth::Address>) -> Option<eth::Address> {
+    let position = callers.iter().position(|caller| Some(*caller) == wrapper)?;
+    callers.get(position.checked_sub(1)?).copied()
+}
+
 async fn find_solver_address(
     authenticator: &impl Authenticator,
     callers: Vec<eth::Address>,
@@ -414,8 +432,30 @@ mod tests {
             SETTLEMENT,
             eth::Address::repeat_byte(0x44).into(),
             &AllowAll,
+            None,
         )
         .await
+    }
+
+    #[test]
+    fn the_wrappers_caller_is_the_solver() {
+        let [submitter, solver, wrapper, other] =
+            [0x11, 0x22, 0x33, 0x44].map(eth::Address::repeat_byte);
+        // Direct, and through the solver's EIP-7702 delegate.
+        assert_eq!(
+            wrapper_caller(&[solver, wrapper], Some(wrapper)),
+            Some(solver)
+        );
+        assert_eq!(
+            wrapper_caller(&[submitter, solver, wrapper], Some(wrapper)),
+            Some(solver)
+        );
+        // Not through the wrapper, or no wrapper configured: the allow list
+        // decides.
+        assert_eq!(wrapper_caller(&[solver, other], Some(wrapper)), None);
+        assert_eq!(wrapper_caller(&[solver, wrapper], None), None);
+        // The wrapper can't be the transaction's sender.
+        assert_eq!(wrapper_caller(&[wrapper], Some(wrapper)), None);
     }
 
     #[tokio::test]

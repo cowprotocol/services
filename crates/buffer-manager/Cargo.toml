@@ -1,0 +1,20 @@
+[package]
+name = "buffer-manager"
+version = "0.1.0"
+edition = "2024"
+description = "Settlement authorizations for the BufferManagerWrapper"
+
+[dependencies]
+alloy-primitives = { workspace = true }
+alloy-signer = { workspace = true }
+alloy-signer-local = { workspace = true }
+alloy-sol-types = { workspace = true }
+chain-types = { workspace = true }
+protocol-fees = { workspace = true }
+
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

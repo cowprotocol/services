@@ -48,6 +48,10 @@ async fn route(
                 auction_id,
                 solution_id,
                 req.submission_deadline_latest_block.into(),
+                // The fast path settles a quote solution the autopilot never
+                // saw, so it has no buffer manager authorization: with the
+                // wrapper enabled, the settlement is refused.
+                None,
             )
             .await;
         result.map(|_| ()).map_err(Into::into)
