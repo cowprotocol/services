@@ -516,11 +516,16 @@ where
             // longer supported, so don't bother quoting them.
             let quote_result = if order_data.fee_amount.is_zero() {
                 // Its own request id, so the quote events and the driver
-                // logs of one order can be matched.
-                let span = request_id::info_span(request_id::generate());
-                get_quote(quoter, order_data, signing_scheme, &quote_id)
-                    .instrument(span)
-                    .await
+                // logs of one order can be matched. The outer span puts the
+                // order uid on each log, so the id can be found from the order.
+                async {
+                    let span = request_id::info_span(request_id::generate());
+                    get_quote(quoter, order_data, signing_scheme, &quote_id)
+                        .instrument(span)
+                        .await
+                }
+                .instrument(tracing::info_span!("onchain_order_quote", %order_uid))
+                .await
             } else {
                 Err(OnchainOrderPlacementError::NonZeroFee)
             };
