@@ -99,6 +99,7 @@ impl Competition {
         priority_fee: PriorityFeePolicy,
         bundles: Option<Bundles>,
     ) -> Self {
+        init_outcomes(solver.name());
         Self {
             solver,
             blockchain,
@@ -1390,6 +1391,18 @@ fn metrics() -> &'static Metrics {
     Metrics::instance(observe::metrics::get_storage_registry()).unwrap()
 }
 
+/// Publishes every `settlement_outcomes` series of the solver at zero. A
+/// series born with its first settlement starts at one, so `increase()`
+/// misses that settlement.
+fn init_outcomes(solver: &str) {
+    for outcome in OUTCOMES {
+        metrics()
+            .outcomes
+            .with_label_values(&[outcome, solver])
+            .reset();
+    }
+}
+
 /// Record the built transaction's footprint against the per-transaction bytes,
 /// account, and compute-unit ceilings.
 fn observe_transaction(transaction: &VersionedTransaction, compute_unit_limit: u32) {
@@ -1462,6 +1475,28 @@ fn proves_failure(error: &Error) -> bool {
         _ => false,
     }
 }
+
+/// Every label [`outcome_label`] returns.
+const OUTCOMES: [&str; 18] = [
+    "submitted",
+    "solver_failed",
+    "solution_unavailable",
+    "deadline_exceeded",
+    "throttled",
+    "rpc_failed",
+    "submit_failed",
+    "reverted",
+    "creation_failed",
+    "simulation_failed",
+    "simulation_timed_out",
+    "simulation_incomplete",
+    "transaction_too_large",
+    "priority_fee_too_high",
+    "too_many_accounts",
+    "resolve_failed",
+    "invalid_settlement",
+    "panicked",
+];
 
 /// The metrics label for a finished settlement attempt.
 fn outcome_label(result: &Result<Signature, Error>) -> &'static str {
