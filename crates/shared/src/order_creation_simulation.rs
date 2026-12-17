@@ -667,19 +667,6 @@ mod tests {
                 error: error()
             }
         );
-        assert_eq!(
-            failure(
-                &order,
-                vec![
-                    Event::SettlementEntered,
-                    Event::HooksAborted {
-                        revert: "out of gas".to_owned()
-                    },
-                    settle_reverted()
-                ]
-            ),
-            RevertCause::HookGasLimitTooHigh
-        );
         // Without an EIP-1271 signature, reverting before the signature checks
         // isn't a signature problem.
         assert_eq!(

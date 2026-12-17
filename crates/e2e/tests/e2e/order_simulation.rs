@@ -234,6 +234,19 @@ async fn order_creation_simulation_explains_reverts(web3: Web3) {
         matches!(&cause, RevertCause::PreHookFailed { target, .. } if target == token.address()),
         "{cause:?}"
     );
+    // The simulation has less gas than the hook asks for.
+    let greedy_hook = Hook {
+        target: *token.address(),
+        call_data: token.balanceOf(trader.address()).calldata().to_vec(),
+        gas_limit: 20_000_000,
+    };
+    let greedy_app_data = json!({ "metadata": { "hooks": { "pre": [greedy_hook] } } }).to_string();
+    assert_eq!(
+        simulator
+            .revert_cause(sign(order(&greedy_app_data), &trader), trader.address())
+            .await,
+        RevertCause::HookGasLimitTooHigh
+    );
 
     let eth_order = |receiver: Address| OrderCreation {
         buy_token: BUY_ETH_ADDRESS,

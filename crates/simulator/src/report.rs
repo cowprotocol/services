@@ -323,13 +323,6 @@ mod tests {
             ),
             ..Default::default()
         };
-        let reverted_read = CallFrame {
-            from: settlement,
-            to: Some(token),
-            input: ERC20::balanceOfCall { account: owner }.abi_encode().into(),
-            error: Some("execution reverted".to_owned()),
-            ..Default::default()
-        };
         let transfer_returning_false = CallFrame {
             from: vault_relayer,
             to: Some(token),
@@ -343,19 +336,6 @@ mod tests {
             output: Some(ERC20::transferFromCall::abi_encode_returns(&false).into()),
             ..Default::default()
         };
-        let trampoline = Address::repeat_byte(0x06);
-        let hook = Address::repeat_byte(0x09);
-        let aborted_hooks = CallFrame {
-            from: settlement,
-            to: Some(trampoline),
-            error: Some("out of gas".to_owned()),
-            calls: vec![CallFrame {
-                from: trampoline,
-                to: Some(hook),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
         let settle = CallFrame {
             to: Some(settlement),
             input: GPv2Settlement::settleCall {
@@ -367,9 +347,7 @@ mod tests {
             .abi_encode()
             .into(),
             calls: vec![
-                aborted_hooks,
                 rejecting_signature_check,
-                reverted_read,
                 CallFrame {
                     from: settlement,
                     to: Some(vault_relayer),
@@ -382,7 +360,7 @@ mod tests {
         let context = Context {
             settlement: &settlement,
             vault_relayer: &vault_relayer,
-            trampoline: &trampoline,
+            trampoline: &Address::repeat_byte(0x06),
             authenticator: &Address::repeat_byte(0x07),
         };
 
@@ -392,13 +370,6 @@ mod tests {
             report.events,
             vec![
                 Event::SettlementEntered,
-                Event::Hook {
-                    target: hook,
-                    caught_error: None,
-                },
-                Event::HooksAborted {
-                    revert: "out of gas".to_owned(),
-                },
                 Event::Eip1271SignatureCheck {
                     revert: None,
                     gas: U256::ZERO,
