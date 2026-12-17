@@ -148,7 +148,7 @@ impl<'a> Services<'a> {
                 poll_interval: Some(Duration::from_secs(1)),
                 ws_url: Some(NODE_WS_HOST.parse().unwrap()),
             },
-            simulation_node_url: Some("http://localhost:8545".parse().unwrap()),
+            simulation_node_url: "http://localhost:8545".parse().unwrap(),
             contracts: configs::shared::ContractAddresses {
                 settlement: Some(*self.contracts.gp_settlement.address()),
                 balances: Some(*self.contracts.balances.address()),

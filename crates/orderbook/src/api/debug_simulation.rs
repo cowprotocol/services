@@ -49,14 +49,6 @@ pub async fn debug_simulation_post_handler(
 impl IntoResponse for OrderSimulationError {
     fn into_response(self) -> Response {
         match self {
-            OrderSimulationError::NotEnabled => (
-                StatusCode::METHOD_NOT_ALLOWED,
-                super::error(
-                    "MethodNotAllowed",
-                    "order simulation endpoint is not enabled",
-                ),
-            )
-                .into_response(),
             OrderSimulationError::MalformedInput(err) => {
                 tracing::warn!(?err, "failed to parse order simulation input");
                 (

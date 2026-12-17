@@ -73,7 +73,7 @@ pub struct SharedConfig {
 
     /// An Ethereum node URL that supports `eth_call`s with state overrides
     /// to be used for simulations.
-    pub simulation_node_url: Option<Url>,
+    pub simulation_node_url: Url,
 
     /// The expected chain ID that the services are expected to run against.
     /// This can be optionally specified in order to check at startup whether
@@ -112,7 +112,7 @@ impl Default for SharedConfig {
             logging: Default::default(),
             tracing: Default::default(),
             node_url: default_node_url(),
-            simulation_node_url: None,
+            simulation_node_url: default_node_url(),
             chain_id: None,
             gas_estimators: default_gas_estimators(),
             contracts: Default::default(),
@@ -380,7 +380,9 @@ mod tests {
 
     #[test]
     fn deserialize_shared_config_defaults() {
-        let toml = "";
+        assert!(toml::from_str::<SharedConfig>("").is_err());
+
+        let toml = r#"simulation-node-url = "http://localhost:8545""#;
         let config: SharedConfig = toml::from_str(toml).unwrap();
         assert_eq!(config.node_url.as_str(), "http://localhost:8545/");
         assert!(config.chain_id.is_none());
@@ -398,6 +400,7 @@ mod tests {
     fn deserialize_shared_config_full() {
         let toml = r#"
         node-url = "http://mainnet.example.com:8545"
+        simulation-node-url = "http://simulation.example.com:8545"
         chain-id = 1
 
         [contracts]
@@ -437,6 +440,10 @@ mod tests {
 
         let config: SharedConfig = toml::from_str(toml).unwrap();
         assert_eq!(config.node_url.as_str(), "http://mainnet.example.com:8545/");
+        assert_eq!(
+            config.simulation_node_url.as_str(),
+            "http://simulation.example.com:8545/"
+        );
         assert_eq!(config.chain_id, Some(1));
         assert_eq!(config.ethrpc.max_batch_size, 200);
         assert_eq!(config.ethrpc.max_concurrent_requests, 20);
@@ -470,6 +477,7 @@ mod tests {
         for bad in ["with space", "with\ttab", "with.dot"] {
             let toml = format!(
                 r#"
+                simulation-node-url = "http://localhost:8545"
                 chain-id = 1
 
                 [event-bus]
@@ -485,6 +493,7 @@ mod tests {
 
         let ok = toml::from_str::<SharedConfig>(
             r#"
+            simulation-node-url = "http://localhost:8545"
             chain-id = 1
 
             [event-bus]
@@ -500,6 +509,8 @@ mod tests {
     fn validate_event_bus_requires_chain_id() {
         let with_event_bus_only = toml::from_str::<SharedConfig>(
             r#"
+            simulation-node-url = "http://localhost:8545"
+
             [event-bus]
             url = "localhost:4222"
             channel = "main"
@@ -510,6 +521,7 @@ mod tests {
 
         let with_both = toml::from_str::<SharedConfig>(
             r#"
+            simulation-node-url = "http://localhost:8545"
             chain-id = 1
 
             [event-bus]

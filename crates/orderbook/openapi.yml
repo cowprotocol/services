@@ -766,8 +766,6 @@ paths:
         "400":
           description: >
             Invalid JSON body, or `appData` is not valid JSON.
-        "405":
-          description: Order simulation endpoint is not enabled.
         "422":
           description: >
             Request body failed schema validation: missing required field,
@@ -809,8 +807,6 @@ paths:
             `block_number` query parameter.
         "404":
           description: Order not found.
-        "405":
-          description: Order simulation endpoint is not enabled.
         "500":
           description: Internal error.
   "/restricted/api/v1/debug/order/{uid}":

@@ -38,7 +38,7 @@ use {
 #[derive(Clone)]
 struct EstimatorEntry {
     /// The estimator wrapped in trade verification (falls back to the
-    /// unverified estimator when no trade verifier is configured).
+    /// unverified estimator when the estimator can't be verified).
     verified: Arc<dyn PriceEstimating>,
     /// The raw estimator without trade verification.
     unverified: Arc<dyn PriceEstimating>,
@@ -48,7 +48,7 @@ struct EstimatorEntry {
 /// Network options needed for creating price estimators.
 pub struct Network {
     pub web3: Web3,
-    pub simulation_web3: Option<Web3>,
+    pub simulation_web3: Web3,
     pub chain: chain::Chain,
     pub native_token: Address,
     pub settlement: Address,
@@ -77,8 +77,8 @@ pub struct PriceEstimatorFactory<'a> {
     /// Hands out the ids quote requests are sent with. Shared by all external
     /// estimators so that ids are drawn from the database in bulk.
     quote_ids: Arc<QuoteIdAllocator>,
-    settlement_simulator: Option<SettlementSimulator>,
-    trade_verifier: Option<Arc<dyn TradeVerifying>>,
+    settlement_simulator: SettlementSimulator,
+    trade_verifier: Arc<dyn TradeVerifying>,
     estimators: HashMap<String, EstimatorEntry>,
 }
 
@@ -91,9 +91,8 @@ impl<'a> PriceEstimatorFactory<'a> {
     ) -> Result<Self> {
         let (settlement_simulator, tenderly) =
             Self::build_simulator(args, &network, &components).await?;
-        let trade_verifier = settlement_simulator
-            .as_ref()
-            .map(|simulator| Self::build_trade_verifier(args, simulator.clone(), tenderly));
+        let trade_verifier =
+            Self::build_trade_verifier(args, settlement_simulator.clone(), tenderly);
         Ok(Self {
             settlement_simulator,
             trade_verifier,
@@ -106,19 +105,16 @@ impl<'a> PriceEstimatorFactory<'a> {
         })
     }
 
-    pub fn settlement_simulator(&self) -> Option<&SettlementSimulator> {
-        self.settlement_simulator.as_ref()
+    pub fn settlement_simulator(&self) -> &SettlementSimulator {
+        &self.settlement_simulator
     }
 
     async fn build_simulator(
         args: &PriceEstimation,
         network: &Network,
         components: &Components,
-    ) -> Result<(Option<SettlementSimulator>, Option<Arc<dyn tenderly::Api>>)> {
-        let Some(web3) = network.simulation_web3.clone() else {
-            return Ok((None, None));
-        };
-        let web3 = web3.labeled("simulator");
+    ) -> Result<(SettlementSimulator, Option<Arc<dyn tenderly::Api>>)> {
+        let web3 = network.simulation_web3.clone().labeled("simulator");
 
         let balance_overrides = args.balance_overrides.init(web3.clone());
 
@@ -148,7 +144,7 @@ impl<'a> PriceEstimatorFactory<'a> {
         )
         .await?;
 
-        Ok((Some(simulator), tenderly))
+        Ok((simulator, tenderly))
     }
 
     fn build_trade_verifier(
@@ -190,10 +186,7 @@ impl<'a> PriceEstimatorFactory<'a> {
         T::Params: Clone,
     {
         let estimator = T::init(self, name, params.clone())?;
-        let verified = self
-            .trade_verifier
-            .as_ref()
-            .and_then(|trade_verifier| estimator.verified(trade_verifier));
+        let verified = estimator.verified(&self.trade_verifier);
 
         let unverified = instrument(estimator, name);
         let verified = match verified {
