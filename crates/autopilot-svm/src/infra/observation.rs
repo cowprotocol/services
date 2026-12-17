@@ -9,9 +9,9 @@
 //! waits out the submission deadline and closes the window as `timeout` if
 //! nothing landed by then. A landing is only visible once the indexer wrote
 //! it, so deadlines are judged against the indexer's watermark, not the raw
-//! tip, until the indexer lags beyond its allowance. Windows live in the
-//! database, so a restart mid-window loses nothing: the listen seed re-checks
-//! every open window and the startup sweep times out the overdue ones.
+//! tip, however far the indexer lags. Windows live in the database, so a
+//! restart mid-window loses nothing: the listen seed re-checks every open
+//! window and the startup sweep times out the overdue ones.
 
 use {
     crate::infra::{db, listen::NotifyHandler},
@@ -38,33 +38,20 @@ pub struct SettlementWindows {
     pool: PgPool,
     /// The chain tip, advanced by the slot poller.
     tip: watch::Receiver<u64>,
-    /// Slots the indexer may trail the tip before its silence about a
-    /// settlement stops counting as evidence.
-    max_indexer_lag: u64,
 }
 
 impl SettlementWindows {
-    pub fn new(pool: PgPool, tip: watch::Receiver<u64>, max_indexer_lag: u64) -> Self {
-        Self {
-            pool,
-            tip,
-            max_indexer_lag,
-        }
+    pub fn new(pool: PgPool, tip: watch::Receiver<u64>) -> Self {
+        Self { pool, tip }
     }
 
     /// The slot up to which a settlement can be ruled out: the indexer's
-    /// watermark, or the tip itself once the indexer lags beyond its
-    /// allowance or never wrote.
+    /// watermark, or the tip itself if the indexer never wrote.
     async fn observed_slot(&self, tip: u64) -> Result<u64> {
         let indexed = db::last_indexed_slot(&self.pool)
             .await?
             .and_then(|slot| u64::try_from(slot).ok());
-        Ok(match indexed {
-            Some(indexed) if tip.saturating_sub(indexed) <= self.max_indexer_lag => {
-                indexed.min(tip)
-            }
-            _ => tip,
-        })
+        Ok(indexed.map_or(tip, |indexed| indexed.min(tip)))
     }
 
     /// Open a window for a dispatched settlement. `solution_uid` is the
@@ -265,7 +252,7 @@ mod tests {
 
     /// Windows over a tip that never moves.
     fn windows(pool: &PgPool) -> SettlementWindows {
-        SettlementWindows::new(pool.clone(), watch::channel(0).1, 150)
+        SettlementWindows::new(pool.clone(), watch::channel(0).1)
     }
 
     async fn set_indexed_slot(pool: &PgPool, slot: i64) {
@@ -539,7 +526,7 @@ VALUES (10, $1, 0, $2, $3, NULL)
 
         let solver = Pubkey([7; 32]);
         let (tip, receiver) = watch::channel(90);
-        let windows = SettlementWindows::new(pool.clone(), receiver, 150);
+        let windows = SettlementWindows::new(pool.clone(), receiver);
         for uid in [1, 2] {
             windows
                 .open_dispatched(1, solver, uid, 90, 100)
@@ -587,35 +574,45 @@ VALUES (10, $1, 0, $2, $3, NULL)
         );
     }
 
-    /// An indexer stalled beyond its allowance stops gating: the window times
-    /// out on the tip alone.
+    /// A settlement landing while the indexer trails far behind the tip
+    /// closes as landed, not as a timeout: the waiter keeps the window open
+    /// until the indexer has processed the deadline.
     #[tokio::test]
     #[ignore = "needs the solana.* schema applied locally, run with --test-threads 1"]
-    async fn solana_db_dispatch_task_times_out_past_the_indexer_lag_allowance() {
+    async fn solana_db_dispatch_task_waits_for_a_lagging_indexer() {
         let pool = crate::test_db::pool().await;
         crate::test_db::wipe(&pool).await;
 
         let solver = Pubkey([7; 32]);
         let (tip, receiver) = watch::channel(90);
-        let windows = SettlementWindows::new(pool.clone(), receiver, 150);
+        let windows = SettlementWindows::new(pool.clone(), receiver);
         windows
             .open_dispatched(1, solver, 1, 90, 100)
             .await
             .unwrap();
+        insert_execution(&pool, 1, 1, 1).await;
         set_indexed_slot(&pool, 95).await;
 
         let waiter = tokio::spawn({
             let windows = windows.clone();
             async move { windows.expire_when_due(1, solver, 1, 100).await }
         });
-        // Indexed 95, allowance 150: the indexer still counts up to tip 245.
-        tip.send(245).unwrap();
+        tip.send(1_000).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!waiter.is_finished(), "the indexer is within its allowance");
+        assert!(
+            !waiter.is_finished(),
+            "the indexer has not processed the deadline"
+        );
+        assert_eq!(outcome(&pool, 1).await, None);
 
-        tip.send(246).unwrap();
+        insert_settlement(&pool, 1, 9, &[1]).await;
+        crate::infra::db::close_landed_windows(&pool, 1)
+            .await
+            .unwrap();
+        set_indexed_slot(&pool, 1_000).await;
+        tip.send(1_001).unwrap();
         waiter.await.unwrap();
-        assert_eq!(outcome(&pool, 1).await.as_deref(), Some("timeout"));
+        assert_eq!(outcome(&pool, 1).await.as_deref(), Some("landed"));
     }
 
     /// A database error at the deadline does not drop the waiter: the next
@@ -638,7 +635,7 @@ VALUES (10, $1, 0, $2, $3, NULL)
 
         let solver = Pubkey([7; 32]);
         let (tip, receiver) = watch::channel(90);
-        let windows = SettlementWindows::new(starved.clone(), receiver, 150);
+        let windows = SettlementWindows::new(starved.clone(), receiver);
         crate::infra::db::open_settlement_window(&pool, 1, solver, 1, 90, 100)
             .await
             .unwrap();
