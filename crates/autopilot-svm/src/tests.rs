@@ -362,7 +362,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
     }
 
     let (slots, slot_watch) = watch::channel(tip);
-    let windows = SettlementWindows::new(pool.clone(), slot_watch, 150);
+    let windows = SettlementWindows::new(pool.clone(), slot_watch);
     let mut auction_loop = AuctionLoop::new(
         Box::new(FixedTrigger(tip)),
         Box::new(DbAuctionProvider::new(
