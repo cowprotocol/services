@@ -64,6 +64,10 @@ pub struct Order {
     /// The order's app data document, parsed. Empty when the document is
     /// missing or does not parse.
     pub protocol_app_data: ProtocolAppData,
+    /// The most a solver can be penalized for winning the order but failing
+    /// to execute it (CIP-87), in lamports. `None` when penalty caps are not
+    /// configured.
+    pub penalty_cap: Option<u64>,
 }
 
 impl Order {
@@ -218,6 +222,7 @@ mod tests {
             quote: None,
             protocol_fees: Vec::new(),
             protocol_app_data: Default::default(),
+            penalty_cap: None,
         }
     }
 

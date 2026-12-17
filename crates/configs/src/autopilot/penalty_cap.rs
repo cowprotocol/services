@@ -45,6 +45,8 @@ pub struct PenaltyCapOverride {
 pub struct PenaltyFactor(f64);
 
 impl PenaltyFactor {
+    /// Factors are valid strictly below this.
+    const EXCLUSIVE_MAX: f64 = 1.0;
     /// High precision scale factor (1 million) for sub-basis-point
     /// precision, allowing factors like 0.00001 (0.1 BPS) to be
     /// represented without rounding to 0.
@@ -60,6 +62,17 @@ impl PenaltyFactor {
             .map(|amount| amount / U256::from(Self::HIGH_PRECISION_SCALE))
     }
 
+    /// [`Self::apply_to`] for chains whose amounts fit `u64`.
+    ///
+    /// Never panics: a factor below `EXCLUSIVE_MAX` scales to at most
+    /// `HIGH_PRECISION_SCALE`, so the product fits `U256` and the result is
+    /// at most `amount`.
+    pub fn apply_to_u64(&self, amount: u64) -> u64 {
+        self.apply_to(U256::from(amount))
+            .expect("a u64 times the scale fits U256")
+            .to()
+    }
+
     /// Get the inner value
     pub fn get(&self) -> f64 {
         self.0
@@ -71,7 +84,7 @@ impl TryFrom<f64> for PenaltyFactor {
 
     fn try_from(value: f64) -> Result<Self, Self::Error> {
         ensure!(
-            (0.0..1.0).contains(&value),
+            (0.0..Self::EXCLUSIVE_MAX).contains(&value),
             "factor must be in the range [0, 1)"
         );
         // Reject factors that `apply_to`'s scaling cannot represent
@@ -159,5 +172,16 @@ mod tests {
             Some(U256::from(10_000_000_000_000_u128))
         );
         assert_eq!(factor.apply_to(U256::MAX), None);
+    }
+
+    #[test]
+    fn apply_to_u64_fits_at_the_largest_amount_and_factors() {
+        let factor = PenaltyFactor::try_from(0.999999).unwrap();
+        assert_eq!(factor.apply_to_u64(u64::MAX), 18_446_725_626_965_477_905);
+
+        // The largest valid factor rounds up to the full scale, the most a
+        // factor can scale to: the result then equals the amount.
+        let factor = PenaltyFactor::try_from(PenaltyFactor::EXCLUSIVE_MAX.next_down()).unwrap();
+        assert_eq!(factor.apply_to_u64(u64::MAX), u64::MAX);
     }
 }

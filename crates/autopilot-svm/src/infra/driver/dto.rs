@@ -305,6 +305,7 @@ mod tests {
             quote: None,
             protocol_fees: Vec::new(),
             protocol_app_data: Default::default(),
+            penalty_cap: None,
         }
     }
 

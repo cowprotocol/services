@@ -795,6 +795,7 @@ impl TryFrom<OrderRow> for Order {
                 .as_deref()
                 .and_then(|document| app_data::solana::parse(document).ok())
                 .unwrap_or_default(),
+            penalty_cap: None,
         })
     }
 }
