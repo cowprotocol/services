@@ -455,16 +455,43 @@
         ],
         "type": "object"
       },
-      "SimulationKind": {
-        "description": "What was simulated.",
-        "enum": [
-          "quote",
-          "bid"
-        ],
-        "type": "string"
+      "Reason": {
+        "description": "Why a settlement is not verified.",
+        "oneOf": [
+          {
+            "const": "creationFails",
+            "description": "The leg that creates and funds the quoted order fails.",
+            "type": "string"
+          },
+          {
+            "const": "simulationStoppedShort",
+            "description": "The simulation answered for fewer transactions than the bundle has.",
+            "type": "string"
+          },
+          {
+            "const": "settlementFails",
+            "description": "The settlement fails.",
+            "type": "string"
+          },
+          {
+            "const": "noAccountsReported",
+            "description": "The simulation reported none of the watched accounts.",
+            "type": "string"
+          },
+          {
+            "const": "deliversLessThanQuoted",
+            "description": "The settlement delivers less than quoted.",
+            "type": "string"
+          },
+          {
+            "const": "buffersPayForOrder",
+            "description": "The buffers pay for the order.",
+            "type": "string"
+          }
+        ]
       },
       "SolanaSimulationEvent": {
-        "description": "A simulation of a solver's Solana settlement, with what is needed to replay\nit. The envelope's `requestId` and `estimator` link a quote's simulation to\nits [`crate::PriceEstimateEvent`].",
+        "description": "A simulation of a solver's Solana quote settlement, with what is needed to\nreplay it. The envelope's `requestId` and `estimator` link it to the\nquote's [`crate::PriceEstimateEvent`].",
         "properties": {
           "computeUnits": {
             "description": "Compute units the settlement consumed, when the node reports them.",
@@ -476,7 +503,7 @@
             ]
           },
           "error": {
-            "description": "The error of the failed transaction, when one failed.",
+            "description": "The error of the failed transaction in the RPC's JSON, when one failed.",
             "type": [
               "string",
               "null"
@@ -486,26 +513,19 @@
             "description": "The driver that answered.",
             "type": "string"
           },
-          "kind": {
-            "$ref": "#/$defs/SimulationKind"
-          },
           "query": {
+            "$ref": "#/$defs/QueryFields"
+          },
+          "reason": {
             "anyOf": [
               {
-                "$ref": "#/$defs/QueryFields"
+                "$ref": "#/$defs/Reason"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "The quoted order. Only for quotes."
-          },
-          "reason": {
-            "description": "Why the settlement is not verified. Absent when it is.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "Why the settlement is not verified. Absent when it is."
           },
           "slot": {
             "description": "The slot the bundle was simulated at.",
@@ -529,7 +549,7 @@
           }
         },
         "required": [
-          "kind",
+          "query",
           "estimator",
           "solver",
           "slot",
@@ -548,12 +568,12 @@
           },
           {
             "const": "unverified",
-            "description": "The simulation proves nothing, so the amounts stand unverified.",
+            "description": "The simulation could not confirm the amounts, which stand as the\ndriver quoted them.",
             "type": "string"
           },
           {
             "const": "inaccurate",
-            "description": "The settlement takes from the buffers, so it is dropped.",
+            "description": "The buffers pay at least the inaccuracy limit's share of the quote, so\nit is dropped.",
             "type": "string"
           }
         ]

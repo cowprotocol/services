@@ -9,7 +9,7 @@ use {
         QueryFields,
         SolanaSimulationEvent,
         price_estimate::EstimateResult,
-        solana_simulation::{SimulationKind, Verdict},
+        solana_simulation::{Reason as EventReason, Verdict as EventVerdict},
     },
     futures::{StreamExt, stream::FuturesUnordered},
     observe::tracing::distributed::headers::{Destination, tracing_headers},
@@ -91,18 +91,24 @@ impl Order {
     fn emit_simulation_event(&self, driver: &str, solver: Pubkey, simulation: Simulation) {
         let judgement = simulation.judgement;
         observe::event_bus::publish_event(SolanaSimulationEvent {
-            kind: SimulationKind::Quote,
-            query: Some(self.query_fields()),
+            query: self.query_fields(),
             estimator: driver.to_owned(),
             solver: solver.to_string(),
             slot: simulation.slot,
             transactions: simulation.transactions,
-            verdict: match judgement.verdict {
-                verifier::Verdict::Verified => Verdict::Verified,
-                verifier::Verdict::Unverified => Verdict::Unverified,
-                verifier::Verdict::Inaccurate => Verdict::Inaccurate,
+            verdict: match judgement.verdict() {
+                verifier::Verdict::Verified => EventVerdict::Verified,
+                verifier::Verdict::Unverified => EventVerdict::Unverified,
+                verifier::Verdict::Inaccurate => EventVerdict::Inaccurate,
             },
-            reason: judgement.reason.map(str::to_owned),
+            reason: judgement.reason.map(|reason| match reason {
+                verifier::Reason::CreationFails => EventReason::CreationFails,
+                verifier::Reason::SimulationStoppedShort => EventReason::SimulationStoppedShort,
+                verifier::Reason::SettlementFails => EventReason::SettlementFails,
+                verifier::Reason::NoAccountsReported => EventReason::NoAccountsReported,
+                verifier::Reason::DeliversLessThanQuoted => EventReason::DeliversLessThanQuoted,
+                verifier::Reason::BuffersPayForOrder => EventReason::BuffersPayForOrder,
+            }),
             error: judgement.error,
             compute_units: judgement.compute_units,
         });
@@ -365,8 +371,9 @@ impl Quoter {
     }
 
     /// Verify `quote` of `order` when there is a `verifier`, and emit its
-    /// `priceEstimate` event. As on EVM, the event's elapsed time since
-    /// `start` includes the verification.
+    /// `priceEstimate` event and, when it was simulated, its
+    /// `solanaSimulation` event. As on EVM, the `priceEstimate` elapsed time
+    /// since `start` includes the verification.
     async fn verify(
         &self,
         order: &Order,
