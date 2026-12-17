@@ -36,10 +36,20 @@ pub struct Trade {
     pub slot: Option<i64>,
     /// The protocol fees this fill paid, in the order the policies applied.
     pub executed_protocol_fees: Vec<ExecutedProtocolFee>,
+    /// Cap on the penalty the winning solver could have incurred, in
+    /// lamports. Absent when the auction had penalties disabled or the trade
+    /// can't be attributed to an auction. Zero for an auction from before the
+    /// caps were stored: its row keeps the generated zeros.
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    pub penalty_cap_native: Option<BigDecimal>,
 }
 
 impl Trade {
-    pub fn new(row: TradeRow, executed_protocol_fees: Vec<ExecutedProtocolFee>) -> Self {
+    pub fn new(
+        row: TradeRow,
+        executed_protocol_fees: Vec<ExecutedProtocolFee>,
+        penalty_cap_native: Option<BigDecimal>,
+    ) -> Self {
         Self {
             order_uid: format!("0x{}", const_hex::encode(row.order_uid.0)),
             owner: Pubkey::new_from_array(row.owner.0),
@@ -51,6 +61,7 @@ impl Trade {
             instruction_index: row.instruction_index,
             slot: row.slot,
             executed_protocol_fees,
+            penalty_cap_native,
         }
     }
 }
@@ -256,6 +267,7 @@ mod tests {
                 auction_id: Some(7),
             },
             Vec::new(),
+            Some(400.into()),
         );
         let json = serde_json::to_value(&trade).unwrap();
         assert_eq!(json["executedProtocolFees"], json!([]));
@@ -272,5 +284,14 @@ mod tests {
         );
         assert_eq!(json["instructionIndex"], 3);
         assert_eq!(json["slot"], 42);
+        assert_eq!(json["penaltyCapNative"], "400");
+        let uncapped = Trade {
+            penalty_cap_native: None,
+            ..trade
+        };
+        assert_eq!(
+            serde_json::to_value(&uncapped).unwrap()["penaltyCapNative"],
+            json!(null)
+        );
     }
 }
