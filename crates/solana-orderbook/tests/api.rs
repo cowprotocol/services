@@ -483,6 +483,7 @@ async fn quote_reads_the_wallet_of_a_small_native_buy() {
                 max_priority_fee_lamports: 100_000,
                 mints: Default::default(),
                 blockhash_catch_up: Duration::ZERO,
+                refuse_unfunded_orders: true,
             }),
             ..mock_api().await
         };
@@ -688,6 +689,7 @@ async fn quote_names_the_funder_when_sponsoring_is_on() {
             max_priority_fee_lamports: 100_000,
             mints: Default::default(),
             blockhash_catch_up: Duration::ZERO,
+            refuse_unfunded_orders: true,
         }),
         ..mock_api().await
     };
@@ -758,6 +760,7 @@ async fn quote_prices_the_missing_buy_token_account_by_its_mint() {
                 max_priority_fee_lamports: 100_000,
                 mints: Default::default(),
                 blockhash_catch_up: Duration::ZERO,
+                refuse_unfunded_orders: true,
             }),
             ..mock_api().await
         };
@@ -2034,7 +2037,14 @@ async fn spawn_sponsored_quoting_server(
     mocks: Mocks,
     quoter: Quoter,
 ) -> SocketAddr {
-    spawn_sponsored_server_over(pool, funder, SolanaRPC::new_mock_with_mocks(mocks), quoter).await
+    spawn_sponsored_server_over(
+        pool,
+        funder,
+        SolanaRPC::new_mock_with_mocks(mocks),
+        quoter,
+        true,
+    )
+    .await
 }
 
 /// A sponsored-placement server reading the chain through `rpc`, whose fresh
@@ -2044,6 +2054,7 @@ async fn spawn_sponsored_server_over(
     funder: solana_sdk::pubkey::Pubkey,
     rpc: SolanaRPC,
     quoter: Quoter,
+    refuse_unfunded_orders: bool,
 ) -> SocketAddr {
     let api = Api {
         pool,
@@ -2055,6 +2066,7 @@ async fn spawn_sponsored_server_over(
             max_priority_fee_lamports: 100_000,
             mints: Default::default(),
             blockhash_catch_up: Duration::ZERO,
+            refuse_unfunded_orders,
         }),
         ..mock_api().await
     };
@@ -2456,6 +2468,7 @@ async fn banned_accounts_are_refused() {
             max_priority_fee_lamports: 100_000,
             mints: Default::default(),
             blockhash_catch_up: Duration::ZERO,
+            refuse_unfunded_orders: true,
         }),
         banned_users: Arc::new(BannedUsers::from_set([banned.pubkey()].into())),
         ..mock_api().await
@@ -2501,6 +2514,7 @@ async fn quotes_into_token_accounts_of_banned_wallets_are_refused() {
                 max_priority_fee_lamports: 100_000,
                 mints: Default::default(),
                 blockhash_catch_up: Duration::ZERO,
+                refuse_unfunded_orders: true,
             }),
             banned_users: Arc::new(BannedUsers::from_set([banned].into())),
             ..mock_api().await
@@ -2619,6 +2633,7 @@ async fn banned_payout_wallets_are_refused() {
                 max_priority_fee_lamports: 100_000,
                 mints: Default::default(),
                 blockhash_catch_up: Duration::ZERO,
+                refuse_unfunded_orders: true,
             }),
             banned_users: Arc::new(BannedUsers::from_set([banned].into())),
             ..mock_api().await
@@ -4025,7 +4040,8 @@ async fn solana_db_create_order_charges_a_stored_quote_the_orders_own_cost() {
             ),
             (RpcRequest::SimulateTransaction, funded_creation(&intent)),
         ]));
-        let addr = spawn_sponsored_server_over(pool.clone(), funder, rpc, dead_quoter()).await;
+        let addr =
+            spawn_sponsored_server_over(pool.clone(), funder, rpc, dead_quoter(), true).await;
 
         let response = reqwest::Client::new()
             .post(format!("http://{addr}/api/v1/orders"))
@@ -4674,10 +4690,11 @@ async fn solana_db_create_order_accepts_a_native_buy() {
 /// Placement simulates the creation and judges the sell token account as the
 /// creation leaves it. A failing creation, a missing account, an account of
 /// another owner, too little held and too little delegated are refused. A
-/// partially fillable order needs only some of its sell amount.
+/// partially fillable order needs only some of its sell amount. With
+/// refusals off, an unfunded order is placed.
 #[tokio::test]
 #[ignore = "needs the solana.* schema applied to the local database"]
-async fn solana_db_create_order_refuses_an_order_its_creation_does_not_fund() {
+async fn solana_db_create_order_checks_the_funds_its_creation_leaves() {
     let pool = PgPool::connect("postgresql://").await.unwrap();
     sqlx::query(
         "TRUNCATE solana.order_pda, solana.orders, solana.order_quotes, solana.order_events, \
@@ -4743,6 +4760,16 @@ async fn solana_db_create_order_refuses_an_order_its_creation_does_not_fund() {
     intent.flags.partially_fillable = true;
     let addr = spawn(simulated_creation(Some(&sell_account(&intent, 1, 1)))).await;
     let (status, _) = post_order(addr, creation_tx(funder, &owner, &intent, vec![], true)).await;
+    assert_eq!(status, reqwest::StatusCode::CREATED);
+
+    let mut mocks = sponsored_mocks(true, classic_mints());
+    mocks.insert(RpcRequest::SimulateTransaction, simulated_creation(None));
+    let rpc = SolanaRPC::new_mock_with_mocks(mocks);
+    let addr =
+        spawn_sponsored_server_over(pool, funder, rpc, routeless_quoter().await, false).await;
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let unrefused = sponsored_intent(owner.pubkey(), false);
+    let (status, _) = post_order(addr, creation_tx(funder, &owner, &unrefused, vec![], true)).await;
     assert_eq!(status, reqwest::StatusCode::CREATED);
 }
 

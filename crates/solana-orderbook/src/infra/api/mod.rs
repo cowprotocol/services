@@ -247,6 +247,9 @@ pub struct Sponsoring {
     /// How long placement waits for the node to confirm a blockhash it does
     /// not know.
     pub blockhash_catch_up: Duration,
+    /// Whether placement refuses an order its simulated creation leaves
+    /// unfunded, or only logs it.
+    pub refuse_unfunded_orders: bool,
 }
 
 impl State {

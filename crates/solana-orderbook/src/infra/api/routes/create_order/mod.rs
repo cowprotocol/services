@@ -328,7 +328,12 @@ async fn place(
     if duplicate {
         return Err(PlacementError::DuplicatedOrder.into());
     }
-    check_funding(sponsoring, &transaction, &order).await?;
+    if let Err(failure) = check_funding(sponsoring, &transaction, &order).await {
+        if sponsoring.refuse_unfunded_orders {
+            return Err(failure);
+        }
+        tracing::warn!(order_uid = %order.uid, ?failure, "placing an order that fails the funds check");
+    }
 
     let quote = find_or_create_quote(
         &state,
@@ -1408,6 +1413,7 @@ mod tests {
             max_priority_fee_lamports: 0,
             mints: Default::default(),
             blockhash_catch_up: Duration::ZERO,
+            refuse_unfunded_orders: true,
         };
         for signers in [1, 3] {
             let mut message = solana_sdk::message::Message::new_with_blockhash(
