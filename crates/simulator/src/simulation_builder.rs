@@ -568,6 +568,7 @@ impl EthCallInputs {
             settlement: self.simulator.0.settlement.address(),
             vault_relayer: &self.simulator.0.vault_relayer,
             trampoline: &self.simulator.0.hooks_trampoline,
+            authenticator: &self.simulator.0.authenticator,
         };
         Ok(report::generate_settlement_report(context, trace))
     }

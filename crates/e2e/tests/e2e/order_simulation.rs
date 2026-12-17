@@ -1,6 +1,7 @@
 use {
+    crate::wrapper::{EMPTY_WRAPPER_MAINNET, FORK_BLOCK_MAINNET},
     alloy::{
-        primitives::{Address, ruint::aliases::U256},
+        primitives::{Address, address, ruint::aliases::U256},
         providers::Provider,
         rpc::types::{
             AccessList,
@@ -15,28 +16,43 @@ use {
         OnchainComponents,
         Services,
         TIMEOUT,
+        TestAccount,
+        run_forked_test_with_block_number,
         run_test,
         safe::Safe,
         wait_for_condition,
     },
     ethrpc::{Web3, alloy::CallBuilderExt},
     model::{
+        DomainSeparator,
         order::{
             BUY_ETH_ADDRESS,
             BuyTokenDestination,
+            Order,
             OrderCreation,
             OrderCreationAppData,
             OrderKind,
+            OrderMetadata,
             SellTokenSource,
         },
-        signature::EcdsaSigningScheme,
+        signature::{EcdsaSigningScheme, Signature},
     },
     number::units::EthUnit,
     orderbook::dto::OrderSimulationResult,
     reqwest::StatusCode,
     serde_json::json,
-    simulator::tenderly::dto::SimulationType,
+    shared::order_creation_simulation::{
+        OrderCreationSimulator,
+        OrderSimulating,
+        OrderSimulationError,
+        RevertCause,
+        SimulationSuccess,
+    },
+    simulator::{simulation_builder::SettlementSimulator, tenderly::dto::SimulationType},
+    std::sync::Arc,
 };
+
+const USDC_MAINNET: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
 
 #[tokio::test]
 #[ignore]
@@ -60,6 +76,300 @@ async fn local_node_order_simulation_partial_fill() {
 #[ignore]
 async fn local_node_custom_order_simulation_needs_access_list() {
     run_test(custom_order_simulation_needs_access_list).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_node_order_creation_simulation_explains_reverts() {
+    run_test(order_creation_simulation_explains_reverts).await;
+}
+
+/// The order creation simulation pins reverts on the first thing that went
+/// wrong, and judges the sell token balance and allowance after the pre-hooks
+/// ran.
+async fn order_creation_simulation_explains_reverts(web3: Web3) {
+    let mut onchain = OnchainComponents::deploy(web3.clone()).await;
+    let [
+        trader,
+        unapproved,
+        unfunded,
+        hook_funded,
+        funder,
+        safe_owner,
+    ] = onchain.make_accounts(1u64.eth()).await;
+    let safe = Safe::deploy(safe_owner, web3.provider.clone()).await;
+    let [token] = onchain
+        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
+        .await;
+    let sell_amount = 1u64.eth();
+    let contracts = onchain.contracts();
+
+    for account in [&trader, &unapproved] {
+        token.mint(account.address(), sell_amount).await;
+    }
+    for account in [&trader, &unfunded] {
+        token
+            .approve(contracts.allowance, sell_amount)
+            .from(account.address())
+            .send_and_watch()
+            .await
+            .unwrap();
+    }
+    // `unapproved` didn't approve the trampoline, so this hook reverts.
+    let broken_hook = Hook {
+        target: *token.address(),
+        call_data: token
+            .transferFrom(unapproved.address(), trader.address(), sell_amount)
+            .calldata()
+            .to_vec(),
+        gas_limit: 100_000,
+    };
+    // `hook_funded` holds no tokens and didn't approve any. Its pre-hook pulls
+    // the sell tokens in from `funder`, so only the allowance is missing.
+    token.mint(funder.address(), sell_amount).await;
+    token
+        .approve(*contracts.hooks.address(), sell_amount)
+        .from(funder.address())
+        .send_and_watch()
+        .await
+        .unwrap();
+    let funding_hook = Hook {
+        target: *token.address(),
+        call_data: token
+            .transferFrom(funder.address(), hook_funded.address(), sell_amount)
+            .calldata()
+            .to_vec(),
+        gas_limit: 100_000,
+    };
+    let funding_app_data =
+        json!({ "metadata": { "hooks": { "pre": [funding_hook] } } }).to_string();
+
+    let simulator = CreationSimulator::new(&web3, &onchain).await;
+
+    let order = |app_data: &str| OrderCreation {
+        sell_token: *token.address(),
+        buy_token: *contracts.weth.address(),
+        sell_amount,
+        buy_amount: 1u64.eth(),
+        kind: OrderKind::Sell,
+        valid_to: model::time::now_in_epoch_seconds() + 300,
+        app_data: OrderCreationAppData::Full {
+            full: app_data.to_string(),
+        },
+        ..Default::default()
+    };
+    let sign = |order: OrderCreation, account: &TestAccount| {
+        order.sign(
+            EcdsaSigningScheme::Eip712,
+            &contracts.domain_separator,
+            &account.signer,
+        )
+    };
+
+    assert_eq!(
+        simulator
+            .revert_cause(sign(order("{}"), &unapproved), unapproved.address())
+            .await,
+        RevertCause::InsufficientAllowance
+    );
+    assert_eq!(
+        simulator
+            .revert_cause(sign(order("{}"), &unfunded), unfunded.address())
+            .await,
+        RevertCause::InsufficientBalance
+    );
+    // Shows that balance and allowance are read after the pre-hook: before it,
+    // `hook_funded` has no tokens, and since the balance is checked first,
+    // reading then would report an insufficient balance.
+    assert_eq!(
+        simulator
+            .revert_cause(
+                sign(order(&funding_app_data), &hook_funded),
+                hook_funded.address()
+            )
+            .await,
+        RevertCause::InsufficientAllowance
+    );
+
+    // The safe accepts the signature but holds no tokens.
+    let mut safe_order = order("{}");
+    safe.sign_order(&mut safe_order, &onchain);
+    assert_eq!(
+        simulator
+            .revert_cause(safe_order.clone(), safe.address())
+            .await,
+        RevertCause::InsufficientBalance
+    );
+    // The signature no longer matches the order.
+    let tampered_order = OrderCreation {
+        buy_amount: 2u64.eth(),
+        ..safe_order
+    };
+    assert_eq!(
+        simulator.revert_cause(tampered_order, safe.address()).await,
+        RevertCause::InvalidEip1271Signature
+    );
+    // EOAs can't verify EIP-1271 signatures.
+    let eoa_eip1271_order = OrderCreation {
+        signature: Signature::Eip1271(vec![0x01]),
+        ..order("{}")
+    };
+    assert_eq!(
+        simulator
+            .revert_cause(eoa_eip1271_order, unapproved.address())
+            .await,
+        RevertCause::InvalidEip1271Signature
+    );
+
+    // The sell token transfer fails too, but the pre-hook failed first.
+    let pre_hook_app_data =
+        json!({ "metadata": { "hooks": { "pre": [broken_hook] } } }).to_string();
+    let cause = simulator
+        .revert_cause(
+            sign(order(&pre_hook_app_data), &unfunded),
+            unfunded.address(),
+        )
+        .await;
+    assert!(
+        matches!(&cause, RevertCause::PreHookFailed { target, .. } if target == token.address()),
+        "{cause:?}"
+    );
+
+    let eth_order = |receiver: Address| OrderCreation {
+        buy_token: BUY_ETH_ADDRESS,
+        receiver: receiver.into(),
+        ..order("{}")
+    };
+    simulator
+        .simulate(sign(eth_order(trader.address()), &trader), trader.address())
+        .await
+        .unwrap();
+    // The token contract can't receive ETH.
+    let cause = simulator
+        .revert_cause(sign(eth_order(*token.address()), &trader), trader.address())
+        .await;
+    assert!(
+        matches!(cause, RevertCause::PayoutFailed { .. }),
+        "{cause:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn forked_node_mainnet_order_creation_simulation_detects_unallowlisted_wrapper() {
+    run_forked_test_with_block_number(
+        order_creation_simulation_detects_unallowlisted_wrapper,
+        std::env::var("FORK_URL_MAINNET")
+            .expect("FORK_URL_MAINNET must be set to run forked tests"),
+        FORK_BLOCK_MAINNET,
+    )
+    .await;
+}
+
+/// `EmptyWrapper` isn't an allowlisted solver, so `settle()` rejects it as its
+/// caller.
+async fn order_creation_simulation_detects_unallowlisted_wrapper(web3: Web3) {
+    let mut onchain = OnchainComponents::deployed(web3.clone()).await;
+    let [trader] = onchain.make_accounts(1u64.eth()).await;
+    let app_data = json!({
+        "metadata": {
+            "wrappers": [{ "address": EMPTY_WRAPPER_MAINNET, "data": "0x", "isOmittable": false }]
+        }
+    })
+    .to_string();
+    let order = OrderCreation {
+        sell_token: *onchain.contracts().weth.address(),
+        buy_token: USDC_MAINNET,
+        sell_amount: 1u64.eth(),
+        buy_amount: U256::ONE,
+        kind: OrderKind::Sell,
+        valid_to: model::time::now_in_epoch_seconds() + 300,
+        app_data: OrderCreationAppData::Full { full: app_data },
+        ..Default::default()
+    }
+    .sign(
+        EcdsaSigningScheme::Eip712,
+        &onchain.contracts().domain_separator,
+        &trader.signer,
+    );
+
+    let simulator = CreationSimulator::new(&web3, &onchain).await;
+
+    assert_eq!(
+        simulator.revert_cause(order, trader.address()).await,
+        RevertCause::CallerNotSolver {
+            caller: EMPTY_WRAPPER_MAINNET
+        }
+    );
+}
+
+/// Simulates orders the way the orderbook does when they get placed.
+struct CreationSimulator {
+    simulator: OrderCreationSimulator,
+    domain_separator: DomainSeparator,
+}
+
+impl CreationSimulator {
+    async fn new(web3: &Web3, onchain: &OnchainComponents) -> Self {
+        let contracts = onchain.contracts();
+        let settlement_simulator = SettlementSimulator::new(
+            contracts.gp_settlement.clone(),
+            contracts
+                .flashloan_router
+                .as_ref()
+                .map_or(Address::ZERO, |router| *router.address()),
+            *contracts.hooks.address(),
+            *contracts.weth.address(),
+            16_777_215,
+            Arc::new(balance_overrides::StateOverrides::new(web3.clone())),
+            ethrpc::block_stream::current_block_ws_stream(
+                web3.provider.clone(),
+                e2e::nodes::NODE_WS_HOST.parse().unwrap(),
+            )
+            .await
+            .unwrap(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        Self {
+            simulator: OrderCreationSimulator::new(settlement_simulator),
+            domain_separator: contracts.domain_separator,
+        }
+    }
+
+    async fn simulate(
+        &self,
+        order: OrderCreation,
+        owner: Address,
+    ) -> Result<SimulationSuccess, OrderSimulationError> {
+        let OrderCreationAppData::Full { full: app_data } = &order.app_data else {
+            panic!("the simulation needs the full app data");
+        };
+        let data = order.data();
+        let simulated_order = Order {
+            metadata: OrderMetadata {
+                owner,
+                uid: data.uid(&self.domain_separator, owner),
+                ..Default::default()
+            },
+            data,
+            signature: order.signature.clone(),
+            ..Default::default()
+        };
+        self.simulator
+            .simulate(&simulated_order, app_data, false)
+            .await
+    }
+
+    async fn revert_cause(&self, order: OrderCreation, owner: Address) -> RevertCause {
+        match self.simulate(order, owner).await {
+            Err(OrderSimulationError::Reverted { cause, .. }) => *cause,
+            Err(err) => panic!("simulation failed to run: {err:?}"),
+            Ok(_) => panic!("simulation passed"),
+        }
+    }
 }
 
 /// Settlements can be submitted with access lists, which pay for cold state

@@ -144,6 +144,7 @@ fn log_simulation_outcome(
             Ok(_),
             Err(OrderSimulationError::Reverted {
                 reason,
+                cause,
                 tenderly_url,
                 tenderly_request,
                 summary,
@@ -160,6 +161,7 @@ fn log_simulation_outcome(
                 full_app_data,
                 ?order_signature,
                 ?reason,
+                ?cause,
                 ?summary,
                 ?tenderly_url,
                 tenderly_request = %tenderly_request_json,
@@ -1398,7 +1400,7 @@ mod tests {
     use {
         super::*,
         crate::{
-            order_creation_simulation::MockOrderSimulating,
+            order_creation_simulation::{MockOrderSimulating, RevertCause},
             order_quoting::{
                 FindQuoteError,
                 MockOrderQuoting,
@@ -3643,6 +3645,7 @@ mod tests {
                     }),
                     Sim::Reverted => Err(OrderSimulationError::Reverted {
                         reason: "hook reverted".into(),
+                        cause: Box::new(RevertCause::Other),
                         tenderly_url: None,
                         tenderly_request: None,
                         summary: vec![],
@@ -3700,6 +3703,7 @@ mod tests {
         sim.expect_simulate().returning(|_, _, _| {
             Err(OrderSimulationError::Reverted {
                 reason: "x".into(),
+                cause: Box::new(RevertCause::Other),
                 tenderly_url: None,
                 tenderly_request: None,
                 summary: vec![],
@@ -3790,6 +3794,7 @@ mod tests {
     fn simulation_reverts() -> Result<SimulationSuccess, OrderSimulationError> {
         Err(OrderSimulationError::Reverted {
             reason: "hook reverted".into(),
+            cause: Box::new(RevertCause::Other),
             tenderly_url: None,
             tenderly_request: None,
             summary: vec![],

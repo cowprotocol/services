@@ -1,9 +1,13 @@
 use {
-    alloy::primitives::{Address, U256},
+    alloy::{
+        primitives::{Address, U256},
+        sol_types::SolCall,
+    },
     anyhow::anyhow,
     async_trait::async_trait,
     contracts::ERC20::ERC20,
     model::{
+        interaction::InteractionData,
         order::{Order, OrderKind},
         signature::{Signature, SigningScheme},
     },
@@ -32,10 +36,11 @@ pub enum OrderSimulationError {
     /// `tenderly_request` carries the full payload (calldata, state
     /// overrides, block) needed to replay the simulation manually or against
     /// Tenderly's API, independent of whether `tenderly_url` was produced.
-    /// Boxed because the request DTO is large enough that an inline copy
-    /// would blow up `Result<(), OrderSimulationError>`'s stack footprint.
+    /// `cause` and `tenderly_request` are boxed because inline copies would
+    /// blow up `Result<(), OrderSimulationError>`'s stack footprint.
     Reverted {
         reason: String,
+        cause: Box<RevertCause>,
         summary: Vec<Event>,
         tenderly_url: Option<String>,
         tenderly_request: Option<Box<tenderly::dto::Request>>,
@@ -43,6 +48,45 @@ pub enum OrderSimulationError {
     /// The simulation could not run (RPC failure, Tenderly error, malformed
     /// input, timeout). Treated as fail-open.
     Infra(anyhow::Error),
+}
+
+/// Why the order's settlement reverted in the simulation. It's the first thing
+/// that went wrong, since later failures tend to be its consequences, e.g. a
+/// failed permit pre-hook makes the sell token transfer fail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevertCause {
+    /// A wrapper (or the flashloan router) reverted before calling `settle()`.
+    WrapperSetupFailed { wrapper: Address, error: String },
+    /// The account calling `settle()` (e.g. a wrapper or the flashloan
+    /// router) isn't an allowlisted solver. That's a problem of our
+    /// deployment, not of the order.
+    CallerNotSolver { caller: Address },
+    /// A pre-hook reverted before something else did. The trampoline catches
+    /// hook reverts, so a failing hook alone doesn't revert the settlement.
+    PreHookFailed { target: Address, error: String },
+    /// A hook's gas limit exceeds the gas left, so the trampoline reverted
+    /// instead of running it.
+    HookGasLimitTooHigh,
+    /// The owner rejected the order's EIP-1271 signature, or has no code to
+    /// verify it.
+    InvalidEip1271Signature,
+    /// The owner had fewer sell tokens than the settlement tried to transfer.
+    InsufficientBalance,
+    /// The owner approved fewer sell tokens to the vault relayer than the
+    /// settlement tried to transfer.
+    InsufficientAllowance,
+    /// Transferring the sell tokens reverted although balance and allowance
+    /// suffice (e.g. the token blocks the owner), or they couldn't be read.
+    SellTokenTransferFailed { error: String },
+    /// Paying out the bought tokens to the receiver reverted, e.g. because it
+    /// can't receive native ETH.
+    PayoutFailed { error: String },
+    /// A post-hook reverted before something else did, i.e. a wrapper's exit.
+    PostHookFailed { target: Address, error: String },
+    /// A wrapper (or the flashloan router) reverted after `settle()` returned.
+    WrapperExitFailed { wrapper: Address, error: String },
+    /// Anything else.
+    Other,
 }
 
 pub struct SimulationSuccess {
@@ -138,11 +182,33 @@ impl OrderCreationSimulator {
             .with_signature(order.metadata.owner, order.signature.clone())
             .fill_at(amount_to_fill, PriceEncoding::LimitPrice);
 
+        // Between the pre-interactions and the sell token transfer `settle()`
+        // only checks signatures, which can't change state. So reading the
+        // owner's balance and allowance after the pre-hooks shows what the
+        // transfer sees, including the effects of wrappers and hooks.
+        let owner = order.metadata.owner;
+        let read_sell_token = |call_data| InteractionData {
+            target: order.data.sell_token,
+            value: U256::ZERO,
+            call_data,
+        };
+        let sell_token_reads = [
+            read_sell_token(ERC20::balanceOfCall { account: owner }.abi_encode()),
+            read_sell_token(
+                ERC20::allowanceCall {
+                    owner,
+                    spender: self.inner.vault_relayer_address(),
+                }
+                .abi_encode(),
+            ),
+        ];
+
         self.inner
             .new_simulation_builder()
             .with_orders([sim_order])
             .parameters_from_app_data(full_app_data)
             .map_err(|err| OrderSimulationError::Infra(anyhow!(err).context("parse app data")))?
+            .append_pre_interactions(sell_token_reads)
             .from_solver(Solver::Fake(None))
             .provide_sufficient_buy_tokens()
             .presign_orders()
@@ -188,6 +254,7 @@ async fn analyze_simulation(
         }
     };
 
+    let cause = revert_cause(order, inputs.simulator.settlement_address(), &report);
     let tenderly = inputs.simulator.tenderly();
     let tenderly_request = inputs.to_tenderly_request().ok();
     let tenderly_url = match (tenderly, tenderly_request.as_ref()) {
@@ -196,10 +263,116 @@ async fn analyze_simulation(
     };
     Err(OrderSimulationError::Reverted {
         reason: revert_reason,
+        cause: Box::new(cause),
         summary: report.events,
         tenderly_url,
         tenderly_request: tenderly_request.map(Box::new),
     })
+}
+
+/// Works out why the order's settlement reverted: the first thing that went
+/// wrong.
+fn revert_cause(order: &Order, settlement: Address, report: &SimulationReport) -> RevertCause {
+    let owner = order.metadata.owner;
+    let receiver = order.data.receiver.resolve(owner);
+    let mut balance = None;
+    let mut allowance = None;
+    let mut settle_entered = false;
+    let mut owner_signature_checked = false;
+    let mut signatures_checked = false;
+
+    for event in &report.events {
+        match event {
+            Event::SettlementEntered => settle_entered = true,
+            Event::AllSignatureChecksSuccessful => signatures_checked = true,
+            Event::BalanceOf { balance: read } => balance = Some(*read),
+            Event::Allowance { allowance: read } => allowance = Some(*read),
+            Event::WrapperExited {
+                wrapper,
+                revert: Some(error),
+            } => {
+                let (wrapper, error) = (*wrapper, error.clone());
+                return match settle_entered {
+                    true => RevertCause::WrapperExitFailed { wrapper, error },
+                    false => RevertCause::WrapperSetupFailed { wrapper, error },
+                };
+            }
+            Event::SolverCheck {
+                solver,
+                allowed: false,
+            } => return RevertCause::CallerNotSolver { caller: *solver },
+            Event::HooksAborted { .. } => return RevertCause::HookGasLimitTooHigh,
+            Event::Hook {
+                target,
+                caught_error: Some(error),
+            } => {
+                let (target, error) = (*target, error.clone());
+                return match signatures_checked {
+                    true => RevertCause::PostHookFailed { target, error },
+                    false => RevertCause::PreHookFailed { target, error },
+                };
+            }
+            Event::Eip1271SignatureCheck {
+                owner: signer,
+                valid,
+                ..
+            } if signer == &owner => {
+                if !valid {
+                    return RevertCause::InvalidEip1271Signature;
+                }
+                owner_signature_checked = true;
+            }
+            Event::Transfer {
+                token,
+                from,
+                to,
+                amount,
+                revert: Some(error),
+            } => {
+                let error = error.clone();
+                if token == &order.data.sell_token && from == &owner && to == &settlement {
+                    // Like the order validation's transfer check, a missing
+                    // balance takes precedence over a missing allowance.
+                    return if balance.is_some_and(|balance| balance < *amount) {
+                        RevertCause::InsufficientBalance
+                    } else if allowance.is_some_and(|allowance| allowance < *amount) {
+                        RevertCause::InsufficientAllowance
+                    } else {
+                        RevertCause::SellTokenTransferFailed { error }
+                    };
+                }
+                if from == &settlement && to == &receiver {
+                    return RevertCause::PayoutFailed { error };
+                }
+                return RevertCause::Other;
+            }
+            Event::NativeTransfer {
+                to,
+                revert: Some(error),
+                ..
+            } if to == &receiver => {
+                return RevertCause::PayoutFailed {
+                    error: error.clone(),
+                };
+            }
+            Event::SettlementExited { revert: Some(_) } => {
+                // Before checking signatures `settle()` only checks its caller
+                // and runs the pre-hooks, whose failures are handled above. So
+                // if it reverted there without calling the owner's
+                // `isValidSignature()`, the owner had no code, e.g. a smart
+                // wallet that isn't deployed (yet).
+                let unverifiable_signature = matches!(order.signature, Signature::Eip1271(_))
+                    && !owner_signature_checked
+                    && !signatures_checked;
+                return match unverifiable_signature {
+                    true => RevertCause::InvalidEip1271Signature,
+                    false => RevertCause::Other,
+                };
+            }
+            _ => {}
+        }
+    }
+    RevertCause::Other
 }
 
 /// Analyzes the simulation and only surfaces a revert if it was critical
@@ -449,5 +622,162 @@ mod tests {
         let report = report_with_revert(vec![buy_token_transfer_failed()]);
 
         assert!(check(&order, &[], &report).is_some());
+    }
+
+    #[test]
+    fn pins_revert_on_first_failure() {
+        let order = OrderBuilder::default()
+            .with_sell_token(SELL_TOKEN)
+            .with_buy_token(BUY_TOKEN)
+            .with_eip1271(OWNER, vec![])
+            .build();
+        let mut ecdsa_order = OrderBuilder::default()
+            .with_sell_token(SELL_TOKEN)
+            .with_buy_token(BUY_TOKEN)
+            .build();
+        ecdsa_order.metadata.owner = OWNER;
+        const WRAPPER: Address = Address::repeat_byte(0xee);
+        const HOOK: Address = Address::repeat_byte(0xdd);
+        let error = || "error".to_owned();
+        let failure = |order: &Order, events: Vec<Event>| {
+            revert_cause(order, SETTLEMENT, &report_with_revert(events))
+        };
+        let broken_hook = || Event::Hook {
+            target: HOOK,
+            caught_error: Some(error()),
+        };
+        let settle_reverted = || Event::SettlementExited {
+            revert: Some(error()),
+        };
+        let wrapper_reverted = || Event::WrapperExited {
+            wrapper: WRAPPER,
+            revert: Some(error()),
+        };
+
+        assert_eq!(
+            failure(
+                &order,
+                vec![
+                    Event::WrapperEntered { wrapper: WRAPPER },
+                    wrapper_reverted()
+                ]
+            ),
+            RevertCause::WrapperSetupFailed {
+                wrapper: WRAPPER,
+                error: error()
+            }
+        );
+        assert_eq!(
+            failure(
+                &order,
+                vec![
+                    Event::SettlementEntered,
+                    Event::HooksAborted {
+                        revert: "out of gas".to_owned()
+                    },
+                    settle_reverted()
+                ]
+            ),
+            RevertCause::HookGasLimitTooHigh
+        );
+        // Without an EIP-1271 signature, reverting before the signature checks
+        // isn't a signature problem.
+        assert_eq!(
+            failure(
+                &ecdsa_order,
+                vec![Event::SettlementEntered, settle_reverted()]
+            ),
+            RevertCause::Other
+        );
+        // Balance and allowance suffice, so the token refused the transfer for
+        // another reason. `sell_token_transfer_failed()` transfers 100 tokens.
+        assert_eq!(
+            failure(
+                &ecdsa_order,
+                vec![
+                    Event::SettlementEntered,
+                    Event::BalanceOf {
+                        balance: U256::from(100)
+                    },
+                    Event::Allowance {
+                        allowance: U256::from(100)
+                    },
+                    Event::AllSignatureChecksSuccessful,
+                    sell_token_transfer_failed(),
+                    settle_reverted(),
+                ]
+            ),
+            RevertCause::SellTokenTransferFailed {
+                error: "transfer failed".to_owned()
+            }
+        );
+        // `buy_token_transfer_failed()` pays out to the owner.
+        assert_eq!(
+            failure(
+                &ecdsa_order,
+                vec![
+                    Event::SettlementEntered,
+                    Event::AllSignatureChecksSuccessful,
+                    buy_token_transfer_failed(),
+                    settle_reverted(),
+                ]
+            ),
+            RevertCause::PayoutFailed {
+                error: "transfer failed".to_owned()
+            }
+        );
+        let unrelated_transfer_failed = Event::Transfer {
+            token: BUY_TOKEN,
+            from: SETTLEMENT,
+            to: Address::repeat_byte(0xcd),
+            amount: U256::from(1),
+            revert: Some(error()),
+        };
+        assert_eq!(
+            failure(
+                &ecdsa_order,
+                vec![
+                    Event::SettlementEntered,
+                    Event::AllSignatureChecksSuccessful,
+                    unrelated_transfer_failed,
+                    settle_reverted(),
+                ]
+            ),
+            RevertCause::Other
+        );
+        // The wrapper probably failed because of the post-hook.
+        assert_eq!(
+            failure(
+                &ecdsa_order,
+                vec![
+                    Event::WrapperEntered { wrapper: WRAPPER },
+                    Event::SettlementEntered,
+                    Event::AllSignatureChecksSuccessful,
+                    broken_hook(),
+                    Event::SettlementExited { revert: None },
+                    wrapper_reverted(),
+                ]
+            ),
+            RevertCause::PostHookFailed {
+                target: HOOK,
+                error: error()
+            }
+        );
+        assert_eq!(
+            failure(
+                &ecdsa_order,
+                vec![
+                    Event::WrapperEntered { wrapper: WRAPPER },
+                    Event::SettlementEntered,
+                    Event::AllSignatureChecksSuccessful,
+                    Event::SettlementExited { revert: None },
+                    wrapper_reverted(),
+                ]
+            ),
+            RevertCause::WrapperExitFailed {
+                wrapper: WRAPPER,
+                error: error()
+            }
+        );
     }
 }
