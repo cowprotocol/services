@@ -37,6 +37,7 @@ use {
         sync::Arc,
         time::{Duration, Instant},
     },
+    strum::IntoEnumIterator,
     tracing::Instrument,
 };
 
@@ -99,6 +100,7 @@ impl Competition {
         priority_fee: PriorityFeePolicy,
         bundles: Option<Bundles>,
     ) -> Self {
+        init_outcomes(solver.name());
         Self {
             solver,
             blockchain,
@@ -1390,6 +1392,18 @@ fn metrics() -> &'static Metrics {
     Metrics::instance(observe::metrics::get_storage_registry()).unwrap()
 }
 
+/// Publishes every `settlement_outcomes` series of the solver at zero. A
+/// series born with its first settlement starts at one, so `increase()`
+/// misses that settlement.
+fn init_outcomes(solver: &str) {
+    for outcome in Outcome::iter() {
+        metrics()
+            .outcomes
+            .with_label_values(&[outcome.into(), solver])
+            .reset();
+    }
+}
+
 /// Record the built transaction's footprint against the per-transaction bytes,
 /// account, and compute-unit ceilings.
 fn observe_transaction(transaction: &VersionedTransaction, compute_unit_limit: u32) {
@@ -1463,37 +1477,65 @@ fn proves_failure(error: &Error) -> bool {
     }
 }
 
+/// Every label [`outcome_label`] returns.
+#[derive(strum::EnumIter, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+enum Outcome {
+    Submitted,
+    SolverFailed,
+    SolutionUnavailable,
+    DeadlineExceeded,
+    Throttled,
+    RpcFailed,
+    SubmitFailed,
+    Reverted,
+    CreationFailed,
+    SimulationFailed,
+    SimulationTimedOut,
+    SimulationIncomplete,
+    TransactionTooLarge,
+    PriorityFeeTooHigh,
+    TooManyAccounts,
+    ResolveFailed,
+    InvalidSettlement,
+    Panicked,
+}
+
 /// The metrics label for a finished settlement attempt.
 fn outcome_label(result: &Result<Signature, Error>) -> &'static str {
-    result.as_ref().err().map_or("submitted", error_label)
+    result
+        .as_ref()
+        .err()
+        .map_or(Outcome::Submitted.into(), error_label)
 }
 
 fn error_label(error: &Error) -> &'static str {
     match error {
-        Error::Solver(_) => "solver_failed",
-        Error::SolutionNotAvailable => "solution_unavailable",
-        Error::DeadlineExceeded => "deadline_exceeded",
-        Error::TooManyPendingSettlements => "throttled",
-        Error::Rpc(_) => "rpc_failed",
-        Error::BuyTokenAccounts(_) => "rpc_failed",
-        Error::FailedToSubmit { .. } => "submit_failed",
-        Error::Reverted { .. } => "reverted",
-        Error::FailedToCreate(_) => "creation_failed",
-        Error::SimulationFailed { .. } => "simulation_failed",
-        Error::SimulationTimedOut => "simulation_timed_out",
-        Error::IncompleteSimulation { .. } => "simulation_incomplete",
-        Error::TransactionTooLarge { .. } => "transaction_too_large",
-        Error::PriorityFeeTooHigh(_) => "priority_fee_too_high",
-        Error::TooManyAccounts { .. } => "too_many_accounts",
-        Error::Resolve(_) => "resolve_failed",
+        Error::Solver(_) => Outcome::SolverFailed,
+        Error::SolutionNotAvailable => Outcome::SolutionUnavailable,
+        Error::DeadlineExceeded => Outcome::DeadlineExceeded,
+        Error::TooManyPendingSettlements => Outcome::Throttled,
+        Error::Rpc(_) => Outcome::RpcFailed,
+        Error::BuyTokenAccounts(_) => Outcome::RpcFailed,
+        Error::FailedToSubmit { .. } => Outcome::SubmitFailed,
+        Error::Reverted { .. } => Outcome::Reverted,
+        Error::FailedToCreate(_) => Outcome::CreationFailed,
+        Error::SimulationFailed { .. } => Outcome::SimulationFailed,
+        Error::SimulationTimedOut => Outcome::SimulationTimedOut,
+        Error::IncompleteSimulation { .. } => Outcome::SimulationIncomplete,
+        Error::TransactionTooLarge { .. } => Outcome::TransactionTooLarge,
+        Error::PriorityFeeTooHigh(_) => Outcome::PriorityFeeTooHigh,
+        Error::TooManyAccounts { .. } => Outcome::TooManyAccounts,
+        Error::Resolve(_) => Outcome::ResolveFailed,
         // v1 compilation refuses more than 64 addresses, the account lock
         // limit, before the bundle's count runs.
         Error::Settlement(settlement::Error::InvalidMessage(
             v1::MessageError::TooManyAddresses,
-        )) => "too_many_accounts",
-        Error::Settlement(_) => "invalid_settlement",
-        Error::TaskPanicked => "panicked",
+        )) => Outcome::TooManyAccounts,
+        Error::Settlement(_) => Outcome::InvalidSettlement,
+        Error::TaskPanicked => Outcome::Panicked,
     }
+    .into()
 }
 
 #[cfg(test)]
