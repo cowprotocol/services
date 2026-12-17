@@ -24,6 +24,7 @@ account-balances = { workspace = true }
 alloy = { workspace = true, features = ["contract", "provider-debug-api", "provider-trace-api", "rand", "signer-aws"] }
 anyhow = { workspace = true }
 app-data = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 bigdecimal = { workspace = true }
@@ -63,6 +64,7 @@ prometheus = { workspace = true }
 prometheus-metric-storage = { workspace = true }
 protocol-fees = { workspace = true }
 rand = { workspace = true }
+rayon = { workspace = true }
 reqwest = { workspace = true, features = ["gzip", "json", "stream"] }
 s3 = { workspace = true }
 serde = { workspace = true }

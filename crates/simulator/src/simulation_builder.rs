@@ -1,8 +1,10 @@
 use {
     crate::{encoding::WrapperCall, report, tenderly},
+    alloy_eips::BlockId,
     alloy_primitives::{Address, B256, Bytes, U256, address, b256, keccak256},
     alloy_provider::{DynProvider, Provider, ext::DebugApi},
     alloy_rpc_types::{
+        AccessListResult,
         TransactionRequest,
         state::{AccountOverride, StateOverride},
         trace::geth::{CallConfig, GethDebugTracingCallOptions, GethDebugTracingOptions},
@@ -135,6 +137,7 @@ impl SettlementSimulator {
             account_override_requests: vec![],
             provide_buy_tokens: false,
             presign_orders: false,
+            access_lists: None,
             block: Block::Latest,
         }
     }
@@ -167,6 +170,7 @@ pub struct SimulationBuilder {
     pub(crate) account_override_requests: Vec<AccountOverrideRequest>,
     pub(crate) provide_buy_tokens: bool,
     pub(crate) presign_orders: bool,
+    pub(crate) access_lists: Option<AccessLists>,
     pub(crate) block: Block,
 }
 
@@ -304,6 +308,16 @@ impl SimulationBuilder {
     /// you don't control.
     pub fn presign_orders(mut self) -> Self {
         self.presign_orders = true;
+        self
+    }
+
+    /// Simulates with access lists. They move the cost of cold state accesses
+    /// out of the runtime cost into the transaction's upfront cost. Needed to
+    /// not exceed solidity's gas stipend on ETH transfers to smart contracts
+    /// or tightly budgeted hook gas limits.
+    /// Computing them needs extra calls to `eth_createAccessList`.
+    pub fn with_access_lists(mut self, access_lists: AccessLists) -> Self {
+        self.access_lists = Some(access_lists);
         self
     }
 
@@ -454,6 +468,9 @@ pub struct EthCallInputs {
     pub to: Address,
     pub calldata: Bytes,
     pub state_overrides: StateOverride,
+    /// The access lists requested with
+    /// [`SimulationBuilder::with_access_lists`].
+    pub access_list: eth_domain_types::AccessList,
     pub simulator: SettlementSimulator,
     pub block: u64,
     pub failed_state_overrides: Vec<AccountOverrideRequest>,
@@ -466,8 +483,50 @@ impl EthCallInputs {
             to: Some(self.to.into()),
             input: self.calldata.clone().into(),
             gas: Some(self.simulator.0.max_gas_limit),
+            access_list: self.optional_access_list().map(Into::into),
             ..Default::default()
         }
+    }
+
+    fn optional_access_list(&self) -> Option<eth_domain_types::AccessList> {
+        (!self.access_list.is_empty()).then(|| self.access_list.clone())
+    }
+
+    /// Extends the access list with everything the simulated settlement
+    /// touches. Keeps what it found so far on errors.
+    pub(crate) async fn add_full_access_list(&mut self) -> anyhow::Result<()> {
+        // Geth calls itself repeatedly with the access list found so far until
+        // the list stops growing, so a single call returns the complete list.
+        // Other nodes (e.g. reth, anvil) only trace the call once, so a hook
+        // that runs out of gas without the access list stops the trace early.
+        // Warming up what it touched so far lets the next call get further.
+        const MAX_ROUNDS: usize = 5;
+
+        for _ in 0..MAX_ROUNDS {
+            let result: AccessListResult = self
+                .simulator
+                .0
+                .provider
+                .client()
+                // `Provider::create_access_list()` doesn't support state overrides.
+                .request(
+                    "eth_createAccessList",
+                    (
+                        self.as_transaction_request(),
+                        BlockId::number(self.block),
+                        self.state_overrides.clone(),
+                    ),
+                )
+                .await?;
+            let extended = self.access_list.clone().merge(result.access_list.into());
+            let grew = extended != self.access_list;
+            self.access_list = extended;
+            // The settlement might revert regardless of the access list.
+            if result.error.is_none() || !grew {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("access list might be incomplete after {MAX_ROUNDS} rounds")
     }
 
     /// Runs the generated simulation using an `eth_call` and returns the
@@ -574,7 +633,7 @@ impl EthCallInputs {
                     })
                     .collect::<Result<_, ConversionError>>()?,
             ),
-            access_list: None,
+            access_list: self.optional_access_list().map(Into::into),
             save: Some(true),
             gas_price: None,
             save_if_fails: Some(true),
@@ -675,6 +734,19 @@ impl Order {
         self.price_encoding = price;
         self
     }
+}
+
+/// Which access lists [`SimulationBuilder::with_access_lists`] computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessLists {
+    /// Lets smart contract wallets receive native ETH payouts within the 2300
+    /// gas stipend, like the access lists the driver submits with.
+    EthTransfers,
+    /// Tries to cover everything the settlement touches. Falls back to
+    /// [`AccessLists::EthTransfers`] if computing it fails without finding
+    /// anything, e.g. because the node doesn't support state overrides for
+    /// `eth_createAccessList` (Avalanche).
+    Full,
 }
 
 /// Configuration for wrapping the settlement in a flashloan or custom wrapper
