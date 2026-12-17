@@ -7,7 +7,7 @@ use {
         order_quoting::ExternalSolver,
         orderbook::VolumeFeeConfig,
         price_estimation::QuoteVerificationMode,
-        shared::LoggingConfig,
+        shared::{EventBusConfig, LoggingConfig},
     },
     serde::Deserialize,
     serde_ext::{deserialize_solana_pubkey_b58, deserialize_url_with_trailing_slash},
@@ -74,6 +74,8 @@ pub struct Config {
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// The event bus the events go to. Absent, none are published.
+    pub event_bus: Option<EventBusConfig>,
 }
 
 impl Config {
