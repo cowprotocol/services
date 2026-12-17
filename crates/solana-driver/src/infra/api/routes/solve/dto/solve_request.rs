@@ -119,6 +119,11 @@ pub struct Order {
     /// in order. Missing means none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     protocol_fees: Vec<FeePolicy>,
+    /// The order's penalty cap in lamports. Absent when the autopilot
+    /// computes no caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    penalty_cap_native: Option<u64>,
 }
 
 /// Who benefits from a protocol fee, in the EVM driver's wire shape.
@@ -234,6 +239,7 @@ impl From<Order> for domain::Order {
             app_data: order.app_data.0,
             executed: order.executed,
             sell_balance: order.sell_balance,
+            penalty_cap: order.penalty_cap_native,
         }
     }
 }
@@ -321,6 +327,7 @@ mod tests {
             creation: Some(vec![1, 2, 3]),
             sell_balance: Some(500),
             protocol_fees: Vec::new(),
+            penalty_cap_native: None,
         }
     }
 
@@ -395,6 +402,21 @@ mod tests {
                 protocol_fee::FeePolicy::Volume { factor: 0.002 },
                 protocol_fee::FeePolicy::Volume { factor: 0.003 },
             ]
+        );
+    }
+
+    #[test]
+    fn penalty_caps_reach_the_domain_with_their_order() {
+        let mut request =
+            serde_json::to_value(request_with_policies(serde_json::json!([]))).unwrap();
+        let uncapped: SolveRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(uncapped.into_domain().unwrap().orders[0].penalty_cap, None);
+
+        request["orders"][0]["penaltyCapNative"] = "18446744073709551615".into();
+        let capped: SolveRequest = serde_json::from_value(request).unwrap();
+        assert_eq!(
+            capped.into_domain().unwrap().orders[0].penalty_cap,
+            Some(u64::MAX)
         );
     }
 

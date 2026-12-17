@@ -503,6 +503,7 @@ mod tests {
             side,
             partially_fillable: false,
             missing_buy_token_account: false,
+            penalty_cap_native: None,
         }
     }
 
