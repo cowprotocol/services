@@ -64,24 +64,57 @@ pub struct Simulation {
 }
 
 /// What the simulation of a quote showed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Judgement {
-    pub verdict: Verdict,
     /// Why the quote is not verified. `None` when it is.
-    pub reason: Option<&'static str>,
-    /// The error of the failed transaction, when one failed.
+    pub reason: Option<Reason>,
+    /// The error of the failed transaction in the RPC's JSON, when one failed.
     pub error: Option<String>,
     /// Compute units the settlement consumed, when the node reports them.
     pub compute_units: Option<u64>,
 }
 
 impl Judgement {
-    fn new(verdict: Verdict, reason: &'static str) -> Self {
+    fn new(reason: Reason) -> Self {
         Self {
-            verdict,
             reason: Some(reason),
             error: None,
             compute_units: None,
+        }
+    }
+
+    pub fn verdict(&self) -> Verdict {
+        self.reason.map_or(Verdict::Verified, Reason::verdict)
+    }
+}
+
+/// Why a simulated quote is not verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The leg that creates and funds the quoted order fails.
+    CreationFails,
+    /// The simulation answered for fewer transactions than the bundle has.
+    SimulationStoppedShort,
+    /// The settlement fails.
+    SettlementFails,
+    /// The simulation reported none of the watched accounts.
+    NoAccountsReported,
+    /// The settlement delivers less than quoted.
+    DeliversLessThanQuoted,
+    /// The buffers pay at least the inaccuracy limit's share of the quote.
+    BuffersPayForOrder,
+}
+
+impl Reason {
+    /// The verdict this reason gives.
+    pub fn verdict(self) -> Verdict {
+        match self {
+            Self::BuffersPayForOrder => Verdict::Inaccurate,
+            Self::CreationFails
+            | Self::SimulationStoppedShort
+            | Self::SettlementFails
+            | Self::NoAccountsReported
+            | Self::DeliversLessThanQuoted => Verdict::Unverified,
         }
     }
 }
@@ -334,17 +367,14 @@ impl Verifier {
             }
         };
         let slot = response.context.slot;
-        let transactions: Vec<String> = bundle.iter().map(encoded).collect();
-        // Every simulated bundle is logged so any verdict can be replayed,
-        // including a failed leg whose logs `simulateBundle` drops.
-        tracing::debug!(driver, slot, bundle = ?transactions, "quote bundle simulated");
+        tracing::debug!(driver, slot, "quote bundle simulated");
         let judgement = self.judge(order, quote, &watched, response.value, slot);
         let simulation = Simulation {
             slot,
-            transactions,
+            transactions: bundle.iter().map(encoded).collect(),
             judgement,
         };
-        (simulation.judgement.verdict, Some(simulation))
+        (simulation.judgement.verdict(), Some(simulation))
     }
 
     /// The bundle that creates and funds the quoted order and then settles
@@ -433,8 +463,8 @@ impl Verifier {
             self.fundings
                 .invalidate(&(order.sell_token, order.buy_token));
             return Judgement {
-                error: Some(err.to_string()),
-                ..Judgement::new(Verdict::Unverified, "creation fails")
+                error: rpc_json(err),
+                ..Judgement::new(Reason::CreationFails)
             };
         }
         let Some(settled) = results.get(1) else {
@@ -442,7 +472,7 @@ impl Verifier {
                 driver,
                 "quote unverified, the bundle simulation stopped short"
             );
-            return Judgement::new(Verdict::Unverified, "simulation stopped short");
+            return Judgement::new(Reason::SimulationStoppedShort);
         };
         if let Some(err) = &settled.err {
             tracing::debug!(
@@ -452,14 +482,14 @@ impl Verifier {
                 "quote unverified, its settlement fails in simulation"
             );
             return Judgement {
-                error: Some(err.to_string()),
+                error: rpc_json(err),
                 compute_units: settled.units_consumed,
-                ..Judgement::new(Verdict::Unverified, "settlement fails")
+                ..Judgement::new(Reason::SettlementFails)
             };
         }
-        let judged = |verdict, reason| Judgement {
+        let judged = |reason| Judgement {
             compute_units: settled.units_consumed,
-            ..Judgement::new(verdict, reason)
+            ..Judgement::new(reason)
         };
         let balances = |accounts: &[Account]| -> Option<[u64; 3]> {
             Some([
@@ -476,7 +506,7 @@ impl Verifier {
                 driver,
                 "quote unverified, the simulation reported no accounts"
             );
-            return judged(Verdict::Unverified, "no accounts reported");
+            return judged(Reason::NoAccountsReported);
         };
         let received = post[0].saturating_sub(pre[0]);
         if received < quote.buy_amount {
@@ -486,7 +516,7 @@ impl Verifier {
                 quoted = quote.buy_amount,
                 "quote unverified, its settlement delivers less than quoted"
             );
-            return judged(Verdict::Unverified, "delivers less than quoted");
+            return judged(Reason::DeliversLessThanQuoted);
         }
         // The EVM check: the buffers may pay less than the limit's share of
         // either amount.
@@ -501,7 +531,7 @@ impl Verifier {
                     amount,
                     "quote dropped, the buffers pay for it"
                 );
-                return judged(Verdict::Inaccurate, "buffers pay for order");
+                return judged(Reason::BuffersPayForOrder);
             }
         }
         tracing::debug!(
@@ -511,7 +541,6 @@ impl Verifier {
             "quote verified"
         );
         Judgement {
-            verdict: Verdict::Verified,
             reason: None,
             error: None,
             compute_units: settled.units_consumed,
@@ -650,6 +679,11 @@ impl Verifier {
             })
             .collect())
     }
+}
+
+/// A transaction error as the RPC answered it, so it matches a replay.
+fn rpc_json(err: &impl serde::Serialize) -> Option<String> {
+    serde_json::to_string(err).ok()
 }
 
 /// `transaction` in wire format, base64.

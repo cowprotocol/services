@@ -12,8 +12,8 @@ use {
         api::{Api, BannedUsers},
         db,
         prices::NativePrices,
-        quoter::Quoter,
-        verifier::Verifier,
+        quoter::{Kind, Order, Quote, Quoter},
+        verifier::{Judgement, Reason, Verifier},
     },
     solana_sdk::{program_pack::Pack, signer::Signer},
     spl_token_2022_interface::extension::{
@@ -869,15 +869,7 @@ fn settling_driver_answer(
     buy_amount: &str,
     signers: &[solana_sdk::pubkey::Pubkey],
 ) -> serde_json::Value {
-    let instructions: Vec<_> = signers
-        .iter()
-        .map(|signer| solana_system_interface::instruction::transfer(signer, &program_id(), 1))
-        .collect();
-    let message = solana_sdk::message::Message::new(&instructions, Some(&signers[0]));
-    let transaction = solana_sdk::transaction::VersionedTransaction {
-        signatures: vec![solana_sdk::signature::Signature::default(); signers.len()],
-        message: solana_sdk::message::VersionedMessage::Legacy(message),
-    };
+    let transaction = settlement(signers);
     serde_json::json!({
         "sellAmount": "10000000",
         "buyAmount": buy_amount,
@@ -886,6 +878,22 @@ fn settling_driver_answer(
         "transaction": base64::engine::general_purpose::STANDARD
             .encode(wincode::serialize(&transaction).unwrap()),
     })
+}
+
+/// An unsigned settlement transaction `signers` sign, the first as the fee
+/// payer and the solver.
+fn settlement(
+    signers: &[solana_sdk::pubkey::Pubkey],
+) -> solana_sdk::transaction::VersionedTransaction {
+    let instructions: Vec<_> = signers
+        .iter()
+        .map(|signer| solana_system_interface::instruction::transfer(signer, &program_id(), 1))
+        .collect();
+    let message = solana_sdk::message::Message::new(&instructions, Some(&signers[0]));
+    solana_sdk::transaction::VersionedTransaction {
+        signatures: vec![solana_sdk::signature::Signature::default(); signers.len()],
+        message: solana_sdk::message::VersionedMessage::Legacy(message),
+    }
 }
 
 /// An SPL Token mint `authority` can mint more of.
@@ -1133,6 +1141,70 @@ async fn quote_the_buffers_pay_for_is_dropped() {
     let (status, json) = quote_verified(addr).await;
     assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
     assert_eq!(json["errorType"], "NoLiquidity");
+}
+
+/// The verifier returns the simulation the `solanaSimulation` event carries:
+/// the slot, both legs, the compute units, and for a failing settlement the
+/// reason and the RPC's error.
+#[tokio::test]
+async fn verify_returns_the_simulation_for_the_event() {
+    let solver = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::pubkey::Pubkey::new_unique();
+    let order = Order {
+        sell_token: "So11111111111111111111111111111111111111112"
+            .parse()
+            .unwrap(),
+        buy_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+            .parse()
+            .unwrap(),
+        amount: 10_000_000,
+        kind: Kind::Sell,
+        owner: Some(owner),
+        from: owner,
+    };
+    let quote = Quote {
+        sell_amount: 10_000_000,
+        buy_amount: 3_461_207,
+        solver,
+        network_fee: 0,
+        transaction: Some(settlement(&[solver])),
+        verified: false,
+        driver: "test".to_owned(),
+        elapsed: Duration::ZERO,
+    };
+    let failing = serde_json::json!({
+        "err": { "InstructionError": [1, { "Custom": 1 }] },
+        "logs": ["boom"],
+    });
+    for (settlement, judgement) in [
+        (
+            settled_json([0, 1_000, 5_000], [3_461_207, 1_000, 5_000]),
+            Judgement {
+                reason: None,
+                error: None,
+                compute_units: Some(100_000),
+            },
+        ),
+        (
+            failing,
+            Judgement {
+                reason: Some(Reason::SettlementFails),
+                error: Some(r#"{"InstructionError":[1,{"Custom":1}]}"#.to_owned()),
+                compute_units: None,
+            },
+        ),
+    ] {
+        let verifier = verifier(
+            mintable_reads(solana_sdk::pubkey::Pubkey::new_unique()),
+            bundle_json(settlement),
+            None,
+        );
+        let (_, simulation) = verifier.verify(&order, owner, quote.clone()).await;
+        let simulation = simulation.unwrap();
+        assert_eq!(simulation.slot, 1);
+        assert_eq!(simulation.transactions.len(), 2);
+        assert_eq!(simulation.judgement, judgement);
+    }
 }
 
 /// Preferring verified quotes, a verified quote beats a better one whose
