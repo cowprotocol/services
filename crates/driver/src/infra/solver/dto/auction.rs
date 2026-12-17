@@ -21,6 +21,7 @@ use {
 
 pub type WrapperCalls = HashMap<order::Uid, Vec<solvers_dto::auction::WrapperCall>>;
 
+#[tracing::instrument(name = "auction_dto", skip_all)]
 pub fn new(
     auction: &competition::Auction,
     liquidity: &[liquidity::Liquidity],
