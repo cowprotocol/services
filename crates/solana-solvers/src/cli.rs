@@ -10,7 +10,7 @@ use {
 #[command(version)]
 pub struct Args {
     /// The log filter.
-    #[arg(long, env, default_value = "warn,solana_solvers=debug")]
+    #[arg(long, env, default_value = "warn,solana_solvers=debug,observe=info")]
     pub log: String,
 
     /// Whether to use JSON format for the logs.

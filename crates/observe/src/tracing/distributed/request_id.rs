@@ -34,9 +34,14 @@ pub(crate) fn request_id(headers: &HeaderMap<HeaderValue>) -> String {
     if let Some(header) = headers.get(REQUEST_ID.header) {
         String::from_utf8_lossy(header.as_bytes()).to_string()
     } else {
-        // Random, so that ids stay unique across replicas and restarts.
-        format!("{:032x}", rand::random::<u128>())
+        generate()
     }
+}
+
+/// A fresh request id for work no request started. Random, so that ids stay
+/// unique across replicas and restarts.
+pub fn generate() -> String {
+    format!("{:032x}", rand::random::<u128>())
 }
 
 /// Name of the span/field that stores the id used to associated logs

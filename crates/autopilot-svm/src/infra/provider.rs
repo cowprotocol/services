@@ -409,11 +409,13 @@ impl AuctionProvider<SolanaCycle> for DbAuctionProvider {
         // metric stay fresh while no order is open.
         let usd_reference_token = self.refresh_usd_price().await;
         if orders.is_empty() {
+            // No order reaches the price lookup, so none is missing a price.
+            self.track_filtered_orders(OrderFilterReason::MissingNativePrice, Vec::new());
             return NextAuction::Empty;
         }
-        // A cut without prices would rank solutions on incomparable scores,
-        // so a failed lookup skips the cycle instead. It counts as an empty
-        // cut: only external sources fail it, and a restart cannot fix them.
+        // A failed lookup returns no prices at all, so the cut is skipped. It
+        // counts as an empty cut: only external sources fail it, and a restart
+        // cannot fix them.
         let tokens = orders
             .iter()
             .flat_map(|order| [order.sell_token, order.buy_token])

@@ -11,6 +11,7 @@ use {
         report::{Event, SimulationReport},
         simulation_builder::{
             self,
+            AccessLists,
             AccountOverrideRequest,
             Block,
             EthCallInputs,
@@ -145,6 +146,7 @@ impl OrderCreationSimulator {
             .from_solver(Solver::Fake(None))
             .provide_sufficient_buy_tokens()
             .presign_orders()
+            .with_access_lists(AccessLists::Full)
             .at_block(Block::Latest)
             .build()
             .await

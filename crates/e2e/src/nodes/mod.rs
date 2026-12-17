@@ -19,8 +19,13 @@ impl Node {
             .map(String::from)
             .collect::<Vec<_>>();
 
-        if let Some(block_number) = block_number {
-            args.extend(["--fork-block-number".to_string(), block_number.to_string()]);
+        match block_number {
+            Some(block_number) => {
+                args.extend(["--fork-block-number".to_string(), block_number.to_string()])
+            }
+            // The latest block changes between runs, so its cache would never
+            // be read.
+            None => args.push("--no-storage-caching".to_string()),
         }
 
         Self::spawn_process(args).await
@@ -108,7 +113,19 @@ impl Node {
             None => return,
         };
 
-        if let Err(err) = process.kill().await {
+        // Anvil writes its fork cache to disk only on a clean shutdown, so
+        // later forks at the same block can skip the RPC.
+        if let Some(pid) = process.id() {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .await;
+        }
+        if tokio::time::timeout(tokio::time::Duration::from_secs(10), process.wait())
+            .await
+            .is_err()
+            && let Err(err) = process.kill().await
+        {
             tracing::error!(?err, "failed to kill node process");
         }
     }

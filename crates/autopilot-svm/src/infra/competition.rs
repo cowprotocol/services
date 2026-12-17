@@ -108,6 +108,18 @@ impl SolverCompetition<SolanaCycle> for DriverCompetition {
         let mut seen = HashSet::new();
         for (driver_index, driver, response) in responses.into_iter().flatten() {
             for dto_solution in response.solutions {
+                // Before the duplicate check, or a solution under another
+                // driver's key would get that driver's own solution dropped as
+                // a duplicate.
+                if dto_solution.solver != driver.submission_address {
+                    tracing::warn!(
+                        driver = %driver.name,
+                        submission_address = %driver.submission_address,
+                        solver = %dto_solution.solver,
+                        "the solution received is not from the driver submission address"
+                    );
+                    continue;
+                }
                 let duplicate = !seen.insert((dto_solution.solver, dto_solution.solution_id));
                 if duplicate {
                     tracing::warn!(
