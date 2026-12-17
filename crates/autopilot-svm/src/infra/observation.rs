@@ -29,10 +29,10 @@ use {
 ///
 /// `outcome` records what the indexer observed on chain, which is why a
 /// landing observed after the deadline overwrites a timeout. The exceptions
-/// leave nothing for the indexer to observe: `rejected` is written when no
-/// transaction went out (a driver error proves it, or the executor skipped
-/// the winner before dispatch), `reverted` when the driver saw the
-/// transaction land and fail.
+/// leave nothing for the indexer to observe: `rejected` is written when a
+/// driver error proves no transaction went out, `skipped` when the executor
+/// skipped the winner before dispatch, and `reverted` when the driver saw
+/// the transaction land and fail.
 #[derive(Clone)]
 pub struct SettlementWindows {
     pool: PgPool,
@@ -113,7 +113,7 @@ impl SettlementWindows {
         db::revert_settlement_window(&self.pool, auction_id, solver, solution_uid, slot).await
     }
 
-    /// Record a winner skipped before dispatch. Its window closes as rejected
+    /// Record a winner skipped before dispatch. Its window closes as skipped
     /// right away, which frees its orders for the next cut.
     pub async fn record_skipped(
         &self,
