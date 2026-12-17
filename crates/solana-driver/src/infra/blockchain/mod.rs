@@ -218,7 +218,10 @@ impl Solana {
         &self,
         transaction: &VersionedTransaction,
     ) -> Result<TransactionSimulation, Error> {
-        let response = self.rpc.simulate_unsigned_transaction(transaction).await?;
+        let response = self
+            .rpc
+            .simulate_unsigned_transaction(transaction, &[])
+            .await?;
         Ok(TransactionSimulation {
             slot: Slot(response.context.slot),
             err: response.value.err,

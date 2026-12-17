@@ -7,7 +7,7 @@ use {
     futures::{TryFutureExt, future},
     itertools::Itertools,
     serde::{Deserialize, Deserializer},
-    solana_account_decoder_client_types::UiAccount,
+    solana_account_decoder_client_types::{UiAccount, UiAccountEncoding},
     solana_rpc_client::{
         http_sender::HttpSender,
         nonblocking::rpc_client::RpcClient,
@@ -19,7 +19,12 @@ use {
             self,
             header::{HeaderName, HeaderValue, InvalidHeaderValue},
         },
-        config::{RpcBlockConfig, RpcSendTransactionConfig, RpcSimulateTransactionConfig},
+        config::{
+            RpcBlockConfig,
+            RpcSendTransactionConfig,
+            RpcSimulateTransactionAccountsConfig,
+            RpcSimulateTransactionConfig,
+        },
         request::{MAX_MULTIPLE_ACCOUNTS, RpcError},
         response::RpcBlockhash,
     },
@@ -355,10 +360,12 @@ impl SolanaRPC {
 
     /// Simulate a transaction on the confirmed bank with its signatures
     /// unverified and its blockhash replaced by the node's latest, so an
-    /// unsigned transaction still simulates.
+    /// unsigned transaction still simulates. The result reports `accounts`
+    /// as the transaction leaves them, in order, a missing one as `None`.
     pub async fn simulate_unsigned_transaction(
         &self,
         transaction: &VersionedTransaction,
+        accounts: &[Pubkey],
     ) -> Result<Response<RpcSimulateTransactionResult>, Error> {
         self.inner
             .simulate_transaction_with_config(
@@ -367,6 +374,12 @@ impl SolanaRPC {
                     sig_verify: false,
                     replace_recent_blockhash: true,
                     commitment: Some(CommitmentConfig::confirmed()),
+                    accounts: (!accounts.is_empty()).then(|| {
+                        RpcSimulateTransactionAccountsConfig {
+                            encoding: Some(UiAccountEncoding::Base64),
+                            addresses: accounts.iter().map(ToString::to_string).collect(),
+                        }
+                    }),
                     ..Default::default()
                 },
             )

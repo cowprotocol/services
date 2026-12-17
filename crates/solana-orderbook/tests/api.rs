@@ -1940,6 +1940,76 @@ fn sponsored_mocks(blockhash_valid: bool, accounts: serde_json::Value) -> Mocks 
     ])
 }
 
+/// A `simulateTransaction` answer for a creation that succeeds and leaves
+/// the sell token account as `account`, `None` for a missing one.
+fn simulated_creation(account: Option<&solana_sdk::account::Account>) -> serde_json::Value {
+    serde_json::json!({
+        "context": { "slot": 1u64, "apiVersion": "2.0.0" },
+        "value": {
+            "err": null,
+            "accounts": [account.map_or(serde_json::Value::Null, solana_testlib::account_json)],
+        },
+    })
+}
+
+/// The intent's sell token account holding `amount` of its sell mint and
+/// delegating `delegated` to the settlement state PDA.
+fn sell_account(
+    intent: &cow_settlement_interface::data::intent::OrderIntent,
+    amount: u64,
+    delegated: u64,
+) -> solana_sdk::account::Account {
+    let mut data = vec![0; spl_token_interface::state::Account::LEN];
+    spl_token_interface::state::Account {
+        mint: intent.sell.mint,
+        owner: intent.owner,
+        amount,
+        delegate: Some(state_pda()).into(),
+        delegated_amount: delegated,
+        state: spl_token_interface::state::AccountState::Initialized,
+        ..Default::default()
+    }
+    .pack_into_slice(&mut data);
+    solana_sdk::account::Account {
+        lamports: 2_039_280,
+        owner: spl_token_interface::ID,
+        data,
+        ..Default::default()
+    }
+}
+
+/// The simulation of a creation leaving the intent's sell token account
+/// holding and delegating the whole sell amount.
+fn funded_creation(
+    intent: &cow_settlement_interface::data::intent::OrderIntent,
+) -> serde_json::Value {
+    let amount = intent.sell_amount.get();
+    simulated_creation(Some(&sell_account(intent, amount, amount)))
+}
+
+/// `mocks` answering the creation simulation with the intent funded.
+fn funding(
+    mut mocks: Mocks,
+    intent: &cow_settlement_interface::data::intent::OrderIntent,
+) -> Mocks {
+    mocks.insert(RpcRequest::SimulateTransaction, funded_creation(intent));
+    mocks
+}
+
+/// A sponsored-placement server whose creation simulation funds `intent`.
+async fn spawn_funded_server(
+    pool: PgPool,
+    funder: solana_sdk::pubkey::Pubkey,
+    intent: &cow_settlement_interface::data::intent::OrderIntent,
+) -> SocketAddr {
+    spawn_sponsored_server_with(
+        pool,
+        funder,
+        funding(sponsored_mocks(true, classic_mints()), intent),
+    )
+    .await
+}
+
 /// A sponsored-placement server whose mock RPC answers from `mocks` and
 /// whose only driver has no route, so an order quoted afresh lands without a
 /// quote.
@@ -3580,10 +3650,10 @@ async fn solana_db_create_order_persists_a_sponsored_order() {
     .unwrap();
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
     let owner = solana_sdk::signer::keypair::Keypair::new();
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
     // The full preparation prefix in front of `CreateOrder`, as the frontend
     // sends it for a first-time native-SOL sell.
     let intent = sponsored_intent(owner.pubkey(), true);
+    let addr = spawn_funded_server(pool.clone(), funder, &intent).await;
     // Wrapped the way Phantom sends it: compute budget and Lighthouse
     // assertions before our instructions, and another assertion after.
     let mut preparations = vec![
@@ -3665,9 +3735,9 @@ async fn solana_db_create_order_persists_a_sponsored_order() {
 
     // A named quote that does not match the order (wrong pair here) is
     // dropped and the dead quoter has no route: the order lands unlinked.
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
     let other_owner = solana_sdk::signer::keypair::Keypair::new();
     let other = sponsored_intent(other_owner.pubkey(), false);
+    let addr = spawn_funded_server(pool.clone(), funder, &other).await;
     let mismatched = db::save_quote(
         &pool,
         &db::Quote {
@@ -3701,9 +3771,9 @@ async fn solana_db_create_order_persists_a_sponsored_order() {
     assert_eq!(copies, 1, "the mismatched quote must not be copied");
 
     // An expired quote is dropped even when everything else matches.
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
     let late_owner = solana_sdk::signer::keypair::Keypair::new();
     let late = sponsored_intent(late_owner.pubkey(), false);
+    let addr = spawn_funded_server(pool.clone(), funder, &late).await;
     let expired = db::save_quote(
         &pool,
         &db::Quote {
@@ -3819,7 +3889,7 @@ async fn solana_db_create_order_takes_the_best_stored_quote_when_it_names_none()
 
     // A named quote the link drops is quoted afresh, not swapped for the
     // matching stored one, and the routeless driver leaves the order unlinked.
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
+    let addr = spawn_funded_server(pool.clone(), funder, &intent).await;
     let transaction = creation_tx(funder, &owner, &intent, vec![], true);
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/orders"))
@@ -3838,9 +3908,9 @@ async fn solana_db_create_order_takes_the_best_stored_quote_when_it_names_none()
     );
     // An order naming no quote takes the best stored match.
     let place = || async {
-        let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
         let owner = solana_sdk::signer::keypair::Keypair::new();
         let intent = sponsored_intent(owner.pubkey(), false);
+        let addr = spawn_funded_server(pool.clone(), funder, &intent).await;
         let (status, _) =
             post_order(addr, creation_tx(funder, &owner, &intent, vec![], true)).await;
         assert_eq!(status, reqwest::StatusCode::CREATED);
@@ -3953,6 +4023,7 @@ async fn solana_db_create_order_charges_a_stored_quote_the_orders_own_cost() {
                 RpcRequest::GetMultipleAccounts,
                 solana_testlib::multiple_accounts_json([buy_account]),
             ),
+            (RpcRequest::SimulateTransaction, funded_creation(&intent)),
         ]));
         let addr = spawn_sponsored_server_over(pool.clone(), funder, rpc, dead_quoter()).await;
 
@@ -4027,7 +4098,7 @@ async fn solana_db_create_order_skips_a_stored_quote_without_prices() {
     let addr = spawn_sponsored_quoting_server(
         pool.clone(),
         funder,
-        sponsored_mocks(true, classic_mints()),
+        funding(sponsored_mocks(true, classic_mints()), &intent),
         quoter,
     )
     .await;
@@ -4087,7 +4158,7 @@ async fn solana_db_create_order_quotes_an_order_no_stored_quote_matches() {
     let addr = spawn_sponsored_quoting_server(
         pool.clone(),
         funder,
-        sponsored_mocks(true, classic_mints()),
+        funding(sponsored_mocks(true, classic_mints()), &intent),
         quoter,
     )
     .await;
@@ -4160,7 +4231,10 @@ async fn solana_db_create_order_places_an_order_its_fresh_quote_cannot_net() {
     let addr = spawn_sponsored_quoting_server(
         pool.clone(),
         funder,
-        sponsored_mocks(true, classic_mints()),
+        funding(
+            sponsored_mocks(true, classic_mints()),
+            &sponsored_intent(owner.pubkey(), false),
+        ),
         quoter,
     )
     .await;
@@ -4205,7 +4279,10 @@ async fn solana_db_create_order_rejects_an_order_a_driver_failed_to_quote() {
     let addr = spawn_sponsored_quoting_server(
         pool.clone(),
         funder,
-        sponsored_mocks(true, classic_mints()),
+        funding(
+            sponsored_mocks(true, classic_mints()),
+            &sponsored_intent(owner.pubkey(), false),
+        ),
         quoter,
     )
     .await;
@@ -4253,9 +4330,12 @@ async fn solana_db_create_order_links_a_native_buy_quoted_under_the_payout_floor
     let addr = spawn_sponsored_quoting_server(
         pool.clone(),
         funder,
-        sponsored_mocks(
-            true,
-            accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, None]),
+        funding(
+            sponsored_mocks(
+                true,
+                accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, None]),
+            ),
+            &intent,
         ),
         quoter,
     )
@@ -4302,14 +4382,17 @@ async fn solana_db_create_order_accepts_a_custom_receiver() {
     let addr = spawn_sponsored_server_with(
         pool.clone(),
         funder,
-        sponsored_mocks(
-            true,
-            solana_testlib::multiple_accounts_json([
-                classic.clone(),
-                classic,
-                serde_json::Value::Null,
-                solana_testlib::token_account_json(&buy_mint, &receiver),
-            ]),
+        funding(
+            sponsored_mocks(
+                true,
+                solana_testlib::multiple_accounts_json([
+                    classic.clone(),
+                    classic,
+                    serde_json::Value::Null,
+                    solana_testlib::token_account_json(&buy_mint, &receiver),
+                ]),
+            ),
+            &intent,
         ),
     )
     .await;
@@ -4355,9 +4438,12 @@ async fn solana_db_create_order_creates_a_receivers_missing_buy_token_account() 
     let addr = spawn_sponsored_server_with(
         pool.clone(),
         funder,
-        sponsored_mocks(
-            true,
-            accounts_response(&[classic.clone(), classic, None, None]),
+        funding(
+            sponsored_mocks(
+                true,
+                accounts_response(&[classic.clone(), classic, None, None]),
+            ),
+            &intent,
         ),
     )
     .await;
@@ -4407,9 +4493,12 @@ async fn solana_db_create_order_treats_the_owner_as_no_receiver() {
     let addr = spawn_sponsored_server_with(
         pool.clone(),
         funder,
-        sponsored_mocks(
-            true,
-            accounts_response(&[classic.clone(), classic, None, None]),
+        funding(
+            sponsored_mocks(
+                true,
+                accounts_response(&[classic.clone(), classic, None, None]),
+            ),
+            &intent,
         ),
     )
     .await;
@@ -4520,9 +4609,12 @@ async fn solana_db_create_order_accepts_token_2022_mints() {
     let addr = spawn_sponsored_server_with(
         pool.clone(),
         funder,
-        sponsored_mocks(
-            true,
-            accounts_response(&[token_2022.clone(), token_2022, None, None]),
+        funding(
+            sponsored_mocks(
+                true,
+                accounts_response(&[token_2022.clone(), token_2022, None, None]),
+            ),
+            &intent,
         ),
     )
     .await;
@@ -4558,9 +4650,12 @@ async fn solana_db_create_order_accepts_a_native_buy() {
     let addr = spawn_sponsored_server_with(
         pool.clone(),
         funder,
-        sponsored_mocks(
-            true,
-            accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, None]),
+        funding(
+            sponsored_mocks(
+                true,
+                accounts_response(&[Some(mint_account(spl_token_interface::ID)), None, None]),
+            ),
+            &intent,
         ),
     )
     .await;
@@ -4574,6 +4669,81 @@ async fn solana_db_create_order_accepts_a_native_buy() {
             .unwrap();
     assert_eq!(buy_token, [0; 32]);
     assert_eq!(buy_token_account, owner.pubkey().to_bytes());
+}
+
+/// Placement simulates the creation and judges the sell token account as the
+/// creation leaves it. A failing creation, a missing account, an account of
+/// another owner, too little held and too little delegated are refused. A
+/// partially fillable order needs only some of its sell amount.
+#[tokio::test]
+#[ignore = "needs the solana.* schema applied to the local database"]
+async fn solana_db_create_order_refuses_an_order_its_creation_does_not_fund() {
+    let pool = PgPool::connect("postgresql://").await.unwrap();
+    sqlx::query(
+        "TRUNCATE solana.order_pda, solana.orders, solana.order_quotes, solana.order_events, \
+         solana.quotes CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let funder = solana_sdk::pubkey::Pubkey::new_unique();
+    let owner = solana_sdk::signer::keypair::Keypair::new();
+    let mut intent = sponsored_intent(owner.pubkey(), false);
+    let spawn = |simulation| {
+        let mut mocks = sponsored_mocks(true, classic_mints());
+        mocks.insert(RpcRequest::SimulateTransaction, simulation);
+        spawn_sponsored_server_with(pool.clone(), funder, mocks)
+    };
+
+    let addr = spawn(serde_json::json!({
+        "context": { "slot": 1u64, "apiVersion": "2.0.0" },
+        "value": { "err": { "InstructionError": [0, { "Custom": 1 }] }, "accounts": [null] },
+    }))
+    .await;
+    let (status, json) = post_order_response(
+        addr,
+        serde_json::json!({ "partiallySignedTx": creation_tx(funder, &owner, &intent, vec![], true) }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "errorType": "TransferSimulationFailed",
+            "description": "the creation transaction fails: Error processing Instruction 0: \
+                            custom program error: 0x1",
+        })
+    );
+
+    let stranger = sponsored_intent(solana_sdk::pubkey::Pubkey::new_unique(), false);
+    for (account, expected) in [
+        (None, "InsufficientBalance"),
+        (
+            Some(sell_account(&stranger, 1_000, 1_000)),
+            "InsufficientBalance",
+        ),
+        (
+            Some(sell_account(&intent, 999, 1_000)),
+            "InsufficientBalance",
+        ),
+        (
+            Some(sell_account(&intent, 1_000, 999)),
+            "InsufficientAllowance",
+        ),
+    ] {
+        let addr = spawn(simulated_creation(account.as_ref())).await;
+        let (status, kind) =
+            post_order(addr, creation_tx(funder, &owner, &intent, vec![], true)).await;
+        assert_eq!(
+            (status, kind.as_str()),
+            (reqwest::StatusCode::BAD_REQUEST, expected)
+        );
+    }
+
+    intent.flags.partially_fillable = true;
+    let addr = spawn(simulated_creation(Some(&sell_account(&intent, 1, 1)))).await;
+    let (status, _) = post_order(addr, creation_tx(funder, &owner, &intent, vec![], true)).await;
+    assert_eq!(status, reqwest::StatusCode::CREATED);
 }
 
 /// The document a placement carries is stored with the order: the order
@@ -4593,13 +4763,13 @@ async fn solana_db_create_order_stores_the_app_data() {
     .unwrap();
     let funder = solana_sdk::pubkey::Pubkey::new_unique();
     let owner = solana_sdk::signer::keypair::Keypair::new();
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
     let document = r#"{"appCode":"CoW Swap","metadata":{"quote":{"slippageBips":50}}}"#;
     let hash = app_data::hash_full_app_data(document.as_bytes());
     let hash_hex = const_hex::encode_prefixed(hash);
     let mut intent = sponsored_intent(owner.pubkey(), false);
     intent.app_data = hash;
     let transaction = creation_tx(funder, &owner, &intent, vec![], true);
+    let addr = spawn_funded_server(pool.clone(), funder, &intent).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/orders"))
@@ -4627,7 +4797,7 @@ async fn solana_db_create_order_stores_the_app_data() {
     // Each sponsored server answers its chain probes once.
     intent.valid_to += 1;
     let transaction = creation_tx(funder, &owner, &intent, vec![], true);
-    let addr = spawn_sponsored_server(pool.clone(), funder, true).await;
+    let addr = spawn_funded_server(pool.clone(), funder, &intent).await;
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/v1/orders"))
         .json(&serde_json::json!({ "partiallySignedTx": transaction, "appData": hash_hex }))

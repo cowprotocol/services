@@ -315,6 +315,58 @@ pub fn payout_wallet(
         .map_or(*owner, |state| state.base.owner)
 }
 
+/// What a sell token account holds for an order and how much of it the
+/// settlement state PDA may pull.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SellFunds {
+    pub balance: u64,
+    /// The whole balance when the state PDA owns the account, the delegated
+    /// amount when the state PDA is its delegate.
+    pub allowance: u64,
+}
+
+impl SellFunds {
+    /// The part of the balance the settlement can pull.
+    pub fn funded(self) -> u64 {
+        self.balance.min(self.allowance)
+    }
+}
+
+/// What the token account `account` funds of an order of `owner` selling
+/// `mint`. Anything but an initialized, unfrozen `mint` account of `owner`
+/// funds nothing: `BeginSettle` rejects a sell account the order's owner
+/// doesn't own, and the pull fails on the rest.
+pub fn sell_funds(
+    account: &Account,
+    mint: &Pubkey,
+    owner: &Pubkey,
+    state_pda: &Pubkey,
+) -> SellFunds {
+    if TokenProgram::try_from(&account.owner).is_err() {
+        return SellFunds::default();
+    }
+    let Ok(state) = StateWithExtensions::<TokenAccount>::unpack(&account.data) else {
+        return SellFunds::default();
+    };
+    let state = state.base;
+    if state.state != AccountState::Initialized || state.mint != *mint || state.owner != *owner {
+        return SellFunds::default();
+    }
+    // A settlement-owned order sells a buffer the state PDA owns, so the
+    // whole balance funds it without an approval.
+    let allowance = if state.owner == *state_pda {
+        state.amount
+    } else if Option::from(state.delegate) == Some(*state_pda) {
+        state.delegated_amount
+    } else {
+        0
+    };
+    SellFunds {
+        balance: state.amount,
+        allowance,
+    }
+}
+
 /// Whether the account's confidential transfer extension refuses credits to
 /// its regular balance.
 fn refuses_non_confidential_credits(state: &StateWithExtensions<'_, TokenAccount>) -> bool {
@@ -790,6 +842,99 @@ mod tests {
         assert_eq!(
             payout(Some(&token_account), &ENCODED_NATIVE_SOL_TRANSFER),
             account
+        );
+    }
+
+    /// An account funds what it holds up to what it delegates to the state
+    /// PDA, or all of it when the state PDA owns it. Another delegate or none
+    /// funds nothing, and so does an account of another owner or mint, a
+    /// frozen one, or one outside the token programs.
+    #[test]
+    fn sell_funds_cap_the_balance_at_the_state_pda_delegation() {
+        let (mint, owner, state_pda) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let pack = |state: TokenAccount| {
+            let mut data = vec![0; TokenAccount::LEN];
+            state.pack_into_slice(&mut data);
+            Account {
+                owner: TokenProgram::SplToken.address(),
+                data,
+                ..Account::default()
+            }
+        };
+        let delegated = TokenAccount {
+            mint,
+            owner,
+            amount: 1_000,
+            delegate: Some(state_pda).into(),
+            delegated_amount: 600,
+            state: AccountState::Initialized,
+            ..TokenAccount::default()
+        };
+        let funds = |state| sell_funds(&pack(state), &mint, &owner, &state_pda);
+        let held = |allowance| SellFunds {
+            balance: 1_000,
+            allowance,
+        };
+        assert_eq!(funds(delegated), held(600));
+        assert_eq!(funds(delegated).funded(), 600);
+        assert_eq!(
+            funds(TokenAccount {
+                delegated_amount: 5_000,
+                ..delegated
+            })
+            .funded(),
+            1_000
+        );
+        assert_eq!(
+            funds(TokenAccount {
+                delegate: Some(Pubkey::new_unique()).into(),
+                ..delegated
+            }),
+            held(0)
+        );
+        assert_eq!(
+            funds(TokenAccount {
+                delegate: None.into(),
+                ..delegated
+            }),
+            held(0)
+        );
+        let settlement_owned = TokenAccount {
+            owner: state_pda,
+            delegate: None.into(),
+            ..delegated
+        };
+        assert_eq!(
+            sell_funds(&pack(settlement_owned), &mint, &state_pda, &state_pda),
+            held(1_000)
+        );
+        for unfunding in [
+            TokenAccount {
+                owner: Pubkey::new_unique(),
+                ..delegated
+            },
+            TokenAccount {
+                mint: Pubkey::new_unique(),
+                ..delegated
+            },
+            TokenAccount {
+                state: AccountState::Frozen,
+                ..delegated
+            },
+        ] {
+            assert_eq!(funds(unfunding), SellFunds::default());
+        }
+        let foreign_program = Account {
+            owner: Pubkey::new_unique(),
+            ..pack(delegated)
+        };
+        assert_eq!(
+            sell_funds(&foreign_program, &mint, &owner, &state_pda),
+            SellFunds::default()
         );
     }
 }

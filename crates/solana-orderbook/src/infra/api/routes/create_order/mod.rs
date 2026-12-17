@@ -47,7 +47,7 @@ use {
         transaction::VersionedTransaction,
     },
     solana_system_interface::instruction::SystemInstruction,
-    solana_token::{payout_wallet, receivable_or_creatable},
+    solana_token::{SellFunds, payout_wallet, receivable_or_creatable, sell_funds},
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     spl_token_interface::instruction::TokenInstruction,
     std::{
@@ -112,6 +112,8 @@ enum PlacementError {
     InvalidSignature,
     BlockhashExpired,
     DuplicatedOrder,
+    InsufficientBalance,
+    InsufficientAllowance,
 }
 
 impl From<PlacementError> for error::Reply {
@@ -163,6 +165,15 @@ impl From<PlacementError> for error::Reply {
                 "the transaction's blockhash is no longer valid, sign a fresh one",
             ),
             PlacementError::DuplicatedOrder => ("DuplicatedOrder", "an order with this uid exists"),
+            PlacementError::InsufficientBalance => (
+                "InsufficientBalance",
+                "the sell token account holds too little of the sell token once the creation runs",
+            ),
+            PlacementError::InsufficientAllowance => (
+                "InsufficientAllowance",
+                "the sell token account delegates too little of the sell token to the settlement \
+                 state PDA once the creation runs",
+            ),
         };
         error::reply(StatusCode::BAD_REQUEST, error_type, description)
     }
@@ -317,6 +328,7 @@ async fn place(
     if duplicate {
         return Err(PlacementError::DuplicatedOrder.into());
     }
+    check_funding(sponsoring, &transaction, &order).await?;
 
     let quote = find_or_create_quote(
         &state,
@@ -684,6 +696,54 @@ async fn check_accounts(
         &buy,
         &receiver.unwrap_or(owner),
     ))
+}
+
+/// Refuse an order its creation does not fund: a creation that fails, or a
+/// sell token account that, as the creation leaves it, holds or delegates to
+/// the settlement state PDA less than the order needs. The autopilot auctions
+/// a pending order without checking its funds, so a fill-or-kill order needs
+/// its whole sell amount here, a partially fillable one any of it.
+async fn check_funding(
+    sponsoring: &Sponsoring,
+    transaction: &VersionedTransaction,
+    order: &db::SponsoredOrder,
+) -> Result<(), Failure> {
+    let [sell, owner, sell_account] = [order.sell_token, order.owner, order.sell_token_account]
+        .map(|key| Pubkey::new_from_array(key.0));
+    let simulation = sponsoring
+        .rpc
+        .simulate_unsigned_transaction(transaction, &[sell_account])
+        .await
+        .map_err(|err| Failure::internal(err, "creation simulation"))?
+        .value;
+    if let Some(err) = simulation.err {
+        return Err(Failure::Replied(error::reply(
+            StatusCode::BAD_REQUEST,
+            "TransferSimulationFailed",
+            format!("the creation transaction fails: {err}"),
+        )));
+    }
+    let state_pda =
+        Pubkey::find_program_address(&STATE_PDA_SEEDS, &sponsoring.settlement_program).0;
+    let funds = simulation
+        .accounts
+        .and_then(|accounts| accounts.into_iter().next().flatten())
+        .and_then(|account| account.to_account())
+        .map_or_else(SellFunds::default, |account| {
+            sell_funds(&account, &sell, &owner, &state_pda)
+        });
+    let needed = if order.partially_fillable {
+        1
+    } else {
+        order.sell_amount
+    };
+    if funds.balance < needed {
+        return Err(PlacementError::InsufficientBalance.into());
+    }
+    if funds.allowance < needed {
+        return Err(PlacementError::InsufficientAllowance.into());
+    }
+    Ok(())
 }
 
 /// The quote copy to store under the order, the EVM `get_or_create_quote`:
