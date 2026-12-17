@@ -18,6 +18,7 @@ use {
         },
     },
     cow_solana_signer::Signer,
+    observe::tracing::distributed::headers::{Destination, tracing_headers},
     solana_sdk::pubkey::Pubkey,
     std::{collections::HashMap, num::NonZero, sync::Arc},
     thiserror::Error,
@@ -141,6 +142,7 @@ impl Solver {
             .post(solve_url.as_str())
             .header("content-type", "application/json")
             .timeout(timeout)
+            .headers(tracing_headers(Destination::External))
             .body(body);
 
         tracing::debug!(

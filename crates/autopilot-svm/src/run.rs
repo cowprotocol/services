@@ -123,20 +123,36 @@ async fn run(config: Config) {
     );
     // Windows a previous process dispatched lost their timeout waiters with
     // it. Sweep the overdue ones once the poller reports a slot.
-    match tokio::time::timeout(STARTUP_SWEEP_WAIT, trigger.tip().wait_for(|slot| *slot > 0)).await {
-        Ok(Ok(slot)) => {
-            let slot = *slot;
+    //
+    // Copy the slot out before the sweep. The `Ref` from `wait_for` holds the
+    // channel's read lock, so the poller's next send blocks its runtime thread.
+    // If that thread drives the IO the DB query needs, the process deadlocks.
+    let first_slot =
+        match tokio::time::timeout(STARTUP_SWEEP_WAIT, trigger.tip().wait_for(|slot| *slot > 0))
+            .await
+        {
+            Ok(Ok(slot)) => Some(*slot),
+            _ => None,
+        };
+    match first_slot {
+        Some(slot) => {
             if let Err(err) = windows.expire_past_deadline(slot).await {
                 tracing::warn!(?err, "the startup window sweep failed");
             }
         }
-        _ => tracing::warn!("no slot observed at startup, skipping the window sweep"),
+        None => tracing::warn!("no slot observed at startup, skipping the window sweep"),
     }
 
     let drivers: Vec<Arc<Driver>> = config
         .drivers
         .iter()
-        .map(|driver| Arc::new(Driver::new(driver.name.clone(), &driver.url)))
+        .map(|driver| {
+            Arc::new(Driver::new(
+                driver.name.clone(),
+                &driver.url,
+                Pubkey(driver.address.to_bytes()),
+            ))
+        })
         .collect();
 
     let sponsor = match &config.sponsoring {

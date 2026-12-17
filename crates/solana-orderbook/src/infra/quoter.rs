@@ -1,7 +1,10 @@
 //! Client for the drivers' quote routes.
 
 use {
+    configs::order_quoting::ExternalSolver,
+    event_bus_dto::{OrderKind, PriceEstimateEvent, QueryFields, price_estimate::EstimateResult},
     futures::{StreamExt, stream::FuturesUnordered},
+    observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::Client,
     serde::{Deserialize, Serialize},
     serde_with::{DisplayFromStr, base64::Base64, serde_as},
@@ -23,7 +26,7 @@ const RESPONSE_RESERVE: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug)]
 pub struct Quoter {
     client: Client,
-    endpoints: Vec<Url>,
+    drivers: Vec<ExternalSolver>,
     timeout: Duration,
 }
 
@@ -37,6 +40,43 @@ pub struct Order {
     /// The wallet the quoted order belongs to, for the driver to build its
     /// settlement against. `None` asks for no settlement.
     pub owner: Option<Pubkey>,
+    /// The account that asked for the quote.
+    pub from: Pubkey,
+}
+
+impl Order {
+    fn query_fields(&self) -> QueryFields {
+        QueryFields {
+            sell_token: self.sell_token.to_string(),
+            buy_token: self.buy_token.to_string(),
+            in_amount: self.amount.to_string(),
+            kind: match self.kind {
+                Kind::Sell => OrderKind::Sell,
+                Kind::Buy => OrderKind::Buy,
+            },
+        }
+    }
+
+    /// Emit one driver's answer to this order as a `priceEstimate` event.
+    fn emit_quote_event(
+        &self,
+        timeout: Duration,
+        driver: &str,
+        elapsed: Duration,
+        solver: Option<Pubkey>,
+        result: EstimateResult,
+    ) {
+        observe::event_bus::publish_event(PriceEstimateEvent {
+            query: self.query_fields(),
+            from: self.from.to_string(),
+            timeout: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            elapsed: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            estimator: driver.to_owned(),
+            solver: solver.map(|solver| solver.to_string()),
+            quote_id: None,
+            result,
+        });
+    }
 }
 
 /// Which amount the order fixes.
@@ -82,8 +122,41 @@ impl Quote {
     }
 }
 
-/// The `price_estimates` result of a driver without a route.
-const NO_LIQUIDITY: &str = "no_liquidity";
+/// Why one driver gave no quote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EstimateFailure {
+    /// The driver has no route.
+    NoLiquidity,
+    /// The driver rate limits.
+    RateLimited,
+    /// The driver failed or answered no quote.
+    InternalError,
+    /// The verification dropped the quote.
+    Inaccurate,
+}
+
+impl EstimateFailure {
+    /// The `price_estimates` metric result.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoLiquidity => "no_liquidity",
+            Self::RateLimited => "rate_limited",
+            Self::InternalError => "estimator_internal_error",
+            Self::Inaccurate => "inaccurate",
+        }
+    }
+
+    /// The `priceEstimate` event error, in the wording of the EVM estimator
+    /// and trade verifier errors.
+    fn event_error(self) -> &'static str {
+        match self {
+            Self::NoLiquidity => "No liquidity",
+            Self::RateLimited => "Rate limited",
+            Self::InternalError => "driver quote failed",
+            Self::Inaccurate => "buffers pay for order",
+        }
+    }
+}
 
 /// Why no driver quoted.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -99,8 +172,11 @@ impl Error {
     /// `price_estimates` results: no liquidity only when every driver has no
     /// route, as the EVM quote competition ranks any other estimator error
     /// above a missing route.
-    fn of(failures: &[&'static str]) -> Self {
-        if failures.iter().all(|failure| *failure == NO_LIQUIDITY) {
+    fn of(failures: &[EstimateFailure]) -> Self {
+        if failures
+            .iter()
+            .all(|failure| *failure == EstimateFailure::NoLiquidity)
+        {
             Self::NoLiquidity
         } else {
             Self::DriverFailed
@@ -152,10 +228,10 @@ struct ErrorBody {
 }
 
 impl Quoter {
-    pub fn new(endpoints: Vec<Url>, timeout: Duration) -> Self {
+    pub fn new(drivers: Vec<ExternalSolver>, timeout: Duration) -> Self {
         Self {
             client: Client::new(),
-            endpoints,
+            drivers,
             timeout,
         }
     }
@@ -169,9 +245,9 @@ impl Quoter {
         early_return: Option<NonZero<usize>>,
     ) -> Result<Vec<Quote>, Error> {
         let mut pending: FuturesUnordered<_> = self
-            .endpoints
+            .drivers
             .iter()
-            .map(|endpoint| self.quote_one(endpoint, order))
+            .map(|driver| self.quote_one(driver, order))
             .collect();
         let mut quotes = Vec::new();
         let mut failures = Vec::new();
@@ -194,39 +270,51 @@ impl Quoter {
     /// as its `price_estimates` result: a `QuotingFailed` reply means no
     /// route, which is a routine outcome, while anything else is that driver
     /// misbehaving.
-    async fn quote_one(&self, endpoint: &Url, order: &Order) -> Result<Quote, &'static str> {
-        let driver = driver_name(endpoint);
+    async fn quote_one(
+        &self,
+        driver: &ExternalSolver,
+        order: &Order,
+    ) -> Result<Quote, EstimateFailure> {
         let start = Instant::now();
-        let quoted = self.ask(endpoint, order).await;
+        let quoted = self.ask(driver, order).await;
         let elapsed = start.elapsed();
         let metrics = metrics();
         metrics
             .price_estimation_times
-            .with_label_values(&[driver.as_str()])
+            .with_label_values(&[driver.name.as_str()])
             .observe(elapsed.as_secs_f64());
         let result = match &quoted {
             Ok(_) => "success",
-            Err(result) => result,
+            Err(failure) => failure.as_str(),
         };
         metrics
             .price_estimates
-            .with_label_values(&[driver.as_str(), result])
+            .with_label_values(&[driver.name.as_str(), result])
             .inc();
         // Every driver that finishes, answered or failed: a driver that fails
         // never reaches the quote competition, and a request where they all
         // fail logs no competition at all.
         tracing::debug!(
-            driver = %driver,
+            driver = %driver.name,
             result,
             elapsed_ms = elapsed.as_millis() as u64,
             ?order,
             "new price estimate"
         );
-        let quoted = quoted?;
+        let quoted = quoted.inspect_err(|failure| {
+            let result = EstimateResult::Err {
+                error: failure.event_error().to_owned(),
+            };
+            order.emit_quote_event(self.timeout, &driver.name, elapsed, None, result);
+        })?;
         let transaction = quoted.transaction.as_deref().and_then(|bytes| {
             wincode::deserialize(bytes)
                 .inspect_err(|err| {
-                    tracing::warn!(driver, ?err, "driver quote transaction malformed")
+                    tracing::warn!(
+                        driver = %driver.name,
+                        ?err,
+                        "driver quote transaction malformed"
+                    )
                 })
                 .ok()
         });
@@ -237,15 +325,55 @@ impl Quoter {
             network_fee: quoted.network_fee.unwrap_or(0),
             transaction,
             verified: false,
-            driver,
+            driver: driver.name.clone(),
             elapsed,
         })
     }
 
+    /// Emit a `priceEstimate` event for each quote of `order` the drivers
+    /// answered: the `kept` ones as estimates, the `dropped` ones, which the
+    /// verification found inaccurate, as errors.
+    pub fn emit_estimates(&self, order: &Order, kept: &[Quote], dropped: &[Quote]) {
+        for quote in kept {
+            let result = EstimateResult::Ok {
+                out_amount: match order.kind {
+                    Kind::Sell => quote.buy_amount,
+                    Kind::Buy => quote.sell_amount,
+                }
+                .to_string(),
+                gas: quote.network_fee.to_string(),
+                verified: quote.verified,
+            };
+            order.emit_quote_event(
+                self.timeout,
+                &quote.driver,
+                quote.elapsed,
+                Some(quote.solver),
+                result,
+            );
+        }
+        for quote in dropped {
+            let result = EstimateResult::Err {
+                error: EstimateFailure::Inaccurate.event_error().to_owned(),
+            };
+            order.emit_quote_event(
+                self.timeout,
+                &quote.driver,
+                quote.elapsed,
+                Some(quote.solver),
+                result,
+            );
+        }
+    }
+
     /// Ask one driver to quote `order`. An error is the `price_estimates`
     /// result the failure counts as.
-    async fn ask(&self, endpoint: &Url, order: &Order) -> Result<ResponseBody, &'static str> {
-        let url = endpoint.join("quote").expect("valid /quote path");
+    async fn ask(
+        &self,
+        driver: &ExternalSolver,
+        order: &Order,
+    ) -> Result<ResponseBody, EstimateFailure> {
+        let url = quote_url(&driver.url);
         let body = RequestBody {
             sell_token: order.sell_token,
             buy_token: order.buy_token,
@@ -259,10 +387,17 @@ impl Quoter {
             .post(url)
             .json(&body)
             .timeout(self.timeout)
+            .headers(tracing_headers(Destination::External))
             .send()
             .await
-            .inspect_err(|err| tracing::warn!(%endpoint, ?err, "driver quote request failed"))
-            .map_err(|_| "estimator_internal_error")?;
+            .map_err(|err| {
+                tracing::warn!(
+                    driver = %driver.name,
+                    err = ?err.without_url(),
+                    "driver quote request failed"
+                );
+                EstimateFailure::InternalError
+            })?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         // A driver may answer its error under a success status, so the body
@@ -273,36 +408,35 @@ impl Quoter {
             return Ok(quote);
         }
         let result = failure(status, &body);
-        if result == NO_LIQUIDITY {
-            tracing::debug!(%endpoint, body, "driver found no quote");
+        if result == EstimateFailure::NoLiquidity {
+            tracing::debug!(driver = %driver.name, body, "driver found no quote");
         } else {
-            tracing::warn!(%endpoint, %status, body, "driver quote failed");
+            tracing::warn!(driver = %driver.name, %status, body, "driver quote failed");
         }
         Err(result)
     }
 }
 
-/// A driver's metric label: the last segment of its URL path, which names the
-/// solver behind it, or the host for a URL without a path.
-fn driver_name(endpoint: &Url) -> String {
-    endpoint
-        .path_segments()
-        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
-        .or(endpoint.host_str())
-        .unwrap_or_default()
-        .to_owned()
+/// The driver's `/quote` route, with or without a trailing slash on its URL.
+fn quote_url(driver: &Url) -> Url {
+    let mut url = driver.clone();
+    url.path_segments_mut()
+        .expect("driver URL can be a base")
+        .pop_if_empty()
+        .push("quote");
+    url
 }
 
 /// The `price_estimates` result of a driver's answer that is no quote:
 /// `QuotingFailed` means no route, 429 rate limiting, anything else a driver
 /// fault.
-fn failure(status: reqwest::StatusCode, body: &str) -> &'static str {
+fn failure(status: reqwest::StatusCode, body: &str) -> EstimateFailure {
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return "rate_limited";
+        return EstimateFailure::RateLimited;
     }
     match serde_json::from_str::<ErrorBody>(body) {
-        Ok(error) if error.kind == "QuotingFailed" => NO_LIQUIDITY,
-        _ => "estimator_internal_error",
+        Ok(error) if error.kind == "QuotingFailed" => EstimateFailure::NoLiquidity,
+        _ => EstimateFailure::InternalError,
     }
 }
 
@@ -338,17 +472,17 @@ mod tests {
     };
 
     #[test]
-    fn labels_drivers_by_their_last_path_segment() {
-        let name = |url: &str| driver_name(&url.parse().unwrap());
+    fn quote_route_extends_the_driver_path() {
+        for driver in ["http://driver/reqn", "http://driver/reqn/"] {
+            assert_eq!(
+                quote_url(&driver.parse().unwrap()).as_str(),
+                "http://driver/reqn/quote"
+            );
+        }
         assert_eq!(
-            name("http://driver.svc/jupiter-quote-native"),
-            "jupiter-quote-native"
+            quote_url(&"http://driver".parse().unwrap()).as_str(),
+            "http://driver/quote"
         );
-        assert_eq!(
-            name("http://quoter.example:15090/SolverName/"),
-            "SolverName"
-        );
-        assert_eq!(name("http://quoter.example:15090"), "quoter.example");
     }
 
     #[test]
@@ -356,21 +490,24 @@ mod tests {
         let error = |kind: &str| format!(r#"{{"kind":"{kind}","description":"test"}}"#);
         assert_eq!(
             failure(StatusCode::BAD_REQUEST, &error("QuotingFailed")),
-            "no_liquidity"
+            EstimateFailure::NoLiquidity
         );
         assert_eq!(
             failure(StatusCode::BAD_REQUEST, &error("SolverFailed")),
-            "estimator_internal_error"
+            EstimateFailure::InternalError
         );
-        assert_eq!(failure(StatusCode::TOO_MANY_REQUESTS, ""), "rate_limited");
+        assert_eq!(
+            failure(StatusCode::TOO_MANY_REQUESTS, ""),
+            EstimateFailure::RateLimited
+        );
         assert_eq!(
             failure(StatusCode::INTERNAL_SERVER_ERROR, "upstream down"),
-            "estimator_internal_error"
+            EstimateFailure::InternalError
         );
     }
 
     /// A driver stand-in answering every `/quote` with `status` and `body`.
-    async fn driver(status: StatusCode, body: &'static str) -> Url {
+    async fn driver(status: StatusCode, body: &'static str) -> ExternalSolver {
         let app = axum::Router::new().route(
             "/quote",
             axum::routing::post(move || async move { (status, body) }),
@@ -378,16 +515,20 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{addr}/").parse().unwrap()
+        ExternalSolver {
+            name: "test".to_owned(),
+            url: format!("http://{addr}/").parse().unwrap(),
+        }
     }
 
-    async fn quotes(drivers: Vec<Url>) -> Result<Vec<Quote>, Error> {
+    async fn quotes(drivers: Vec<ExternalSolver>) -> Result<Vec<Quote>, Error> {
         let order = Order {
             sell_token: Pubkey::new_unique(),
             buy_token: Pubkey::new_unique(),
             amount: 1_000,
             kind: Kind::Sell,
             owner: None,
+            from: Pubkey::new_unique(),
         };
         Quoter::new(drivers, Duration::from_secs(1))
             .quotes(&order, None)
@@ -446,15 +587,10 @@ mod tests {
 
     #[test]
     fn no_quote_is_no_liquidity_only_when_every_driver_lacks_a_route() {
-        assert_eq!(Error::of(&[NO_LIQUIDITY, NO_LIQUIDITY]), Error::NoLiquidity);
-        assert_eq!(
-            Error::of(&[NO_LIQUIDITY, "rate_limited"]),
-            Error::DriverFailed
-        );
-        assert_eq!(
-            Error::of(&["estimator_internal_error"]),
-            Error::DriverFailed
-        );
+        use EstimateFailure::*;
+        assert_eq!(Error::of(&[NoLiquidity, NoLiquidity]), Error::NoLiquidity);
+        assert_eq!(Error::of(&[NoLiquidity, RateLimited]), Error::DriverFailed);
+        assert_eq!(Error::of(&[InternalError]), Error::DriverFailed);
         // No driver to ask has no route either.
         assert_eq!(Error::of(&[]), Error::NoLiquidity);
     }
