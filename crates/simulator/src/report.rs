@@ -1,5 +1,5 @@
 use {
-    alloy_primitives::{Address, Bytes, U256},
+    alloy_primitives::{Address, Bytes, FixedBytes, U256, hex},
     alloy_rpc_types::trace::geth::CallFrame,
     alloy_sol_types::SolCall,
     anyhow::Context as _,
@@ -7,6 +7,7 @@ use {
         ERC20::ERC20,
         ERC1271SignatureValidator::ERC1271SignatureValidator,
         FlashLoanRouter::FlashLoanRouter,
+        GPv2AllowListAuthentication::GPv2AllowListAuthentication,
         GPv2Settlement::GPv2Settlement,
         ICowWrapper::ICowWrapper,
     },
@@ -47,11 +48,21 @@ pub enum Event {
     /// The wrapper chain's setup code ran successfully and now we reached the
     /// `settle()` function.
     SettlementEntered,
+    /// `settle()` checked whether its caller is an allowlisted solver.
+    SolverCheck {
+        solver: Address,
+        allowed: bool,
+    },
     /// The trampoline contract catches reverts of user hooks so any revert
     /// inside the hook gets surfaced as a `caught_error`.
     Hook {
         target: Address,
         caught_error: Option<String>,
+    },
+    /// The trampoline reverted before running all hooks, which it only does
+    /// if a hook's gas limit exceeds the gas left.
+    HooksAborted {
+        revert: String,
     },
     /// Information about the `isValidSignature()` call required for EIP 1271
     /// signatures.
@@ -59,6 +70,17 @@ pub enum Event {
         revert: Option<String>,
         gas: U256,
         owner: Address,
+        /// Whether the call returned the EIP-1271 magic value, i.e. accepted
+        /// the signature.
+        valid: bool,
+    },
+    /// The settlement contract read an ERC20 balance.
+    BalanceOf {
+        balance: U256,
+    },
+    /// The settlement contract read an ERC20 allowance.
+    Allowance {
+        allowance: U256,
     },
     /// All orders had valid signatures.
     AllSignatureChecksSuccessful,
@@ -66,6 +88,12 @@ pub enum Event {
     Transfer {
         token: Address,
         from: Address,
+        to: Address,
+        amount: U256,
+        revert: Option<String>,
+    },
+    /// The settlement contract sent native ETH, e.g. to pay out an order.
+    NativeTransfer {
         to: Address,
         amount: U256,
         revert: Option<String>,
@@ -88,6 +116,7 @@ pub struct Context<'a> {
     pub settlement: &'a Address,
     pub vault_relayer: &'a Address,
     pub trampoline: &'a Address,
+    pub authenticator: &'a Address,
 }
 
 pub fn generate_settlement_report(context: Context, trace: CallFrame) -> SimulationReport {
@@ -166,6 +195,17 @@ fn process_settle_frame(frame: &CallFrame, ctx: &Context, events: &mut Vec<Event
                 caught_error: revert_message(child_call),
             });
         }
+        if let Some(revert) = revert_message(frame) {
+            events.push(Event::HooksAborted { revert });
+        }
+    } else if to == *ctx.authenticator
+        && let Ok(call) = GPv2AllowListAuthentication::isSolverCall::abi_decode(&frame.input)
+    {
+        events.push(Event::SolverCheck {
+            solver: call.prospectiveSolver,
+            allowed: decoded_output::<GPv2AllowListAuthentication::isSolverCall>(frame)
+                == Some(true),
+        });
     } else if to == *ctx.vault_relayer {
         // Inside `settle()` we only call the vault relayer to transfer funds
         // into the settlement contract. Since this happens AFTER the
@@ -181,7 +221,7 @@ fn process_settle_frame(frame: &CallFrame, ctx: &Context, events: &mut Vec<Event
                     from: call.sender,
                     to: call.recipient,
                     amount: call.amount,
-                    revert: revert_message(child_call),
+                    revert: transfer_failure::<ERC20::transferFromCall>(child_call),
                 });
             }
         }
@@ -191,6 +231,14 @@ fn process_settle_frame(frame: &CallFrame, ctx: &Context, events: &mut Vec<Event
             from: frame.from,
             to: call.recipient,
             amount: call.amount,
+            revert: transfer_failure::<ERC20::transferCall>(frame),
+        });
+    } else if frame.input.is_empty()
+        && let Some(amount) = frame.value.filter(|value| !value.is_zero())
+    {
+        events.push(Event::NativeTransfer {
+            to,
+            amount,
             revert: revert_message(frame),
         });
     } else if ERC1271SignatureValidator::isValidSignatureCall::abi_decode(&frame.input).is_ok() {
@@ -198,8 +246,38 @@ fn process_settle_frame(frame: &CallFrame, ctx: &Context, events: &mut Vec<Event
             gas: frame.gas_used,
             revert: frame.revert_reason.clone(),
             owner: to,
+            valid: decoded_output::<ERC1271SignatureValidator::isValidSignatureCall>(frame)
+                == Some(EIP1271_MAGIC_VALUE),
         });
+    } else if ERC20::balanceOfCall::abi_decode(&frame.input).is_ok()
+        && let Some(balance) = decoded_output::<ERC20::balanceOfCall>(frame)
+    {
+        events.push(Event::BalanceOf { balance });
+    } else if ERC20::allowanceCall::abi_decode(&frame.input).is_ok()
+        && let Some(allowance) = decoded_output::<ERC20::allowanceCall>(frame)
+    {
+        events.push(Event::Allowance { allowance });
     }
+}
+
+/// What `isValidSignature()` returns for a valid signature.
+const EIP1271_MAGIC_VALUE: FixedBytes<4> = FixedBytes(hex!("1626ba7e"));
+
+/// Decodes the return value of a call that didn't revert.
+fn decoded_output<C: SolCall>(call: &CallFrame) -> Option<C::Return> {
+    if call.error.is_some() {
+        return None;
+    }
+    C::abi_decode_returns(call.output.as_deref()?).ok()
+}
+
+/// Why a token transfer failed. Some tokens return `false` instead of
+/// reverting, which the settlement contract treats as a failure too. Tokens
+/// returning nothing succeeded.
+fn transfer_failure<C: SolCall<Return = bool>>(call: &CallFrame) -> Option<String> {
+    revert_message(call).or_else(|| {
+        (decoded_output::<C>(call) == Some(false)).then(|| "transfer returned false".to_owned())
+    })
 }
 
 /// Extracts the most relevant revert message from the call by preferring
@@ -222,6 +300,96 @@ mod tests {
         ethrpc::Web3,
     };
 
+    #[test]
+    fn records_events_inside_settle() {
+        let settlement = Address::repeat_byte(0x01);
+        let vault_relayer = Address::repeat_byte(0x02);
+        let token = Address::repeat_byte(0x03);
+        let owner = Address::repeat_byte(0x04);
+        let rejecting_signature_check = CallFrame {
+            from: settlement,
+            to: Some(owner),
+            input: ERC1271SignatureValidator::isValidSignatureCall {
+                hash: Default::default(),
+                signature: Default::default(),
+            }
+            .abi_encode()
+            .into(),
+            output: Some(
+                ERC1271SignatureValidator::isValidSignatureCall::abi_encode_returns(&FixedBytes(
+                    [0; 4],
+                ))
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let transfer_returning_false = CallFrame {
+            from: vault_relayer,
+            to: Some(token),
+            input: ERC20::transferFromCall {
+                sender: owner,
+                recipient: settlement,
+                amount: U256::from(1),
+            }
+            .abi_encode()
+            .into(),
+            output: Some(ERC20::transferFromCall::abi_encode_returns(&false).into()),
+            ..Default::default()
+        };
+        let settle = CallFrame {
+            to: Some(settlement),
+            input: GPv2Settlement::settleCall {
+                tokens: vec![],
+                clearingPrices: vec![],
+                trades: vec![],
+                interactions: Default::default(),
+            }
+            .abi_encode()
+            .into(),
+            calls: vec![
+                rejecting_signature_check,
+                CallFrame {
+                    from: settlement,
+                    to: Some(vault_relayer),
+                    calls: vec![transfer_returning_false],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let context = Context {
+            settlement: &settlement,
+            vault_relayer: &vault_relayer,
+            trampoline: &Address::repeat_byte(0x06),
+            authenticator: &Address::repeat_byte(0x07),
+        };
+
+        let report = generate_settlement_report(context, settle);
+
+        assert_eq!(
+            report.events,
+            vec![
+                Event::SettlementEntered,
+                Event::Eip1271SignatureCheck {
+                    revert: None,
+                    gas: U256::ZERO,
+                    owner,
+                    valid: false,
+                },
+                Event::AllSignatureChecksSuccessful,
+                Event::Transfer {
+                    token,
+                    from: owner,
+                    to: settlement,
+                    amount: U256::from(1),
+                    revert: Some("transfer returned false".to_owned()),
+                },
+                Event::SettlementExited { revert: None },
+                Event::EndOfSimulation { reason: None },
+            ]
+        );
+    }
+
     #[ignore]
     #[tokio::test]
     async fn xdai_multiple_wrappers() {
@@ -237,6 +405,9 @@ mod tests {
             settlement: &address!("0xf553d092b50bdcbdded1a99af2ca29fbe5e2cb13"),
             vault_relayer: &address!("0xc7242d167563352e2bca4d71c043fbe542db8fb2"),
             trampoline: &address!("0xd496f9fcfba14d7bd1e45e4840d38ad85ded14dd"),
+            // Solver checks are covered by
+            // `mainnet_detects_caught_hook_reverts`.
+            authenticator: &Address::ZERO,
         };
         let report = generate_settlement_report(context, trace);
 
@@ -262,6 +433,7 @@ mod tests {
                         revert: None,
                         gas: uint!(7703_U256),
                         owner: address!("0xcbf50aa2d442548aed93915da99d827e71473dd1"),
+                        valid: true,
                     },
                     Event::AllSignatureChecksSuccessful,
                     Event::Transfer {
@@ -315,6 +487,7 @@ mod tests {
             settlement: &address!("0x9008d19f58aabd9ed0d60971565aa8510560ab41"),
             vault_relayer: &address!("0xc92e8bdf79f0507f65a392b0ab4667716bfe0110"),
             trampoline: &address!("0x60bf78233f48ec42ee3f101b9a05ec7878728006"),
+            authenticator: &address!("0x2c4c28ddbdac9c5e7055b4c863b72ea0149d8afe"),
         };
         let report = generate_settlement_report(context, trace);
         assert_eq!(
@@ -322,6 +495,10 @@ mod tests {
             SimulationReport {
                 events: vec![
                     Event::SettlementEntered,
+                    Event::SolverCheck {
+                        solver: address!("0x6bf97afe2d2c790999cded2a8523009eb8a0823f"),
+                        allowed: true,
+                    },
                     // tx succeeded despite the hook throwing an error. Also
                     // despite the trampoline contract catching the error we can
                     // still see the revert message.
