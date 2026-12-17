@@ -14,7 +14,7 @@ pub struct Args {
     #[arg(
         long,
         env,
-        default_value = "warn,solvers=debug,shared=debug,model=debug,solver=debug"
+        default_value = "warn,solvers=debug,shared=debug,model=debug,solver=debug,observe=info"
     )]
     pub log: String,
 

@@ -78,6 +78,9 @@ order-class = "any"
 [[drivers]]
 name = "baseline"
 url = "http://localhost:11088"
+# The key the driver settles with. Its solutions under any other key are
+# dropped.
+address = "9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"
 
 # Native price lookups for auction tokens. Sources are listed by stage: a
 # lookup asks a stage's sources at once, adds the next stage while fewer

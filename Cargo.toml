@@ -107,6 +107,7 @@ proptest = "1.9.0"
 protocol-fees = { path = "crates/protocol-fees" }
 rand = "0.9.4"
 rate-limit = { path = "crates/rate-limit" }
+rayon = "1.12"
 refunder = { path = "crates/refunder" }
 regex = "1.10.4"
 request-sharing = { path = "crates/request-sharing" }

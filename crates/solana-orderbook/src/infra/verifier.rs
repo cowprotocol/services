@@ -239,9 +239,14 @@ impl Verifier {
     }
 
     /// Verify each of the `quotes` of `order`, whose quoted order `owner`
-    /// owns: a verified quote is marked, an inaccurate one dropped, the rest
-    /// stay as the drivers gave them.
-    pub async fn verify(&self, order: &Order, owner: Pubkey, quotes: Vec<Quote>) -> Vec<Quote> {
+    /// owns: a verified quote is marked, the rest stay as the drivers gave
+    /// them. Returns the quotes kept and the inaccurate ones dropped.
+    pub async fn verify(
+        &self,
+        order: &Order,
+        owner: Pubkey,
+        quotes: Vec<Quote>,
+    ) -> (Vec<Quote>, Vec<Quote>) {
         let largest_sell = quotes
             .iter()
             .map(|quote| quote.sell_amount)
@@ -264,17 +269,18 @@ impl Verifier {
             (quote, verdict)
         }))
         .await;
-        verdicts
-            .into_iter()
-            .filter_map(|(mut quote, verdict)| match verdict {
+        let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+        for (mut quote, verdict) in verdicts {
+            match verdict {
                 Verdict::Verified => {
                     quote.verified = true;
-                    Some(quote)
+                    kept.push(quote);
                 }
-                Verdict::Unverified => Some(quote),
-                Verdict::Inaccurate => None,
-            })
-            .collect()
+                Verdict::Unverified => kept.push(quote),
+                Verdict::Inaccurate => dropped.push(quote),
+            }
+        }
+        (kept, dropped)
     }
 
     /// Settle `quote`'s transaction behind the creation of the quoted order
