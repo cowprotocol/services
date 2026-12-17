@@ -12,7 +12,8 @@ use {
 #[serde(rename_all = "camelCase")]
 pub struct QuoteRequestedEvent {
     pub query: QueryFields,
-    /// Caller address (hex-encoded, including the `0x` prefix).
+    /// Caller address: hex with the `0x` prefix on EVM chains, base58 on
+    /// Solana.
     pub from: String,
     /// `appCode` from the order's app-data document, if present.
     #[serde(skip_serializing_if = "Option::is_none")]
