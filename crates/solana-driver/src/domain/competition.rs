@@ -1500,9 +1500,16 @@ const OUTCOMES: [&str; 18] = [
 
 /// The metrics label for a finished settlement attempt.
 fn outcome_label(result: &Result<Signature, Error>) -> &'static str {
-    result.as_ref().err().map_or("submitted", error_label)
+    let label = result.as_ref().err().map_or("submitted", error_label);
+    debug_assert!(
+        OUTCOMES.contains(&label),
+        "{label} is missing from OUTCOMES"
+    );
+    label
 }
 
+/// The metrics label for an error. Every label it returns must also be in
+/// [`OUTCOMES`].
 fn error_label(error: &Error) -> &'static str {
     match error {
         Error::Solver(_) => "solver_failed",
