@@ -349,7 +349,7 @@ WHERE auction_id = $1 AND solver = $2 AND solution_uid = $3
 }
 
 /// Record a winner skipped before dispatch as a window already closed as
-/// rejected. No transaction went out, so its orders are not in flight.
+/// skipped. No transaction went out, so its orders are not in flight.
 pub async fn skip_settlement_window(
     ex: impl PgExecutor<'_>,
     auction_id: i64,
@@ -363,7 +363,7 @@ pub async fn skip_settlement_window(
 INSERT INTO solana.settlement_executions
     (auction_id, solver, solution_uid, start_timestamp, end_timestamp, start_slot, end_slot,
      deadline_slot, outcome)
-VALUES ($1, $2, $3, now(), now(), $4, $4, $5, 'rejected')
+VALUES ($1, $2, $3, now(), now(), $4, $4, $5, 'skipped')
 ON CONFLICT (auction_id, solver, solution_uid) DO NOTHING
     "#;
     sqlx::query(QUERY)
@@ -483,8 +483,9 @@ pub async fn open_window_auction_ids(ex: impl PgExecutor<'_>) -> Result<Vec<i64>
 
 /// Orders inside a winning solution whose settlement may still land by its
 /// deadline: the indexer has not processed the deadline slot, no settlement
-/// of the auction traded the order, and no `rejected` or `reverted` window
-/// says the solution never went out or already failed on chain.
+/// of the auction traded the order, and no `rejected`, `skipped` or
+/// `reverted` window says the solution never went out or already failed on
+/// chain.
 /// `processed_slot` is the slot the indexer has processed up to. Landing is
 /// checked per order through the settlement's trades:
 /// `settlements.solution_uid` is written only when the window closes, and
@@ -511,7 +512,7 @@ WHERE ca.deadline_slot > $1
   AND NOT EXISTS (
       SELECT 1 FROM solana.settlement_executions se
       WHERE se.auction_id = ca.id AND se.solution_uid = ps.uid
-        AND se.outcome IN ('rejected', 'reverted')
+        AND se.outcome IN ('rejected', 'skipped', 'reverted')
   )
     "#;
     sqlx::query_scalar(QUERY)
@@ -1853,6 +1854,13 @@ VALUES ($1, now(), $2)
             .await
             .unwrap();
         assert!(in_flight_orders(&pool, 50).await.unwrap().is_empty());
+        let outcome: Option<String> = sqlx::query_scalar(
+            "SELECT outcome FROM solana.settlement_executions WHERE auction_id = 77",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(outcome.as_deref(), Some("skipped"));
     }
 
     #[tokio::test]
