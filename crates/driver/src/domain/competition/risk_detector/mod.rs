@@ -18,7 +18,11 @@
 use {
     crate::domain::competition::{Auction, order::Uid},
     eth_domain_types as eth,
-    std::{collections::HashMap, fmt, time::Instant},
+    std::{
+        collections::{HashMap, HashSet},
+        fmt,
+        time::Instant,
+    },
 };
 
 pub mod bad_orders;
@@ -67,44 +71,48 @@ impl Detector {
         self
     }
 
-    /// Removes all unsupported orders from the auction.
-    pub async fn filter_unsupported_orders_in_auction(&self, mut auction: Auction) -> Auction {
+    /// Returns the UIDs of all unsupported orders in the auction.
+    pub fn unsupported_orders(&self, auction: &Auction) -> HashSet<Uid> {
         let now = Instant::now();
-
-        // reuse the original allocation
-        let supported_orders = std::mem::take(&mut auction.orders);
+        let mut unsupported = HashSet::new();
         let mut removed_uids = Vec::new();
 
-        let supported_orders: Vec<_> = supported_orders
-            .into_iter()
-            .filter(|order| {
-                self.metrics
-                    .as_ref()
-                    .map(|metrics| metrics.get_quality(&order.uid, now))
-                    .is_none_or(|q| q != Quality::Unsupported)
-            })
-            .filter_map(|order| {
-                let sell = self.get_token_quality(order.sell.token);
-                let buy = self.get_token_quality(order.buy.token);
-                match (sell, buy) {
-                    // both tokens supported => keep order
-                    (Quality::Supported, Quality::Supported) => Some(order),
-                    // at least 1 token unsupported => drop order
-                    (Quality::Unsupported, _) | (_, Quality::Unsupported) => {
-                        removed_uids.push(order.uid);
-                        None
-                    }
-                    // we can't determine quality and assume it's good
-                    (Quality::Unknown, _) | (_, Quality::Unknown) => Some(order),
-                }
-            })
-            .collect();
+        for order in &auction.orders {
+            if self
+                .metrics
+                .as_ref()
+                .is_some_and(|metrics| metrics.get_quality(&order.uid, now) == Quality::Unsupported)
+            {
+                unsupported.insert(order.uid);
+                continue;
+            }
 
-        auction.orders = supported_orders;
+            let sell = self.get_token_quality(order.sell.token);
+            let buy = self.get_token_quality(order.buy.token);
+            if matches!(
+                (sell, buy),
+                (Quality::Unsupported, _) | (_, Quality::Unsupported)
+            ) {
+                unsupported.insert(order.uid);
+                removed_uids.push(order.uid);
+            }
+        }
+
         if !removed_uids.is_empty() && !auction.is_quote() {
             tracing::debug!(orders = ?removed_uids, "ignored orders with unsupported tokens");
         }
 
+        unsupported
+    }
+
+    /// Removes all unsupported orders from the auction.
+    pub async fn filter_unsupported_orders_in_auction(&self, mut auction: Auction) -> Auction {
+        let unsupported = self.unsupported_orders(&auction);
+        if !unsupported.is_empty() {
+            auction
+                .orders
+                .retain(|order| !unsupported.contains(&order.uid));
+        }
         auction
     }
 
@@ -135,5 +143,143 @@ impl fmt::Debug for Detector {
         f.debug_struct("Detector")
             .field("hardcoded", &self.hardcoded)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            domain::competition::{
+                Order,
+                auction::{self, Tokens},
+                order::{
+                    BuyTokenBalance, OrderData, Partial, SellTokenBalance, Side, Signature,
+                    signature,
+                },
+            },
+            infra::solver,
+            util,
+        },
+        eth_domain_types as eth,
+        std::{collections::HashSet, sync::Arc, time::Duration},
+    };
+
+    fn token_address(byte: u8) -> eth::TokenAddress {
+        eth::Address::from([byte; 20]).into()
+    }
+
+    fn order_uid(byte: u8) -> Uid {
+        Uid::from_parts(Default::default(), eth::Address::from([byte; 20]), u32::MAX)
+    }
+
+    fn make_order(uid: Uid, sell_token: eth::TokenAddress, buy_token: eth::TokenAddress) -> Order {
+        Order {
+            data: Arc::new(OrderData {
+                uid,
+                receiver: Default::default(),
+                created: util::Timestamp(0),
+                valid_to: util::Timestamp(u32::MAX),
+                buy: eth::Asset {
+                    token: buy_token,
+                    amount: eth::U256::from(100).into(),
+                },
+                sell: eth::Asset {
+                    token: sell_token,
+                    amount: eth::U256::from(100).into(),
+                },
+                side: Side::Sell,
+                pre_interactions: Default::default(),
+                post_interactions: Default::default(),
+                sell_token_balance: SellTokenBalance::Erc20,
+                buy_token_balance: BuyTokenBalance::Erc20,
+                signature: Signature {
+                    scheme: signature::Scheme::PreSign,
+                    data: Default::default(),
+                    signer: Default::default(),
+                },
+                protocol_fees: Default::default(),
+                quote: Default::default(),
+                penalty_cap_native: Default::default(),
+            }),
+            app_data: Default::default(),
+            partial: Partial::No,
+        }
+    }
+
+    fn make_auction(orders: Vec<Order>) -> Auction {
+        Auction {
+            id: auction::Kind::Competition(auction::Id(1)),
+            orders,
+            tokens: Arc::new(Tokens::default()),
+            gas_price: eth::GasPrice::new(eth::U256::from(1).into(), eth::U256::from(1).into(), 1),
+            deadline: Default::default(),
+            surplus_capturing_jit_order_owners: Arc::new(HashSet::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_orders_returns_uids_for_bad_tokens_and_bad_orders() {
+        let supported = token_address(1);
+        let unknown = token_address(2);
+        let unsupported_sell = token_address(3);
+        let unsupported_buy = token_address(4);
+
+        let mut detector = Detector::new(HashMap::from([
+            (supported, Quality::Supported),
+            (unsupported_sell, Quality::Unsupported),
+            (unsupported_buy, Quality::Unsupported),
+        ]));
+        let metrics = bad_orders::metrics::Detector::new(
+            0.5,
+            2,
+            false,
+            Duration::from_secs(60),
+            Duration::from_hours(1),
+            Duration::from_hours(1),
+            solver::Name("test-solver".to_string()),
+        );
+        let bad_metrics_uid = order_uid(10);
+        metrics.update_orders(&[bad_metrics_uid], true);
+        metrics.update_orders(&[bad_metrics_uid], true);
+        detector.with_metrics_detector(metrics);
+
+        let keep_1 = make_order(order_uid(1), supported, unknown);
+        let bad_sell = make_order(order_uid(2), unsupported_sell, supported);
+        let bad_buy = make_order(order_uid(3), supported, unsupported_buy);
+        let bad_metrics = make_order(bad_metrics_uid, supported, unknown);
+        let keep_2 = make_order(order_uid(4), unknown, supported);
+
+        let auction = make_auction(vec![keep_1, bad_sell, bad_buy, bad_metrics, keep_2]);
+
+        let unsupported = detector.unsupported_orders(&auction);
+        assert_eq!(
+            unsupported,
+            HashSet::from([order_uid(2), order_uid(3), bad_metrics_uid])
+        );
+        assert_eq!(auction.orders.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn filter_unsupported_orders_in_auction_preserves_order() {
+        let supported = token_address(1);
+        let unsupported = token_address(2);
+        let detector = Detector::new(HashMap::from([
+            (supported, Quality::Supported),
+            (unsupported, Quality::Unsupported),
+        ]));
+
+        let auction = make_auction(vec![
+            make_order(order_uid(1), supported, supported),
+            make_order(order_uid(2), unsupported, supported),
+            make_order(order_uid(3), supported, supported),
+            make_order(order_uid(4), supported, unsupported),
+            make_order(order_uid(5), supported, supported),
+        ]);
+
+        let filtered = detector.filter_unsupported_orders_in_auction(auction).await;
+        let remaining: Vec<_> = filtered.orders.iter().map(|o| o.uid).collect();
+        assert_eq!(remaining, vec![order_uid(1), order_uid(3), order_uid(5)]);
     }
 }
