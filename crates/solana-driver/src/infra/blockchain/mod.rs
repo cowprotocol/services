@@ -106,7 +106,7 @@ pub struct BundleSimulation {
 /// The Solana blockchain adapter.
 pub struct Solana {
     rpc: SolanaRPC,
-    /// The bundle endpoints, if any. They take plain transactions too.
+    /// The bundle endpoints, if any. They also take `sendTransaction`.
     bundle_endpoints: Vec<SolanaRPC>,
     program_id: Pubkey,
     /// The facts of each mint looked up so far. Entries never expire: a
@@ -317,11 +317,11 @@ impl Solana {
         })
     }
 
-    /// Send the transaction once to every bundle endpoint and wait until it
-    /// lands. Unlike a bundle, it needs no resends: an endpoint resends a
-    /// transaction until it lands or its blockhash expires. The status checks
-    /// go to the RPC endpoint. The wait has no end of its own, callers bound it
-    /// with [`Self::until_slot`].
+    /// Send the transaction once to every bundle endpoint through
+    /// `sendTransaction` and wait until it lands. Unlike a bundle, it needs no
+    /// resends: an endpoint resends a transaction until it lands or its
+    /// blockhash expires. The status checks go to the RPC endpoint. The wait
+    /// has no end of its own, callers bound it with [`Self::until_slot`].
     ///
     /// If every endpoint rejects the transaction, it goes through the RPC
     /// endpoint instead (see [`Self::send_and_confirm_transaction`]). A failed
@@ -503,9 +503,8 @@ mod tests {
         )))
     }
 
-    /// A mock bundle endpoint that answers plain transaction sends from
-    /// `answers` in order. Once `answers` runs out, it accepts every
-    /// transaction.
+    /// A mock bundle endpoint that answers `sendTransaction` from `answers` in
+    /// order. Once `answers` runs out, it accepts every transaction.
     fn transaction_endpoint(answers: impl IntoIterator<Item = serde_json::Value>) -> SolanaRPC {
         SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(
             answers

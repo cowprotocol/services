@@ -134,7 +134,7 @@ pub struct Rpc {
 /// transactions land in order in one slot, or none of them land. If no endpoint
 /// accepts the bundle, or it doesn't land in time, the driver sends the same
 /// transactions one by one instead: the creations through the RPC endpoint,
-/// then the settlement to the same endpoints as a plain transaction. The
+/// then the settlement to the same endpoints through `sendTransaction`. The
 /// settlement goes through the RPC endpoint only if none of them takes it. A
 /// settlement that locks a vote account goes one by one from the start, since
 /// block engines drop such a bundle.
@@ -142,7 +142,7 @@ pub struct Rpc {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Bundles {
-    /// The `sendBundle` endpoints, which take plain transactions too. Every
+    /// The `sendBundle` endpoints, which also take `sendTransaction`. Every
     /// bundle goes to all of them at once.
     #[serde(deserialize_with = "deserialize_nonempty_vec")]
     pub endpoints: Vec<url::Url>,

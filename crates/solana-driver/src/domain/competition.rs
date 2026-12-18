@@ -1003,9 +1003,9 @@ impl Competition {
     }
 
     /// Land the creations through the RPC endpoint after their bundle failed
-    /// or didn't land in time, then send the settlement on its own (see
-    /// [`Self::submit_to_bundle_endpoints`]). The bundle can still land during
-    /// these sends.
+    /// or didn't land in time, then send the settlement through
+    /// `sendTransaction` (see [`Self::submit_to_bundle_endpoints`]). The bundle
+    /// can still land during these sends.
     async fn submit_after_bundle(
         &self,
         creations: &[VersionedTransaction],
@@ -1025,8 +1025,8 @@ impl Competition {
             .await
     }
 
-    /// Send the settlement to the bundle endpoints as a plain transaction and
-    /// wait for it to land, until the node reaches `deadline_slot`. It goes
+    /// Send the settlement to the bundle endpoints through `sendTransaction`
+    /// and wait for it to land, until the node reaches `deadline_slot`. It goes
     /// through the RPC endpoint only if no bundle endpoint takes it. An earlier
     /// send, in a bundle or to an endpoint whose answer got lost, can land it
     /// meanwhile and fail the later sends, so a failed submit takes the
@@ -1625,7 +1625,7 @@ mod tests {
 
     /// A mock bundle endpoint that accepts the first `bundles` sends. It
     /// rejects the rest, because once its queue is empty the mock answers
-    /// `sendBundle` without a bundle id. It accepts every plain transaction.
+    /// `sendBundle` without a bundle id. It accepts every `sendTransaction`.
     fn bundle_endpoint(bundles: usize) -> SolanaRPC {
         SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(std::iter::repeat_n(
             (SEND_BUNDLE, json!("bundle id")),
@@ -1634,7 +1634,7 @@ mod tests {
     }
 
     /// A mock bundle endpoint like [`bundle_endpoint`] that rejects the first
-    /// plain transaction sent to it.
+    /// `sendTransaction`.
     fn refusing_endpoint(bundles: usize) -> SolanaRPC {
         SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(
             std::iter::repeat_n((SEND_BUNDLE, json!("bundle id")), bundles).chain([refused()]),
@@ -1745,12 +1745,12 @@ mod tests {
     }
 
     /// No endpoint accepts the bundle, so the settlement goes to the bundle
-    /// endpoints on its own right away, without waiting for the landing slot.
-    /// The first endpoint rejects it, the second takes it, and it lands at the
-    /// first status check. The node gets no send: its queued rejection is still
-    /// there afterwards.
+    /// endpoints through `sendTransaction` right away, without waiting for the
+    /// landing slot. The first endpoint rejects it, the second takes it, and it
+    /// lands at the first status check. The node gets no send: its queued
+    /// rejection is still there afterwards.
     #[tokio::test(start_paused = true)]
-    async fn a_refused_bundle_sends_the_settlement_on_its_own_at_once() {
+    async fn a_refused_bundle_falls_back_to_send_transaction_at_once() {
         let settlement = signed(1);
         let competition = competition(
             MocksMap::from_iter([refused()]),
@@ -1777,11 +1777,11 @@ mod tests {
 
     /// The node reaches the landing slot at its sixth slot read, 500ms in,
     /// after the bundle's only status check (at 400ms) found nothing. So the
-    /// settlement goes to the bundle endpoint on its own and lands at the next
-    /// status check, 400ms later. The node gets no send: its queued rejection
-    /// is still there afterwards.
+    /// settlement goes to the bundle endpoint through `sendTransaction` and
+    /// lands at the next status check, 400ms later. The node gets no send: its
+    /// queued rejection is still there afterwards.
     #[tokio::test(start_paused = true)]
-    async fn a_bundle_that_does_not_land_in_time_sends_the_settlement_on_its_own() {
+    async fn a_bundle_that_does_not_land_in_time_falls_back_to_send_transaction() {
         let settlement = signed(1);
         let slots = [0, 0, 0, 0, 0, 8].map(|slot| (RpcRequest::GetSlot, json!(slot)));
         let rpc = MocksMap::from_iter(slots.into_iter().chain([
@@ -1823,10 +1823,10 @@ mod tests {
         ));
     }
 
-    /// No bundle endpoint takes the settlement on its own, so it goes through
-    /// the node, which takes it, and it lands at the first status check. The
-    /// node gets exactly one send: its second queued answer, a rejection, is
-    /// still there afterwards.
+    /// No bundle endpoint takes the settlement through `sendTransaction`, so it
+    /// goes through the node, which takes it, and it lands at the first status
+    /// check. The node gets exactly one send: its second queued answer, a
+    /// rejection, is still there afterwards.
     #[tokio::test(start_paused = true)]
     async fn a_settlement_no_bundle_endpoint_takes_goes_through_the_rpc_endpoint() {
         let settlement = signed(1);
@@ -1854,10 +1854,10 @@ mod tests {
     }
 
     /// The node is at the landing slot, the bundle endpoint rejects the
-    /// settlement on its own, and so does the node, as it would if the bundle
-    /// had landed in the meantime. The driver then reads the settlement's
-    /// status: landed is success, landed with an error is a revert, and no
-    /// status is `FailedToSubmit`.
+    /// settlement's `sendTransaction`, and so does the node, as it would if the
+    /// bundle had landed in the meantime. The driver then reads the
+    /// settlement's status: landed is success, landed with an error is a
+    /// revert, and no status is `FailedToSubmit`.
     #[tokio::test]
     async fn a_fallback_the_node_rejects_reads_the_settlement_status() {
         let settlement = signed(1);

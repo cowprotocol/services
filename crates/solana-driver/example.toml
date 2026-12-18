@@ -38,13 +38,13 @@ compute-unit-limit-headroom-units = 20000
 # slot, or none of them land. If no endpoint accepts the bundle, or it doesn't
 # land within `landing-slots`, the driver sends the same transactions one by one
 # instead: the creations through the RPC endpoint, then the settlement to the
-# same endpoints as a plain transaction, and through the RPC endpoint only if
+# same endpoints through `sendTransaction`, and through the RPC endpoint only if
 # none of them takes it. A settlement that locks a vote account goes one by one
 # from the start, since block engines drop such a bundle. Omit the section to
 # send through the RPC endpoint only.
 # [bundles]
-# Every bundle goes to all of the endpoints at once. They take plain
-# transactions too.
+# Every bundle goes to all of the endpoints at once. They also take
+# `sendTransaction`.
 # endpoints = ["https://bundles.example.com"]
 # API key sent in the `X-Api-Key` header: the key itself, or `%NAME` to read
 # it from the `NAME` environment variable. Omit to send no key.
