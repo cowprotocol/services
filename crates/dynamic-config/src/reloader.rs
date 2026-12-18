@@ -184,7 +184,7 @@ impl<C> Reloader<C> {
     /// is that already, and publishes the configuration if the overrides
     /// render together.
     fn apply(&mut self, index: usize, document: &str) -> Result<Reload> {
-        let document: Table = toml::from_str(document).context("not valid TOML")?;
+        let document: Table = toml::from_str(document).map_err(parse_error)?;
         let entry = &self.overrides[index];
         if document == entry.document {
             return Ok(Reload::Unchanged);
@@ -235,6 +235,21 @@ impl<C> Reloader<C> {
         self.sender.send_replace(Arc::new(config));
         Ok(())
     }
+}
+
+/// Why an override is not valid TOML. The parser's error quotes the document,
+/// which may hold secrets, so it is only given with `TOML_TRACE_ERROR=1`, as
+/// for the static configuration.
+fn parse_error(err: toml::de::Error) -> anyhow::Error {
+    if std::env::var("TOML_TRACE_ERROR").is_ok_and(|value| value == "1") {
+        return anyhow::anyhow!("not valid TOML: {err}");
+    }
+    anyhow::anyhow!(
+        "not valid TOML: {} at bytes {:?}. Set TOML_TRACE_ERROR=1 to log the error, which may \
+         leak secrets.",
+        err.message(),
+        err.span(),
+    )
 }
 
 /// What came of a read of the override.
@@ -515,6 +530,13 @@ mod tests {
 
         reloader.update(1, Ok(None));
         assert_eq!(config.borrow().limit, 1);
+    }
+
+    #[test]
+    fn an_override_that_is_not_toml_is_not_quoted() {
+        let err = toml::from_str::<Table>(r#"url = "http://example.test/TOKEN"#).unwrap_err();
+        let err = parse_error(err).to_string();
+        assert!(!err.contains("TOKEN"), "{err}");
     }
 
     #[tokio::test]
