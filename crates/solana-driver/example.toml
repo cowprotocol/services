@@ -37,10 +37,14 @@ compute-unit-limit-headroom-units = 20000
 # the order creations it needs. A bundle's transactions land in order in one
 # slot, or none of them land. If no endpoint accepts the bundle, or it doesn't
 # land within `landing-slots`, the driver sends the same transactions one by one
-# through the RPC endpoint instead. Omit the section to send through the RPC
-# endpoint only.
+# instead: the creations through the RPC endpoint, then the settlement to the
+# same endpoints as a plain transaction, and through the RPC endpoint only if
+# none of them takes it. A settlement that locks a vote account goes one by one
+# from the start, since block engines drop such a bundle. Omit the section to
+# send through the RPC endpoint only.
 # [bundles]
-# Every bundle goes to all of the endpoints at once.
+# Every bundle goes to all of the endpoints at once. They take plain
+# transactions too.
 # endpoints = ["https://bundles.example.com"]
 # API key sent in the `X-Api-Key` header: the key itself, or `%NAME` to read
 # it from the `NAME` environment variable. Omit to send no key.
@@ -52,7 +56,8 @@ compute-unit-limit-headroom-units = 20000
 # driver cuts it from the fills like the network fee. A solver whose
 # `fee-handler` is "solver" has to price it in itself.
 # tip-lamports = 1000000
-# How many slots a bundle gets to land before the RPC endpoint takes over.
+# How many slots a bundle gets to land before the driver sends its
+# transactions one by one.
 # Optional. The value below is the default.
 # landing-slots = 8
 

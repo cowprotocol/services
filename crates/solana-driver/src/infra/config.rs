@@ -133,12 +133,17 @@ pub struct Rpc {
 /// endpoints in one bundle with the order creations it needs. A bundle's
 /// transactions land in order in one slot, or none of them land. If no endpoint
 /// accepts the bundle, or it doesn't land in time, the driver sends the same
-/// transactions one by one through the RPC endpoint instead.
+/// transactions one by one instead: the creations through the RPC endpoint,
+/// then the settlement to the same endpoints as a plain transaction. The
+/// settlement goes through the RPC endpoint only if none of them takes it. A
+/// settlement that locks a vote account goes one by one from the start, since
+/// block engines drop such a bundle.
 #[serde_as]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Bundles {
-    /// The `sendBundle` endpoints. Every bundle goes to all of them at once.
+    /// The `sendBundle` endpoints, which take plain transactions too. Every
+    /// bundle goes to all of them at once.
     #[serde(deserialize_with = "deserialize_nonempty_vec")]
     pub endpoints: Vec<url::Url>,
     /// API key sent in the `X-Api-Key` header: the key itself, or `%NAME` to
@@ -154,8 +159,8 @@ pub struct Bundles {
     /// When the driver handles fees, it cuts the tip from the fills like the
     /// network fee.
     pub tip_lamports: u64,
-    /// How many slots a bundle gets to land before the RPC endpoint takes
-    /// over.
+    /// How many slots a bundle gets to land before the driver sends its
+    /// transactions one by one.
     #[serde(default = "default_bundle_landing_slots")]
     pub landing_slots: u64,
 }

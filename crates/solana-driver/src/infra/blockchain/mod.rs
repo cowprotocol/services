@@ -73,6 +73,22 @@ async fn keep_sending_bundle(endpoint: &SolanaRPC, bundle: &[VersionedTransactio
     }
 }
 
+/// Send the transaction to the endpoint once, since the endpoint resends it
+/// itself. Returns only if the endpoint rejects the send, with that error.
+async fn send_transaction_once_to(
+    endpoint: &SolanaRPC,
+    transaction: &VersionedTransaction,
+) -> Error {
+    match endpoint.send_transaction_once(transaction).await {
+        Ok(signature) => tracing::debug!(%signature, "transaction sent"),
+        Err(err) => {
+            tracing::debug!(?err, "transaction rejected");
+            return err;
+        }
+    }
+    std::future::pending().await
+}
+
 /// A simulated transaction's outcome and the slot it ran against.
 pub struct TransactionSimulation {
     pub slot: Slot,
@@ -90,7 +106,7 @@ pub struct BundleSimulation {
 /// The Solana blockchain adapter.
 pub struct Solana {
     rpc: SolanaRPC,
-    /// The `sendBundle` endpoints, if any.
+    /// The bundle endpoints, if any. They take plain transactions too.
     bundle_endpoints: Vec<SolanaRPC>,
     program_id: Pubkey,
     /// The facts of each mint looked up so far. Entries never expire: a
@@ -109,7 +125,8 @@ impl Solana {
         }
     }
 
-    /// Set the endpoints that [`Self::send_and_confirm_bundle`] sends to.
+    /// Set the endpoints that [`Self::send_and_confirm_bundle`] and
+    /// [`Self::send_and_confirm_on_bundle_endpoints`] send to.
     pub fn with_bundle_endpoints(mut self, endpoints: Vec<SolanaRPC>) -> Self {
         self.bundle_endpoints = endpoints;
         self
@@ -291,11 +308,69 @@ impl Solana {
             .last()
             .and_then(|transaction| transaction.signatures.first().copied())
             .ok_or_else(|| ErrorKind::Custom("bundle ends in no signed transaction".to_owned()))?;
+        self.confirm_on_bundle_endpoints(signature, |endpoint| {
+            keep_sending_bundle(endpoint, bundle)
+        })
+        .await
+        .unwrap_or_else(|errors| {
+            Err(ErrorKind::Custom(format!("no endpoint accepted the bundle: {errors:?}")).into())
+        })
+    }
+
+    /// Send the transaction once to every bundle endpoint and wait until it
+    /// lands. Unlike a bundle, it needs no resends: an endpoint resends a
+    /// transaction until it lands or its blockhash expires. The status checks
+    /// go to the RPC endpoint. The wait has no end of its own, callers bound it
+    /// with [`Self::until_slot`].
+    ///
+    /// If every endpoint rejects the transaction, it goes through the RPC
+    /// endpoint instead (see [`Self::send_and_confirm_transaction`]). A failed
+    /// status check ends the call with the check's error, without that send.
+    /// `ErrorKind::TransactionError` means the transaction landed but failed.
+    pub async fn send_and_confirm_on_bundle_endpoints(
+        &self,
+        transaction: &VersionedTransaction,
+    ) -> Result<Signature, Error> {
+        let signature = transaction
+            .signatures
+            .first()
+            .copied()
+            .ok_or_else(|| ErrorKind::Custom("transaction is not signed".to_owned()))?;
+        match self
+            .confirm_on_bundle_endpoints(signature, |endpoint| {
+                send_transaction_once_to(endpoint, transaction)
+            })
+            .await
+        {
+            Ok(landed) => landed,
+            Err(errors) => {
+                tracing::warn!(
+                    ?errors,
+                    "no bundle endpoint accepted the transaction, sending it through the RPC \
+                     endpoint"
+                );
+                self.send_and_confirm_transaction(transaction).await
+            }
+        }
+    }
+
+    /// Run `send` against every bundle endpoint and check `signature` on the
+    /// RPC endpoint every [`RESEND_INTERVAL`] until it lands. `send` must
+    /// return only when its endpoint rejects the first send. If every endpoint
+    /// does, returns their errors instead.
+    async fn confirm_on_bundle_endpoints<'a, F>(
+        &'a self,
+        signature: Signature,
+        send: impl Fn(&'a SolanaRPC) -> F,
+    ) -> Result<Result<Signature, Error>, Vec<Error>>
+    where
+        F: Future<Output = Error>,
+    {
         // Each endpoint gets its own future, so a slow endpoint doesn't delay
         // the others or the status checks. Its span names the endpoint in the
         // send logs.
         let sending = futures::future::join_all(self.bundle_endpoints.iter().map(|endpoint| {
-            keep_sending_bundle(endpoint, bundle).instrument(tracing::info_span!(
+            send(endpoint).instrument(tracing::info_span!(
                 "bundle_endpoint",
                 host = endpoint.host()
             ))
@@ -309,17 +384,23 @@ impl Solana {
             }
         };
         tokio::select! {
-            // Poll `landing` first, so the wakeup that sees the bundle land
-            // doesn't also resend it.
+            // Poll `landing` first, so the wakeup that sees `signature` land
+            // doesn't also send again.
             biased;
-            result = landing => result,
+            result = landing => Ok(result),
             // `sending` finishes only if every endpoint rejected the first
-            // send. Otherwise the resends run until `landing` finishes or the
+            // send. Otherwise the sends run until `landing` finishes or the
             // caller drops this future.
-            errors = sending => Err(ErrorKind::Custom(format!(
-                "no endpoint accepted the bundle: {errors:?}"
-            )).into()),
+            errors = sending => Err(errors),
         }
+    }
+
+    /// See [`SolanaRPC::account_owners`].
+    pub async fn account_owners(
+        &self,
+        keys: impl IntoIterator<Item = Pubkey>,
+    ) -> Result<HashMap<Pubkey, Pubkey>, Error> {
+        self.rpc.account_owners(keys).await
     }
 
     /// See [`SolanaRPC::signature_status`].
@@ -422,6 +503,17 @@ mod tests {
         )))
     }
 
+    /// A mock bundle endpoint that answers plain transaction sends from
+    /// `answers` in order. Once `answers` runs out, it accepts every
+    /// transaction.
+    fn transaction_endpoint(answers: impl IntoIterator<Item = serde_json::Value>) -> SolanaRPC {
+        SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(
+            answers
+                .into_iter()
+                .map(|answer| (RpcRequest::SendTransaction, answer)),
+        ))
+    }
+
     /// A mock node that answers status checks from `statuses` in order, `null`
     /// for a transaction that hasn't landed. Once `statuses` runs out, it
     /// reports every transaction as landed and successful.
@@ -453,6 +545,70 @@ mod tests {
         );
         assert_eq!(start.elapsed(), Duration::from_millis(1200));
         assert!(solana.send_and_confirm_bundle(&bundle).await.is_err());
+    }
+
+    /// One endpoint rejects the transaction and the other takes it, so the
+    /// call waits until it lands at the third status check, 1.2s in, and never
+    /// sends it again: the rejection queued behind the accepted send is still
+    /// there afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_transaction_goes_to_each_bundle_endpoint_once() {
+        let transaction = signed(1);
+        let taken = json!(transaction.signatures[0].to_string());
+        // Another transaction's signature, which the client treats as a
+        // failed send.
+        let refused = json!(signed(2).signatures[0].to_string());
+        let start = tokio::time::Instant::now();
+        let solana = node([json!(null), json!(null)]).with_bundle_endpoints(vec![
+            transaction_endpoint([refused.clone()]),
+            transaction_endpoint([taken, refused]),
+        ]);
+        assert_eq!(
+            solana
+                .send_and_confirm_on_bundle_endpoints(&transaction)
+                .await
+                .unwrap(),
+            transaction.signatures[0]
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(1200));
+        assert!(
+            solana.bundle_endpoints[1]
+                .send_transaction_once(&transaction)
+                .await
+                .is_err()
+        );
+    }
+
+    /// A failed status check ends the call without sending the transaction
+    /// through the node, since a bundle endpoint holds it: the rejection queued
+    /// on the node is still there afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_status_check_sends_nothing_through_the_node() {
+        let transaction = signed(1);
+        let solana = Solana::new(
+            SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter([
+                (RpcRequest::GetSignatureStatuses, json!("not a status list")),
+                (
+                    RpcRequest::SendTransaction,
+                    json!(signed(2).signatures[0].to_string()),
+                ),
+            ])),
+            Pubkey::new_unique(),
+        )
+        .with_bundle_endpoints(vec![transaction_endpoint([])]);
+        assert!(
+            solana
+                .send_and_confirm_on_bundle_endpoints(&transaction)
+                .await
+                .is_err()
+        );
+        assert!(
+            solana
+                .rpc
+                .send_transaction_once(&transaction)
+                .await
+                .is_err()
+        );
     }
 
     /// If every endpoint rejects the bundle, the call fails at once, before the

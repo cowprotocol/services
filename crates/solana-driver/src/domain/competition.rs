@@ -50,6 +50,9 @@ const MAX_TRANSACTION_ACCOUNTS: usize = 64;
 /// The most transactions one bundle can hold. Block engines take five, but a
 /// relay in front of one adds its own payment transaction.
 const MAX_BUNDLE_TRANSACTIONS: usize = 4;
+/// The vote program, the owner of every vote account. Block engines drop a
+/// bundle that locks a vote account, even read-only.
+const VOTE_PROGRAM: Pubkey = solana_sdk::pubkey!("Vote111111111111111111111111111111111111111");
 /// Reserved for the `/solve` response to reach the autopilot, which discards
 /// a late one. The EVM driver's `http-time-buffer` default.
 const HTTP_TIME_BUFFER: chrono::Duration = chrono::Duration::milliseconds(500);
@@ -128,6 +131,13 @@ impl Competition {
     fn count_solution(&self, outcome: &str) {
         metrics()
             .solve_solutions
+            .with_label_values(&[outcome, self.solver.name()])
+            .inc()
+    }
+
+    fn count_bundle(&self, outcome: &str) {
+        metrics()
+            .bundles
             .with_label_values(&[outcome, self.solver.name()])
             .inc()
     }
@@ -833,7 +843,11 @@ impl Competition {
         observe_transaction(&transaction, compute_unit_limit);
         check_size(&transaction)?;
 
-        self.simulate_settlement(&creations, &transaction).await?;
+        let (simulated, locks_vote_account) =
+            tokio::join!(self.simulate_settlement(&creations, &transaction), async {
+                self.bundles.is_some() && self.locks_vote_account(&transaction).await
+            });
+        simulated?;
 
         // `until_slot` starts the send even past the deadline, so a passed
         // deadline is caught here, before the solution is consumed and while
@@ -862,6 +876,16 @@ impl Competition {
         }
 
         let signature = match &self.bundles {
+            // No bundle went out, so a failed creation proves the settlement
+            // unsent and surfaces as `FailedToCreate`.
+            Some(_) if locks_vote_account => {
+                self.count_bundle("skipped");
+                tracing::info!("settlement locks a vote account, sending it without a bundle");
+                self.land_creations(&creations, submission_deadline_slot)
+                    .await?;
+                self.submit_to_bundle_endpoints(&transaction, submission_deadline_slot)
+                    .await?
+            }
             Some(bundles) => {
                 let landing_slot = slot
                     .saturating_add(bundles.landing_slots)
@@ -890,11 +914,24 @@ impl Competition {
         // TODO: a provably unsent transaction (connect failure at send time)
         // loses the solution here; restore the cache entry on that class. Needs
         // the send/confirm split in cow-solana-rpc (planned follow-up PR).
+        self.confirm(
+            transaction,
+            deadline_slot,
+            self.blockchain.send_and_confirm_transaction(transaction),
+        )
+        .await
+    }
+
+    /// Wait until `sending` lands `transaction` or the node reaches
+    /// `deadline_slot`.
+    async fn confirm(
+        &self,
+        transaction: &VersionedTransaction,
+        deadline_slot: u64,
+        sending: impl Future<Output = Result<Signature, cow_solana_rpc::Error>>,
+    ) -> Result<Signature, Error> {
         self.blockchain
-            .until_slot(
-                deadline_slot,
-                self.blockchain.send_and_confirm_transaction(transaction),
-            )
+            .until_slot(deadline_slot, sending)
             .await
             .ok_or_else(|| {
                 if let Some(signature) = transaction.signatures.first() {
@@ -910,12 +947,11 @@ impl Competition {
 
     /// Send `creations` and then the settlement as one bundle and wait for it
     /// to land, until the node reaches `landing_slot`. If no endpoint accepts
-    /// the bundle, or it hasn't landed by then, send the same transactions
-    /// through the RPC endpoint until `deadline_slot`: the creations first,
-    /// then the settlement. Both paths send the same signed transactions, so
-    /// each lands at most once, and the settlement pays the tip either way.
-    /// Through the RPC endpoint, unlike in a bundle, a creation can land even
-    /// if the settlement then fails.
+    /// the bundle, or it hasn't landed by then, send the same transactions one
+    /// by one until `deadline_slot` (see [`Self::submit_after_bundle`]). Both
+    /// paths send the same signed transactions, so each lands at most once, and
+    /// the settlement pays the tip either way. One by one, unlike in a bundle,
+    /// a creation can land even if the settlement then fails.
     async fn submit_bundle(
         &self,
         creations: &[VersionedTransaction],
@@ -923,12 +959,6 @@ impl Competition {
         landing_slot: u64,
         deadline_slot: u64,
     ) -> Result<Signature, Error> {
-        let count = |outcome: &str| {
-            metrics()
-                .bundles
-                .with_label_values(&[outcome, self.solver.name()])
-                .inc()
-        };
         let bundle = [creations, std::slice::from_ref(settlement)].concat();
         let sent = self
             .blockchain
@@ -939,32 +969,32 @@ impl Competition {
             .await;
         match sent.map(|sent| sent.map_err(submission_error)) {
             Some(Ok(signature)) => {
-                count("landed");
+                self.count_bundle("landed");
                 Ok(signature)
             }
             Some(Err(reverted @ Error::Reverted { .. })) => {
-                count("reverted");
+                self.count_bundle("reverted");
                 Err(reverted)
             }
             Some(Err(error)) => {
-                count("failed");
-                tracing::warn!(?error, "bundle failed, falling back to the RPC endpoint");
+                self.count_bundle("failed");
+                tracing::warn!(?error, "bundle failed, sending its transactions one by one");
                 self.submit_after_bundle(creations, settlement, deadline_slot)
                     .await
             }
-            // The landing window ends at the deadline, so the RPC endpoint gets
-            // no time. Skip the fallback, since `submit` would still send the
-            // settlement once (see `until_slot`).
+            // The landing window ends at the deadline, so the fallback gets no
+            // time. Skip it, since it would still send the settlement once (see
+            // `until_slot`).
             None if landing_slot >= deadline_slot => {
-                count("not_landed");
+                self.count_bundle("not_landed");
                 tracing::warn!("bundle did not land by the deadline, it may still land");
                 Err(Error::DeadlineExceeded)
             }
             None => {
-                count("not_landed");
+                self.count_bundle("not_landed");
                 tracing::warn!(
                     landing_slot,
-                    "bundle did not land in time, falling back to the RPC endpoint"
+                    "bundle did not land in time, sending its transactions one by one"
                 );
                 self.submit_after_bundle(creations, settlement, deadline_slot)
                     .await
@@ -972,11 +1002,10 @@ impl Competition {
         }
     }
 
-    /// Send the creations and then the settlement through the RPC endpoint
-    /// after their bundle failed or didn't land in time. The bundle can still
-    /// land during these sends. The node then rejects the settlement as
-    /// already processed, so a rejected send takes the settlement's on-chain
-    /// status if it has one.
+    /// Land the creations through the RPC endpoint after their bundle failed
+    /// or didn't land in time, then send the settlement on its own (see
+    /// [`Self::submit_to_bundle_endpoints`]). The bundle can still land during
+    /// these sends.
     async fn submit_after_bundle(
         &self,
         creations: &[VersionedTransaction],
@@ -992,7 +1021,29 @@ impl Competition {
                 Error::FailedToCreate(err) => Error::FailedToSubmit { err },
                 error => error,
             })?;
-        let sent = self.submit(settlement, deadline_slot).await;
+        self.submit_to_bundle_endpoints(settlement, deadline_slot)
+            .await
+    }
+
+    /// Send the settlement to the bundle endpoints as a plain transaction and
+    /// wait for it to land, until the node reaches `deadline_slot`. It goes
+    /// through the RPC endpoint only if no bundle endpoint takes it. An earlier
+    /// send, in a bundle or to an endpoint whose answer got lost, can land it
+    /// meanwhile and fail the later sends, so a failed submit takes the
+    /// settlement's on-chain status if it has one.
+    async fn submit_to_bundle_endpoints(
+        &self,
+        settlement: &VersionedTransaction,
+        deadline_slot: u64,
+    ) -> Result<Signature, Error> {
+        let sent = self
+            .confirm(
+                settlement,
+                deadline_slot,
+                self.blockchain
+                    .send_and_confirm_on_bundle_endpoints(settlement),
+            )
+            .await;
         // `signature_status` is an RPC call. It sits last in the chain so that
         // it only runs when the node rejected the send.
         if let Err(Error::FailedToSubmit { .. }) = &sent
@@ -1131,6 +1182,21 @@ impl Competition {
             "priority fee estimated"
         );
         Ok(estimate)
+    }
+
+    /// Whether the settlement locks a vote account. A failed lookup reads as
+    /// no, so the settlement still goes out as a bundle.
+    async fn locks_vote_account(&self, settlement: &VersionedTransaction) -> bool {
+        // The settlement is a v1 transaction, which has no lookup tables, so
+        // its static keys are all of its accounts.
+        let accounts = settlement.message.static_account_keys().iter().copied();
+        match self.blockchain.account_owners(accounts).await {
+            Ok(owners) => owners.values().any(|owner| *owner == VOTE_PROGRAM),
+            Err(err) => {
+                tracing::warn!(?err, "account owner lookup failed, keeping the bundle");
+                false
+            }
+        }
     }
 
     /// Simulate a settlement transaction before sending it. With `creations`,
@@ -1351,7 +1417,9 @@ struct Metrics {
     /// `reverted` (landed but failed), `failed` (no endpoint accepted the
     /// bundle, or a status check failed) and `not_landed` (didn't land in
     /// time). After `failed`, and after `not_landed` with slots left before the
-    /// deadline, the driver falls back to the RPC endpoint.
+    /// deadline, the driver sends the transactions one by one. `skipped`
+    /// counts the settlements sent one by one from the start, because they
+    /// lock a vote account.
     #[metric(labels("outcome", "solver"))]
     bundles: prometheus::IntCounterVec,
     /// Solve-time settlement simulations by outcome and solver.
@@ -1557,12 +1625,20 @@ mod tests {
 
     /// A mock bundle endpoint that accepts the first `bundles` sends. It
     /// rejects the rest, because once its queue is empty the mock answers
-    /// `sendBundle` without a bundle id.
+    /// `sendBundle` without a bundle id. It accepts every plain transaction.
     fn bundle_endpoint(bundles: usize) -> SolanaRPC {
         SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(std::iter::repeat_n(
             (SEND_BUNDLE, json!("bundle id")),
             bundles,
         )))
+    }
+
+    /// A mock bundle endpoint like [`bundle_endpoint`] that rejects the first
+    /// plain transaction sent to it.
+    fn refusing_endpoint(bundles: usize) -> SolanaRPC {
+        SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter(
+            std::iter::repeat_n((SEND_BUNDLE, json!("bundle id")), bundles).chain([refused()]),
+        ))
     }
 
     /// A mock answer to a status check, one entry per signature, `null` for a
@@ -1668,16 +1744,17 @@ mod tests {
         ));
     }
 
-    /// No endpoint accepts the bundle, so the settlement goes through the node
-    /// right away, without waiting for the landing slot, and lands at the first
-    /// status check. The node gets exactly one send: its second queued answer,
-    /// a rejection, is still there afterwards.
+    /// No endpoint accepts the bundle, so the settlement goes to the bundle
+    /// endpoints on its own right away, without waiting for the landing slot.
+    /// The first endpoint rejects it, the second takes it, and it lands at the
+    /// first status check. The node gets no send: its queued rejection is still
+    /// there afterwards.
     #[tokio::test(start_paused = true)]
-    async fn a_refused_bundle_goes_through_the_rpc_endpoint_at_once() {
+    async fn a_refused_bundle_sends_the_settlement_on_its_own_at_once() {
         let settlement = signed(1);
         let competition = competition(
-            MocksMap::from_iter([taken(&settlement), refused()]),
-            vec![bundle_endpoint(0)],
+            MocksMap::from_iter([refused()]),
+            vec![refusing_endpoint(0), bundle_endpoint(0)],
         )
         .await;
         let start = tokio::time::Instant::now();
@@ -1700,16 +1777,15 @@ mod tests {
 
     /// The node reaches the landing slot at its sixth slot read, 500ms in,
     /// after the bundle's only status check (at 400ms) found nothing. So the
-    /// settlement goes through the node and lands at the next status check,
-    /// 400ms later. The node gets exactly one send: its second queued answer, a
-    /// rejection, is still there afterwards.
+    /// settlement goes to the bundle endpoint on its own and lands at the next
+    /// status check, 400ms later. The node gets no send: its queued rejection
+    /// is still there afterwards.
     #[tokio::test(start_paused = true)]
-    async fn a_bundle_that_does_not_land_in_time_goes_through_the_rpc_endpoint() {
+    async fn a_bundle_that_does_not_land_in_time_sends_the_settlement_on_its_own() {
         let settlement = signed(1);
         let slots = [0, 0, 0, 0, 0, 8].map(|slot| (RpcRequest::GetSlot, json!(slot)));
         let rpc = MocksMap::from_iter(slots.into_iter().chain([
             (RpcRequest::GetSignatureStatuses, statuses([json!(null)])),
-            taken(&settlement),
             refused(),
         ]));
         let competition = competition(rpc, vec![bundle_endpoint(2)]).await;
@@ -1747,10 +1823,41 @@ mod tests {
         ));
     }
 
-    /// The node is at the landing slot and rejects the settlement, as it would
-    /// if the bundle had landed in the meantime. The driver then reads the
-    /// settlement's status: landed is success, landed with an error is a
-    /// revert, and no status is `FailedToSubmit`.
+    /// No bundle endpoint takes the settlement on its own, so it goes through
+    /// the node, which takes it, and it lands at the first status check. The
+    /// node gets exactly one send: its second queued answer, a rejection, is
+    /// still there afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_settlement_no_bundle_endpoint_takes_goes_through_the_rpc_endpoint() {
+        let settlement = signed(1);
+        let competition = competition(
+            MocksMap::from_iter([taken(&settlement), refused()]),
+            vec![refusing_endpoint(0), refusing_endpoint(0)],
+        )
+        .await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            competition
+                .submit_bundle(&[], &settlement, 8, 100)
+                .await
+                .unwrap(),
+            settlement.signatures[0]
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(400));
+        assert!(
+            competition
+                .blockchain
+                .send_and_confirm_transaction(&settlement)
+                .await
+                .is_err()
+        );
+    }
+
+    /// The node is at the landing slot, the bundle endpoint rejects the
+    /// settlement on its own, and so does the node, as it would if the bundle
+    /// had landed in the meantime. The driver then reads the settlement's
+    /// status: landed is success, landed with an error is a revert, and no
+    /// status is `FailedToSubmit`.
     #[tokio::test]
     async fn a_fallback_the_node_rejects_reads_the_settlement_status() {
         let settlement = signed(1);
@@ -1760,7 +1867,7 @@ mod tests {
                 refused(),
                 (RpcRequest::GetSignatureStatuses, statuses([status])),
             ]);
-            competition(rpc, vec![bundle_endpoint(1)])
+            competition(rpc, vec![refusing_endpoint(1)])
                 .await
                 .submit_bundle(&[], &settlement, 8, 100)
                 .await
@@ -1800,6 +1907,42 @@ mod tests {
                 .await,
             Err(Error::FailedToSubmit { .. })
         ));
+    }
+
+    /// A settlement locks a vote account if the vote program owns one of its
+    /// accounts. A failed lookup reads as no, which keeps the bundle.
+    #[tokio::test]
+    async fn spots_a_vote_account_among_the_settlement_accounts() {
+        let settlement = VersionedTransaction {
+            signatures: vec![Signature::from([1; 64])],
+            message: VersionedMessage::Legacy(solana_sdk::message::Message {
+                account_keys: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+                ..Default::default()
+            }),
+        };
+        let owned_by = |owners: [Pubkey; 2]| {
+            json!({
+                "context": { "slot": 1 },
+                "value": owners.map(|owner| json!({
+                    "lamports": 1,
+                    "data": ["", "base64"],
+                    "owner": owner.to_string(),
+                    "executable": false,
+                    "rentEpoch": 0,
+                    "space": 0,
+                })),
+            })
+        };
+        let locks = async |answer: serde_json::Value| {
+            let rpc = MocksMap::from_iter([(RpcRequest::GetMultipleAccounts, answer)]);
+            competition(rpc, vec![])
+                .await
+                .locks_vote_account(&settlement)
+                .await
+        };
+        assert!(locks(owned_by([Pubkey::new_unique(), VOTE_PROGRAM])).await);
+        assert!(!locks(owned_by([Pubkey::new_unique(), Pubkey::new_unique()])).await);
+        assert!(!locks(json!("not an account list")).await);
     }
 
     /// A creation that already landed stays out of the bundle, since a bundle
