@@ -821,7 +821,7 @@ impl Competition {
             .with_tip(self.tip());
 
         let compute_unit_limit = resolved.compute_unit_limit()?;
-        let (estimate, blockhash) = tokio::try_join!(
+        let (estimate, blockhash, locks_vote_account) = tokio::try_join!(
             self.estimate_priority_fee(&resolved, compute_unit_limit),
             async {
                 self.blockchain
@@ -829,18 +829,27 @@ impl Competition {
                     .await
                     .map_err(Error::Rpc)
             },
+            async {
+                Ok(match &self.bundles {
+                    Some(_) => self.locks_vote_account(&resolved.unsigned()?).await,
+                    None => false,
+                })
+            },
         )?;
+        // No bundle endpoint sees a settlement that locks a vote account, so
+        // it pays no tip.
+        let resolved = if locks_vote_account {
+            resolved.with_tip(None)
+        } else {
+            resolved
+        };
         let transaction = resolved
             .encode(self.solver.signer(), blockhash, estimate)
             .await?;
         observe_transaction(&transaction, compute_unit_limit);
         check_size(&transaction)?;
 
-        let (simulated, locks_vote_account) =
-            tokio::join!(self.simulate_settlement(&creations, &transaction), async {
-                self.bundles.is_some() && self.locks_vote_account(&transaction).await
-            });
-        simulated?;
+        self.simulate_settlement(&creations, &transaction).await?;
 
         // `until_slot` starts the send even past the deadline, so a passed
         // deadline is caught here, before the solution is consumed and while

@@ -25,6 +25,7 @@ use {
         },
     },
     solana_sdk::{
+        account::Account,
         message::VersionedMessage,
         program_pack::Pack,
         pubkey::Pubkey,
@@ -33,7 +34,7 @@ use {
         transaction::VersionedTransaction,
     },
     solana_system_interface::instruction::transfer,
-    solana_testlib::{mint_account_json, multiple_accounts_json, temp_keypair},
+    solana_testlib::{account_json, mint_account_json, multiple_accounts_json, temp_keypair},
     solana_token::quote::QuoteOrder,
     spl_token_interface::native_mint,
     std::{
@@ -102,10 +103,15 @@ async fn blockchain_with_bundle_endpoints(
     endpoints: Vec<SolanaRPC>,
 ) -> Arc<Solana> {
     let mut mocks = mocks.into();
-    mocks.insert(
-        RpcRequest::GetMultipleAccounts,
-        multiple_accounts_json([mint_account_json(), mint_account_json()]),
-    );
+    // The mint lookup below runs first, ahead of the lookups `mocks` answers.
+    mocks
+        .0
+        .entry(RpcRequest::GetMultipleAccounts)
+        .or_default()
+        .push_front(multiple_accounts_json([
+            mint_account_json(),
+            mint_account_json(),
+        ]));
     let blockchain = Solana::new(SolanaRPC::new_mock_with_mocks_map(mocks), program_id())
         .with_bundle_endpoints(endpoints);
     blockchain
@@ -1911,4 +1917,62 @@ async fn settle_sends_the_creation_and_the_tipping_settlement_as_one_bundle() {
     assert_eq!(bundled_creation, &creation);
     assert_tips(settlement, account, 1_000);
     assert_eq!(json["txSignature"], settlement.signatures[0].to_string());
+}
+
+/// With bundles on, a settlement that locks a vote account skips the bundle
+/// endpoint and goes through the node. The node rejects every send, so the
+/// settle fails there.
+#[tokio::test]
+async fn settle_sends_a_settlement_that_locks_a_vote_account_through_the_node() {
+    let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;
+    let (solver, _) = solver_with_keypair(engine).await;
+    let (endpoint, requests) = spawn_bundle_endpoint().await;
+    let endpoint = SolanaRPC::new_with_api_key(
+        &endpoint,
+        Duration::from_secs(10),
+        CommitmentConfig::confirmed(),
+        "bundle",
+        "secret",
+    )
+    .unwrap();
+    let vote_account = account_json(&Account {
+        owner: "Vote111111111111111111111111111111111111111"
+            .parse()
+            .unwrap(),
+        ..Account::default()
+    });
+    let absent = || multiple_accounts_json([]);
+    let mut mocks = MocksMap::from(simulation_mocks(100_000));
+    // `/solve` looks accounts up twice and `/settle` once, then `/settle`
+    // asks for the owners of the settlement's accounts.
+    for accounts in [
+        absent(),
+        absent(),
+        absent(),
+        multiple_accounts_json([vote_account]),
+    ] {
+        mocks.insert(RpcRequest::GetMultipleAccounts, accounts);
+    }
+    // A signature other than the transaction's own fails the send.
+    mocks.insert(
+        RpcRequest::SendTransaction,
+        serde_json::json!(Signature::default().to_string()),
+    );
+    let addr = spawn_api(Api {
+        addr: "0.0.0.0:0".parse().unwrap(),
+        blockchain: blockchain_with_bundle_endpoints(mocks, vec![endpoint]).await,
+        solvers: vec![solver],
+        priority_fee: priority_fee(),
+        bundles: Some(bundles(1_000)),
+    })
+    .await;
+
+    let body = call_solve(addr).await;
+    let solution_id = body["solutions"][0]["solutionId"].as_u64().unwrap();
+    let response = call_settle(addr, solution_id).await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let json: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(json["kind"], "FailedToSubmit");
+    assert!(requests.lock().unwrap().is_empty());
 }
