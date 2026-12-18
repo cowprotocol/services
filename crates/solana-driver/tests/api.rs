@@ -174,8 +174,17 @@ fn assert_tips(transaction: &VersionedTransaction, payer: Pubkey, lamports: u64)
     assert_eq!(last.data, tip.data);
 }
 
-/// A local `sendBundle` endpoint that accepts every bundle and records each
-/// request's API key and body.
+/// The transaction a JSON-RPC request carries base64-encoded.
+fn decoded(transaction: &serde_json::Value) -> VersionedTransaction {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(transaction.as_str().unwrap())
+        .unwrap();
+    wincode::deserialize(&bytes).unwrap()
+}
+
+/// A local bundle endpoint that records each request's API key and body. It
+/// accepts every bundle and answers a `sendTransaction` with the
+/// transaction's signature, as a node does.
 async fn spawn_bundle_endpoint() -> (url::Url, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&requests);
@@ -189,9 +198,15 @@ async fn spawn_bundle_endpoint() -> (url::Url, Arc<Mutex<Vec<(String, serde_json
                     .and_then(|key| key.to_str().ok())
                     .unwrap_or_default()
                     .to_owned();
+                let result = match request["method"].as_str() {
+                    Some("sendTransaction") => {
+                        decoded(&request["params"][0]).signatures[0].to_string()
+                    }
+                    _ => "bundle id".to_owned(),
+                };
                 let response = serde_json::json!({
                     "jsonrpc": "2.0",
-                    "result": "bundle id",
+                    "result": result,
                     "id": request["id"],
                 });
                 recorded.lock().unwrap().push((api_key, request));
@@ -1919,13 +1934,14 @@ async fn settle_sends_the_creation_and_the_tipping_settlement_as_one_bundle() {
     assert_eq!(json["txSignature"], settlement.signatures[0].to_string());
 }
 
-/// With bundles on, a settlement that locks a vote account skips the bundle
-/// endpoint and goes through the node. The node rejects every send, so the
-/// settle fails there.
+/// With bundles on, a settlement that locks a vote account goes to the bundle
+/// endpoint through `sendTransaction` instead of `sendBundle`, and pays the
+/// tip. The node rejects every send, so the signature the driver returns can
+/// only come from the endpoint.
 #[tokio::test]
-async fn settle_sends_a_settlement_that_locks_a_vote_account_through_the_node() {
+async fn settle_sends_a_settlement_that_locks_a_vote_account_through_send_transaction() {
     let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;
-    let (solver, _) = solver_with_keypair(engine).await;
+    let (solver, account) = solver_with_keypair(engine).await;
     let (endpoint, requests) = spawn_bundle_endpoint().await;
     let endpoint = SolanaRPC::new_with_api_key(
         &endpoint,
@@ -1971,22 +1987,30 @@ async fn settle_sends_a_settlement_that_locks_a_vote_account_through_the_node() 
     let solution_id = body["solutions"][0]["solutionId"].as_u64().unwrap();
     let response = call_settle(addr, solution_id).await;
 
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
     let json: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(json["kind"], "FailedToSubmit");
-    assert!(requests.lock().unwrap().is_empty());
+
+    let requests = requests.lock().unwrap();
+    let [(api_key, request)] = &requests[..] else {
+        panic!("expected one request");
+    };
+    assert_eq!(api_key, "secret");
+    assert_eq!(request["method"], "sendTransaction");
+    let settlement = decoded(&request["params"][0]);
+    assert_tips(&settlement, account, 1_000);
+    assert_eq!(json["txSignature"], settlement.signatures[0].to_string());
 }
 
 /// With bundles on, a settlement that locks a vote account lands its creation
 /// through the node before it is simulated, as with bundles off. The node
 /// rejects the creation at the first settle, which fails with
-/// `FailedToCreate` and leaves the solution in the cache. The second settle
-/// lands the creation and the settlement through the node. The bundle
-/// endpoint sees neither.
+/// `FailedToCreate` and leaves the solution in the cache. At the second
+/// settle the node takes the creation, and the bundle endpoint gets only the
+/// settlement, through `sendTransaction`.
 #[tokio::test]
 async fn settle_lands_the_creation_of_a_vote_account_settlement_through_the_node() {
     let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;
-    let (solver, _) = solver_with_keypair(engine).await;
+    let (solver, account) = solver_with_keypair(engine).await;
     let (endpoint, requests) = spawn_bundle_endpoint().await;
     let endpoint = SolanaRPC::new_with_api_key(
         &endpoint,
@@ -2085,5 +2109,10 @@ async fn settle_lands_the_creation_of_a_vote_account_settlement_through_the_node
     assert_eq!(json["kind"], "FailedToCreate");
 
     assert_eq!(settle().await.unwrap().status(), reqwest::StatusCode::OK);
-    assert!(requests.lock().unwrap().is_empty());
+    let requests = requests.lock().unwrap();
+    let [(_, request)] = &requests[..] else {
+        panic!("expected one request");
+    };
+    assert_eq!(request["method"], "sendTransaction");
+    assert_tips(&decoded(&request["params"][0]), account, 1_000);
 }

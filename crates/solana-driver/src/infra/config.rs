@@ -134,8 +134,10 @@ pub struct Rpc {
 /// transactions land in order in one slot, or none of them land. If no endpoint
 /// accepts the bundle, or it doesn't land in time, the driver sends the same
 /// transactions one by one through the RPC endpoint instead. Block engines drop
-/// a bundle that locks a vote account, so such a settlement skips the bundle
-/// and goes through the RPC endpoint right away, without the tip.
+/// a bundle that locks a vote account, so such a settlement skips the bundle:
+/// its creations go through the RPC endpoint, then the settlement goes to the
+/// same endpoints through `sendTransaction`, which reaches the leader without
+/// a block engine. The fallback is the same.
 #[serde_as]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -154,8 +156,7 @@ pub struct Bundles {
     /// Tip per settlement, in lamports. The tip is an instruction inside the
     /// settlement, so the solver pays it whichever way the settlement lands.
     /// When the driver handles fees, it cuts the tip from the fills like the
-    /// network fee. The cut is made at `/solve`, so it also covers a
-    /// settlement that skips the bundle and pays no tip.
+    /// network fee.
     pub tip_lamports: u64,
     /// How many slots a bundle gets to land before the RPC endpoint takes
     /// over.
