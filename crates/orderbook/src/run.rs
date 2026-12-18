@@ -115,9 +115,9 @@ pub async fn start(args: impl Iterator<Item = String>) {
 }
 
 /// Runs the orderbook with `config`. `reloaded` holds that configuration with
-/// the current overrides applied. Of its settings, only the
-/// `order-quoting.price-estimation-drivers` are followed while the orderbook
-/// runs.
+/// the current overrides applied. Only the parts of the orderbook that read
+/// from it follow the overrides while it runs, so far the
+/// [`QuoteCompetitions`]. Everything else runs with `config`.
 pub async fn run(config: Configuration, reloaded: Option<watch::Receiver<Arc<Configuration>>>) {
     let http_factory = HttpClientFactory::from(config.http_client);
 

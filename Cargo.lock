@@ -4694,6 +4694,7 @@ dependencies = [
  "contracts",
  "database",
  "driver",
+ "dynamic-config",
  "eth-domain-types",
  "ethrpc",
  "futures",

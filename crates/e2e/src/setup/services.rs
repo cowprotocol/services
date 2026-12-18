@@ -232,7 +232,21 @@ impl<'a> Services<'a> {
             ..config
         };
 
-        tokio::task::spawn(orderbook::run(config, None));
+        // With `[[dynamic-config]]` sections, the orderbook follows the
+        // overrides as it does when it is started from a configuration file.
+        let reloaded = match config.dynamic_config.as_slice() {
+            [] => None,
+            dynamic => Some(
+                dynamic_config::spawn(
+                    dynamic,
+                    toml::Table::try_from(&config).expect("the configuration is TOML"),
+                    configs::orderbook::Configuration::from_table,
+                )
+                .await
+                .expect("failed to start reloading the configuration"),
+            ),
+        };
+        tokio::task::spawn(orderbook::run(config, reloaded));
 
         Self::wait_for_api_to_come_up().await;
     }

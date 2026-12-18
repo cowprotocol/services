@@ -14,6 +14,7 @@ mod cors;
 mod database;
 mod debug_order;
 mod deprecated_endpoints;
+mod dynamic_config;
 mod eip4626;
 mod eth_integration;
 mod eth_safe;

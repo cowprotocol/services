@@ -57,13 +57,13 @@ impl QuoteCompetitions {
             let competitions = competitions.clone();
             let mut drivers = Drivers {
                 current: drivers,
-                replace: move |drivers: &[ExternalSolver]| {
+                replace: Box::new(move |drivers| {
                     let estimators = builder.build(drivers)?;
                     competitions.verified.replace(estimators.verified);
                     competitions.unverified.replace(estimators.unverified);
                     competitions.fast.replace(estimators.fast);
                     Ok(())
-                },
+                }),
             };
             tokio::spawn(async move {
                 while reloaded.changed().await.is_ok() {
@@ -115,15 +115,15 @@ impl Builder {
 }
 
 /// The drivers that are quoted with, and how others are put in their place.
-struct Drivers<R> {
+struct Drivers {
     current: Vec<ExternalSolver>,
-    replace: R,
+    replace: Replace,
 }
 
-impl<R> Drivers<R>
-where
-    R: FnMut(&[ExternalSolver]) -> Result<()>,
-{
+/// Puts the given drivers in place of the current ones.
+type Replace = Box<dyn FnMut(&[ExternalSolver]) -> Result<()> + Send>;
+
+impl Drivers {
     /// Replaces the drivers if `config` lists other ones. The current ones
     /// stay if the listed ones cannot be put in their place.
     fn follow(&mut self, config: &OrderQuoting) {
@@ -154,7 +154,14 @@ fn quote_drivers(config: &OrderQuoting) -> Vec<ExternalSolver> {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, configs::order_quoting};
+    use {
+        super::*,
+        configs::order_quoting,
+        std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     fn config(drivers: &[&str]) -> OrderQuoting {
         OrderQuoting::test_with_drivers(
@@ -171,13 +178,16 @@ mod tests {
 
     #[test]
     fn replaces_the_drivers_when_other_ones_are_listed() {
-        let mut replacements = vec![];
+        let replacements = Arc::new(Mutex::new(vec![]));
         let mut drivers = Drivers {
             current: quote_drivers(&config(&["follow-a", "follow-b", "follow-c"])),
-            replace: |drivers: &[ExternalSolver]| {
-                replacements.push(names(drivers));
-                Ok(())
-            },
+            replace: Box::new({
+                let replacements = replacements.clone();
+                move |drivers| {
+                    replacements.lock().unwrap().push(names(drivers));
+                    Ok(())
+                }
+            }),
         };
 
         drivers.follow(&config(&["follow-a", "follow-b", "follow-c"]));
@@ -187,7 +197,7 @@ mod tests {
 
         drivers.follow(&config(&["follow-a", "follow-b", "follow-c"]));
         assert_eq!(
-            replacements,
+            *replacements.lock().unwrap(),
             [
                 vec!["follow-a", "follow-c"],
                 vec!["follow-a", "follow-b", "follow-c"]
@@ -197,13 +207,16 @@ mod tests {
 
     #[test]
     fn keeps_the_drivers_if_the_listed_ones_cannot_be_put_in_place() {
-        let mut attempts = 0;
+        let attempts = Arc::new(AtomicUsize::new(0));
         let mut drivers = Drivers {
             current: quote_drivers(&config(&["keep-a", "keep-b"])),
-            replace: |_: &[ExternalSolver]| {
-                attempts += 1;
-                anyhow::bail!("cannot be built")
-            },
+            replace: Box::new({
+                let attempts = attempts.clone();
+                move |_| {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("cannot be built")
+                }
+            }),
         };
 
         drivers.follow(&config(&["keep-a"]));
@@ -212,6 +225,6 @@ mod tests {
         // tried again, because the listed drivers are still not the current
         // ones
         drivers.follow(&config(&["keep-a"]));
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 }
