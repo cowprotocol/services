@@ -16,11 +16,7 @@ use {
     cow_solana_rpc::SolanaRPC,
     database::solana::OrderEventLabel,
     solana_sdk::{account::Account, pubkey::Pubkey, rent::Rent},
-    solana_token::{MintVerdict, MintVerdicts, receivable_or_creatable},
-    spl_token_2022_interface::{
-        extension::StateWithExtensions,
-        state::{Account as TokenAccount, AccountState},
-    },
+    solana_token::{MintVerdict, MintVerdicts, receivable_or_creatable, sell_funds},
     spl_token_interface::native_mint,
     sqlx::PgPool,
     std::{
@@ -654,7 +650,15 @@ fn funded_orders(
             }
             let balance = accounts
                 .get(&Pubkey::new_from_array(order.sell_token_account.0))
-                .map_or(0, |account| funded_sell_balance(account, &order, state_pda));
+                .map_or(0, |account| {
+                    sell_funds(
+                        account,
+                        &Pubkey::new_from_array(order.sell_token.0),
+                        &Pubkey::new_from_array(order.owner.0),
+                        state_pda,
+                    )
+                    .effective_balance()
+                });
             order.sell_balance = Some(balance);
             let funded = if order.partially_fillable {
                 !order.available().has_zero_leg()
@@ -669,33 +673,6 @@ fn funded_orders(
         })
         .collect();
     (funded, unfunded)
-}
-
-/// What the account can fund of the order's sell side: the amount both held
-/// and approved to the settlement state PDA, in an initialized, unfrozen
-/// account. A settlement-owned order sells a buffer the state PDA owns, so the
-/// whole held amount funds it without an approval. Anything else funds nothing,
-/// the pull at settlement fails.
-fn funded_sell_balance(account: &Account, order: &Order, state_pda: &Pubkey) -> u64 {
-    if ![spl_token_interface::ID, spl_token_2022_interface::ID].contains(&account.owner) {
-        return 0;
-    }
-    StateWithExtensions::<TokenAccount>::unpack(&account.data).map_or(0, |state| {
-        // `BeginSettle` rejects a sell account the order's owner doesn't own.
-        if state.base.state != AccountState::Initialized
-            || state.base.mint.to_bytes() != order.sell_token.0
-            || state.base.owner.to_bytes() != order.owner.0
-        {
-            return 0;
-        }
-        if state.base.owner == *state_pda {
-            return state.base.amount;
-        }
-        if Option::from(state.base.delegate) != Some(*state_pda) {
-            return 0;
-        }
-        state.base.amount.min(state.base.delegated_amount)
-    })
 }
 
 /// Drop orders a prior fill left with a leg scaled down to zero: no solver
@@ -771,10 +748,13 @@ mod tests {
         cow_solana_rpc::{Mocks, RpcRequest},
         solana_sdk::program_pack::Pack,
         solana_testlib::{account_json, token_2022_mint},
-        spl_token_2022_interface::extension::{
-            BaseStateWithExtensionsMut,
-            ExtensionType,
-            non_transferable::NonTransferable,
+        spl_token_2022_interface::{
+            extension::{
+                BaseStateWithExtensionsMut,
+                ExtensionType,
+                non_transferable::NonTransferable,
+            },
+            state::{Account as TokenAccount, AccountState},
         },
     };
 

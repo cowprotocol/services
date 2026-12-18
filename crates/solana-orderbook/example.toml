@@ -57,6 +57,9 @@ filter = "info,solana_orderbook=debug"
 # The most the funder pays in priority fee for one creation, in lamports.
 # Defaults to 100000.
 # max-priority-fee-lamports = 100000
+# Whether placement refuses an order its simulated creation leaves unfunded.
+# Off, placement logs such an order and accepts it. Defaults to false.
+# refuse-unfunded-orders = false
 
 # Quotes for orders created on chain: each gets the quote a sponsored order
 # gets at placement. Omit the section to leave such orders without a quote.

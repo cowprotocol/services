@@ -427,7 +427,12 @@ paths:
             disagreeing with its `appDataHash` or the intent's `app_data`
             (`AppDataHashMismatch`), a mint the settlement program
             cannot move (`UnsupportedToken`), a dead blockhash
-            (`BlockhashExpired`), or a known uid (`DuplicatedOrder`).
+            (`BlockhashExpired`), a known uid (`DuplicatedOrder`), a
+            creation that fails in simulation (`TransferSimulationFailed`),
+            or a sell token account that, once the creation runs, holds or
+            delegates to the settlement state PDA less than the sell amount,
+            or nothing for a partially fillable order (`InsufficientBalance`,
+            `InsufficientAllowance`).
           content:
             application/json:
               schema:

@@ -165,6 +165,10 @@ pub struct Sponsoring {
     /// product this bounds, so it caps what a placement can spend.
     #[serde(default = "default_max_priority_fee_lamports")]
     pub max_priority_fee_lamports: u64,
+    /// Whether placement refuses an order its simulated creation leaves
+    /// unfunded. Off, placement logs such an order and accepts it.
+    #[serde(default)]
+    pub refuse_unfunded_orders: bool,
 }
 
 /// Configuration of the task that decides the quote of each order created

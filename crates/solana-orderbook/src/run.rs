@@ -124,6 +124,7 @@ pub async fn run(args: Args) {
             max_priority_fee_lamports: sponsoring.max_priority_fee_lamports,
             mints: solana_token::MintVerdicts::default(),
             blockhash_catch_up: Duration::from_secs(2),
+            refuse_unfunded_orders: sponsoring.refuse_unfunded_orders,
         }
     });
     let verifier = config.quote_verification.as_ref().map(|verification| {
