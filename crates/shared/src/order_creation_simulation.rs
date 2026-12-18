@@ -95,6 +95,27 @@ pub struct SimulationSuccess {
     pub eip1271_signature_verification_gas: u64,
 }
 
+impl SimulationSuccess {
+    /// Takes the EIP-1271 signature verification gas from the report. That
+    /// also works if the simulation reverted, since `settle()` verifies
+    /// signatures before transferring any tokens.
+    fn try_from_report(
+        order: &Order,
+        report: &SimulationReport,
+    ) -> Result<Self, OrderSimulationError> {
+        let gas = if matches!(order.signature, Signature::Eip1271(_)) {
+            report
+                .eip1271_gas_cost(&order.metadata.owner)
+                .map_err(OrderSimulationError::Infra)?
+        } else {
+            0
+        };
+        Ok(Self {
+            eip1271_signature_verification_gas: gas,
+        })
+    }
+}
+
 /// Simulates an order's pre-hooks, swap, and post-hooks against the chain.
 #[cfg_attr(any(test, feature = "test-util"), mockall::automock)]
 #[async_trait]
@@ -144,7 +165,7 @@ impl OrderSimulating for OrderCreationSimulator {
             });
         }
 
-        analyze_simulation(order, inputs).await
+        analyze_simulation(order, inputs, full_balance_check).await
     }
 }
 
@@ -221,40 +242,37 @@ impl OrderCreationSimulator {
 }
 
 /// Runs the simulation, handles errors caused by fundamental limitations of
-/// the simulation approach and returns a comprehensive report in case of an
-/// error.
+/// the simulation approach or by orders that aren't funded yet and returns a
+/// comprehensive report in case of an error.
 async fn analyze_simulation(
     order: &Order,
     inputs: EthCallInputs,
+    full_balance_check: bool,
 ) -> Result<SimulationSuccess, OrderSimulationError> {
     let report = inputs
         .simulation_report()
         .await
         .map_err(|err| OrderSimulationError::Infra(anyhow!(err).context("simulate")))?;
 
-    let revert_reason = match extract_critical_revert(
+    let Some(revert_reason) = extract_critical_revert(
         order,
         inputs.simulator.settlement_address(),
         &inputs.failed_state_overrides,
         &report,
-    ) {
-        Some(revert) => revert,
-        None => {
-            let gas = if matches!(order.signature, Signature::Eip1271(_)) {
-                report
-                    .eip1271_gas_cost(&order.metadata.owner)
-                    .map_err(OrderSimulationError::Infra)?
-            } else {
-                0
-            };
-
-            return Ok(SimulationSuccess {
-                eip1271_signature_verification_gas: gas,
-            });
-        }
+    ) else {
+        return SimulationSuccess::try_from_report(order, &report);
     };
 
     let cause = revert_cause(order, inputs.simulator.settlement_address(), &report);
+    if allow_underfunded_order(order, &inputs.simulator, &cause, full_balance_check).await? {
+        tracing::debug!(
+            ?cause,
+            summary = ?report.events,
+            "allow reverting order: owner prepared the sell token"
+        );
+        return SimulationSuccess::try_from_report(order, &report);
+    }
+
     let tenderly = inputs.simulator.tenderly();
     let tenderly_request = inputs.to_tenderly_request().ok();
     let tenderly_url = match (tenderly, tenderly_request.as_ref()) {
@@ -476,6 +494,44 @@ fn allow_unfunded_presign_order(
     });
 
     sell_token_transfer_failed && order.signature.scheme() == SigningScheme::PreSign
+}
+
+/// Orders may be placed before their owner holds or approved all the sell
+/// tokens. As spam protection the owner must already have approved all of
+/// them, or hold some and have approved some. That's judged by the owner's own
+/// state, without hooks or wrappers, which could create balance and allowance
+/// for free (e.g. with a flashloan and a permit). This only applies if the
+/// missing funds were the first thing that went wrong, so e.g. a reverting
+/// pre-hook still disqualifies the order as a pre-hook implies that the full
+/// order setup should happen just in time.. Orders asking for a full balance
+/// check don't get this exception either.
+async fn allow_underfunded_order(
+    order: &Order,
+    simulator: &SettlementSimulator,
+    cause: &RevertCause,
+    full_balance_check: bool,
+) -> Result<bool, OrderSimulationError> {
+    let underfunded = matches!(
+        cause,
+        RevertCause::InsufficientBalance | RevertCause::InsufficientAllowance
+    );
+    if !underfunded || full_balance_check {
+        return Ok(false);
+    }
+
+    let owner = order.metadata.owner;
+    let sell_token = ERC20::new(order.data.sell_token, simulator.provider());
+    let balance = sell_token.balanceOf(owner);
+    let allowance = sell_token.allowance(owner, simulator.vault_relayer_address());
+    let (balance, allowance) = match tokio::join!(balance.call(), allowance.call()) {
+        (Ok(balance), Ok(allowance)) => (balance, allowance),
+        (Err(err), _) | (_, Err(err)) => {
+            return Err(OrderSimulationError::Infra(
+                anyhow!(err).context("read the owner's sell token state"),
+            ));
+        }
+    };
+    Ok(allowance >= order.data.sell_amount || (!balance.is_zero() && !allowance.is_zero()))
 }
 
 #[cfg(test)]
