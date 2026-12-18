@@ -57,12 +57,13 @@ pub struct BackgroundInitLiquiditySource<L> {
 
 impl<L> BackgroundInitLiquiditySource<L> {
     /// Creates a new liquidity source which might only be initialized at a
-    /// later point in time. If a `reinit_timout` is provided the liquidity
-    /// source will be reinitialized periodically.
+    /// later point in time. A failed init is retried after a delay that starts
+    /// at 1s and doubles up to `max_retry_delay`. If a `reinit_interval` is
+    /// provided the liquidity source will be reinitialized periodically.
     pub fn new<I, F>(
         label: &str,
         init: I,
-        retry_init_timeout: Duration,
+        max_retry_delay: Duration,
         reinit_interval: Option<Duration>,
     ) -> Self
     where
@@ -79,16 +80,20 @@ impl<L> BackgroundInitLiquiditySource<L> {
         let inner_label = label.to_owned();
         tokio::task::spawn(
             async move {
+                let first_retry_delay = Duration::from_secs(1).min(max_retry_delay);
+                let mut retry_delay = first_retry_delay;
                 loop {
                     match init().await {
                         Err(err) => {
                             tracing::warn!(
                                 "failed to initialise liquidity source; next init attempt in \
-                                 {retry_init_timeout:?}: {err:?}"
+                                 {retry_delay:?}: {err:?}"
                             );
-                            tokio::time::sleep(retry_init_timeout).await;
+                            tokio::time::sleep(retry_delay).await;
+                            retry_delay = retry_delay.saturating_mul(2).min(max_retry_delay);
                         }
                         Ok(source) => {
+                            retry_delay = first_retry_delay;
                             *inner.write().await = Some(source);
                             tracing::debug!("successfully (re)initialized liquidity source");
                             Metrics::get()
@@ -147,7 +152,10 @@ mod test {
         super::*,
         futures::FutureExt,
         liquidity_sources::recent_block_cache::Block,
-        std::sync::atomic::{AtomicUsize, Ordering},
+        std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     struct FakeSource;
@@ -222,6 +230,40 @@ mod test {
             .await;
         assert_eq!(liquidity.unwrap_err().to_string(), "I am initialised");
         assert_eq!(gauge.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_delay_doubles_up_to_max() {
+        let start = tokio::time::Instant::now();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+
+        let closure_attempts = attempts.clone();
+        let init = move || {
+            let closure_attempts = closure_attempts.clone();
+            async move {
+                let mut attempts = closure_attempts.lock().unwrap();
+                attempts.push(start.elapsed());
+                if attempts.len() < 5 {
+                    Err(anyhow::anyhow!("init failed"))
+                } else {
+                    Ok(FakeSource)
+                }
+            }
+        };
+
+        let _source = BackgroundInitLiquiditySource::new(
+            "fake_retry_backoff",
+            init,
+            Duration::from_secs(3),
+            None,
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        // Retries wait 1s, 2s, then the 3s cap.
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            [0, 1, 3, 6, 9].map(Duration::from_secs)
+        );
     }
 
     #[tokio::test]
