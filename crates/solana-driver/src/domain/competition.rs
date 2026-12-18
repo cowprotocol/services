@@ -821,13 +821,19 @@ impl Competition {
             .with_tip(self.tip());
 
         let compute_unit_limit = resolved.compute_unit_limit()?;
-        let (estimate, blockhash) = tokio::try_join!(
+        let (estimate, blockhash, locks_vote_account) = tokio::try_join!(
             self.estimate_priority_fee(&resolved, compute_unit_limit),
             async {
                 self.blockchain
                     .blockhash_expiring_at(submission_deadline_slot)
                     .await
                     .map_err(Error::Rpc)
+            },
+            async {
+                Ok(match &self.bundles {
+                    Some(_) => self.locks_vote_account(&resolved.unsigned()?).await,
+                    None => false,
+                })
             },
         )?;
         let transaction = resolved
@@ -836,11 +842,7 @@ impl Competition {
         observe_transaction(&transaction, compute_unit_limit);
         check_size(&transaction)?;
 
-        let (simulated, locks_vote_account) =
-            tokio::join!(self.simulate_settlement(&creations, &transaction), async {
-                self.bundles.is_some() && self.locks_vote_account(&transaction).await
-            });
-        simulated?;
+        self.simulate_settlement(&creations, &transaction).await?;
 
         // `until_slot` starts the send even past the deadline, so a passed
         // deadline is caught here, before the solution is consumed and while
@@ -871,10 +873,11 @@ impl Competition {
         let signature = match &self.bundles {
             // The bundle would never land, but a plain `sendTransaction` to the
             // bundle endpoints goes out over TPU, where a vote account doesn't
-            // matter. So the settlement goes there, behind its creations. No
-            // bundle goes out, so a failed creation proves the settlement
-            // unsent and surfaces as `FailedToCreate`. The landing window
-            // opens before the creations, so they use up part of it.
+            // matter. So the settlement goes there, behind its creations, and
+            // keeps the tip the endpoints require. No bundle goes out, so a
+            // failed creation proves the settlement unsent and surfaces as
+            // `FailedToCreate`. The landing window opens before the creations,
+            // so they use up part of it.
             Some(bundles) if locks_vote_account => {
                 tracing::info!("settlement locks a vote account, sending it without a bundle");
                 self.land_creations(&creations, submission_deadline_slot)
