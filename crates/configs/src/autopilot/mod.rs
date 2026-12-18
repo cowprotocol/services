@@ -335,6 +335,7 @@ mod tests {
     #[test]
     fn deserialize_full_configuration() {
         let toml = r#"
+        simulation-node-url = "http://localhost:8545"
         unsupported-tokens = ["0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"]
         surplus-capturing-jit-order-owners = ["0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"]
         min-order-validity-period = "2m"
@@ -482,6 +483,8 @@ mod tests {
     #[test]
     fn deserialize_configuration_defaults() {
         let toml = r#"
+        simulation-node-url = "http://localhost:8545"
+
         [[drivers]]
         name = "solver1"
         url = "http://localhost:8080"

@@ -103,11 +103,11 @@ pub async fn run(config: Configuration) {
 
     let ethrpc_args = shared::web3::Arguments::from(&config.shared.ethrpc);
     let web3 = shared::web3::web3(&ethrpc_args, &config.shared.node_url, "base");
-    let simulation_web3 = config
-        .shared
-        .simulation_node_url
-        .as_ref()
-        .map(|node_url| shared::web3::web3(&ethrpc_args, node_url, "simulation"));
+    let simulation_web3 = shared::web3::web3(
+        &ethrpc_args,
+        &config.shared.simulation_node_url,
+        "simulation",
+    );
 
     let chain_id = web3
         .provider
@@ -401,27 +401,17 @@ pub async fn run(config: Configuration) {
     let fast_quoter = Arc::new(create_quoter(fast_price_estimator));
 
     let app_data_validator = Validator::new(config.app_data_size_limit);
-    let order_simulator = price_estimator_factory.settlement_simulator().cloned();
+    let order_simulator = price_estimator_factory.settlement_simulator().clone();
 
-    let validator_simulator = order_simulator.clone().map(|settlement_simulator| {
-        let simulator: Arc<dyn shared::order_creation_simulation::OrderSimulating> = Arc::new(
-            shared::order_creation_simulation::OrderCreationSimulator::new(settlement_simulator),
-        );
-        OrderSimulator {
-            simulator,
-            timeout: config.order_simulation_timeout,
-            ignore_legacy_checks_for_lenders: config
-                .order_simulation_ignore_legacy_checks_for_lenders
-                .clone(),
-        }
-    });
-    assert!(
-        validator_simulator.is_some()
-            || config
-                .order_simulation_ignore_legacy_checks_for_lenders
-                .is_empty(),
-        "order-simulation-ignore-legacy-checks-for-lenders requires simulation-node-url"
-    );
+    let validator_simulator = OrderSimulator {
+        simulator: Arc::new(
+            shared::order_creation_simulation::OrderCreationSimulator::new(order_simulator.clone()),
+        ),
+        timeout: config.order_simulation_timeout,
+        ignore_legacy_checks_for_lenders: config
+            .order_simulation_ignore_legacy_checks_for_lenders
+            .clone(),
+    };
 
     // Shared between the fast-path limit-price check in `OrderValidator` and
     // the quote-time volume fee adjustment in `QuoteHandler` so a single

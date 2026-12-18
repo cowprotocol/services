@@ -252,7 +252,7 @@ pub struct Orderbook {
     order_validator: Arc<dyn OrderValidating>,
     app_data: Arc<crate::app_data::Registry>,
     active_order_competition_threshold: u32,
-    order_simulator: Option<SettlementSimulator>,
+    order_simulator: SettlementSimulator,
 }
 
 impl Orderbook {
@@ -265,7 +265,7 @@ impl Orderbook {
         order_validator: Arc<dyn OrderValidating>,
         app_data: Arc<crate::app_data::Registry>,
         active_order_competition_threshold: u32,
-        order_simulator: Option<SettlementSimulator>,
+        order_simulator: SettlementSimulator,
     ) -> Self {
         Metrics::initialize();
         Self {
@@ -629,9 +629,6 @@ impl Orderbook {
         uid: &OrderUid,
         block_number: Option<u64>,
     ) -> Result<Option<OrderSimulationResult>, OrderSimulationError> {
-        let Some(order_simulator) = &self.order_simulator else {
-            return Err(OrderSimulationError::NotEnabled);
-        };
         let Some(order) = self
             .get_order(uid)
             .await
@@ -647,7 +644,8 @@ impl Orderbook {
             ))
         })?;
 
-        let sim = order_simulator
+        let sim = self
+            .order_simulator
             .new_simulation_builder()
             .with_orders([simulation_builder::Order::new(order.data)
                 .with_signature(order.metadata.owner, order.signature)
@@ -691,12 +689,10 @@ impl Orderbook {
         &self,
         request: OrderSimulationRequest,
     ) -> Result<OrderSimulationResult, OrderSimulationError> {
-        let Some(order_simulator) = &self.order_simulator else {
-            return Err(OrderSimulationError::NotEnabled);
-        };
         let app_data_hash = keccak256(&request.app_data);
 
-        let sim = order_simulator
+        let sim = self
+            .order_simulator
             .new_simulation_builder()
             .with_orders([simulation_builder::Order::new(OrderData {
                 sell_token: request.sell_token,
@@ -771,8 +767,6 @@ impl From<LoadSolverCompetitionError> for OrderStatusError {
 
 #[derive(Error, Debug)]
 pub enum OrderSimulationError {
-    #[error("order simulation is not enabled")]
-    NotEnabled,
     #[error("malformed input")]
     MalformedInput(anyhow::Error),
     #[error("simulation could not be created for order")]
@@ -814,6 +808,38 @@ mod tests {
         },
         shared::order_validation::MockOrderValidating,
     };
+
+    /// Simulator for tests that don't simulate. Its provider only answers the
+    /// calls `SettlementSimulator::new` makes.
+    async fn unused_simulator() -> SettlementSimulator {
+        use alloy::{
+            primitives::U64,
+            providers::{Provider, ProviderBuilder, mock::Asserter},
+        };
+
+        let asserter = Asserter::new();
+        // authenticator, vault relayer, domain separator and chain id
+        asserter.push_success(&B256::ZERO);
+        asserter.push_success(&B256::ZERO);
+        asserter.push_success(&B256::ZERO);
+        asserter.push_success(&U64::from(1));
+        let provider = ProviderBuilder::new()
+            .connect_mocked_client(asserter)
+            .erased();
+        SettlementSimulator::new(
+            contracts::GPv2Settlement::Instance::new(Address::ZERO, provider),
+            Address::ZERO,
+            Address::ZERO,
+            Address::ZERO,
+            u64::MAX,
+            Arc::new(balance_overrides::DummyStateOverrider),
+            ethrpc::block_stream::mock_single_block(Default::default()),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
 
     #[test]
     fn quote_only_revealed_after_fill() {
@@ -912,7 +938,7 @@ mod tests {
             settlement_contract: Address::repeat_byte(0xba),
             app_data,
             active_order_competition_threshold: Default::default(),
-            order_simulator: None,
+            order_simulator: unused_simulator().await,
         };
 
         // Different owner

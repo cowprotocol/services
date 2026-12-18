@@ -20,7 +20,6 @@ use {
     configs::canonical_batch::CanonicalBatchInterval,
     contracts::{HooksTrampoline, WETH9},
     eth_domain_types::Receiver,
-    futures::future::OptionFuture,
     model::{
         DomainSeparator,
         interaction::InteractionData,
@@ -453,7 +452,7 @@ pub struct OrderValidator {
     quoter: Arc<dyn OrderQuoting>,
     balance_fetcher: Arc<dyn BalanceFetching>,
     signature_validator: Arc<dyn SignatureValidating>,
-    order_simulator: Option<OrderSimulator>,
+    order_simulator: OrderSimulator,
     limit_order_counter: Arc<dyn LimitOrderCounting>,
     max_limit_orders_per_user: u64,
     app_data_validator: Validator,
@@ -518,7 +517,7 @@ impl OrderValidator {
         quoter: Arc<dyn OrderQuoting>,
         balance_fetcher: Arc<dyn BalanceFetching>,
         signature_validator: Arc<dyn SignatureValidating>,
-        order_simulator: Option<OrderSimulator>,
+        order_simulator: OrderSimulator,
         limit_order_counter: Arc<dyn LimitOrderCounting>,
         max_limit_orders_per_user: u64,
         app_data_validator: Validator,
@@ -1043,9 +1042,11 @@ impl OrderValidating for OrderValidator {
             None
         };
 
-        let simulation_fut = OptionFuture::from(self.order_simulator.as_ref().map(|c| {
-            c.simulate_with_timeout(&preview_order, &full_app_data, order.full_balance_check)
-        }));
+        let simulation_fut = self.order_simulator.simulate_with_timeout(
+            &preview_order,
+            &full_app_data,
+            order.full_balance_check,
+        );
         let transfer_fut = self.ensure_token_is_transferable(&order, owner, &app_data);
 
         let verification_gas_limit = match eip1271_check {
@@ -1053,17 +1054,10 @@ impl OrderValidating for OrderValidator {
                 let signature_fut = self
                     .signature_validator
                     .validate_signature_and_get_additional_gas(check);
-                let (signature_res, simulation_opt, transfer_res) =
+                let (signature_res, simulation, transfer_res) =
                     tokio::join!(signature_fut, simulation_fut, transfer_fut);
 
-                if let Some(simulation) = &simulation_opt {
-                    log_simulation_outcome(
-                        &signature_res,
-                        simulation,
-                        &preview_order,
-                        &full_app_data,
-                    );
-                }
+                log_simulation_outcome(&signature_res, &simulation, &preview_order, &full_app_data);
 
                 let signature_res = signature_res.map_err(|err| match err {
                     SignatureValidationError::Invalid => {
@@ -1075,22 +1069,18 @@ impl OrderValidating for OrderValidator {
                     (Ok(gas_limit), Ok(())) => Ok(gas_limit),
                     (Err(err), _) | (Ok(_), Err(err)) => Err(err),
                 };
-                let ignore_legacy_checks = self
+                if self
                     .order_simulator
-                    .as_ref()
-                    .is_some_and(|simulator| simulator.ignores_legacy_checks_for(&app_data.inner));
-                match simulation_opt {
-                    Some(simulation) if ignore_legacy_checks => {
-                        accept_by_simulation(simulation, checks_res, &preview_order.metadata.uid)?
-                    }
-                    _ => checks_res?,
+                    .ignores_legacy_checks_for(&app_data.inner)
+                {
+                    accept_by_simulation(simulation, checks_res, &preview_order.metadata.uid)?
+                } else {
+                    checks_res?
                 }
             }
             None => {
-                let (simulation_opt, transfer_res) = tokio::join!(simulation_fut, transfer_fut);
-                if let Some(simulation) = simulation_opt {
-                    log_simulation_outcome(&Ok(0), &simulation, &preview_order, &full_app_data);
-                }
+                let (simulation, transfer_res) = tokio::join!(simulation_fut, transfer_fut);
+                log_simulation_outcome(&Ok(0), &simulation, &preview_order, &full_app_data);
                 transfer_res?;
                 0
             }
@@ -1424,7 +1414,6 @@ mod tests {
             providers::{Provider, ProviderBuilder, mock::Asserter},
             signers::local::PrivateKeySigner,
         },
-        futures::FutureExt,
         maplit::hashset,
         mockall::predicate::{always, eq},
         model::{
@@ -1494,7 +1483,7 @@ mod tests {
             Arc::new(MockOrderQuoting::new()),
             Arc::new(MockBalanceFetching::new()),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -1563,7 +1552,7 @@ mod tests {
             Arc::new(MockOrderQuoting::new()),
             Arc::new(MockBalanceFetching::new()),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -1694,7 +1683,7 @@ mod tests {
             Arc::new(MockOrderQuoting::new()),
             Arc::new(MockBalanceFetching::new()),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -1761,7 +1750,7 @@ mod tests {
             Arc::new(MockOrderQuoting::new()),
             Arc::new(MockBalanceFetching::new()),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -1860,7 +1849,7 @@ mod tests {
             Arc::new(MockOrderQuoting::new()),
             Arc::new(MockBalanceFetching::new()),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -1936,7 +1925,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             Arc::new(signature_validating),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             1,
             Default::default(),
@@ -2109,7 +2098,7 @@ mod tests {
             Arc::new(MockOrderQuoting::new()),
             Arc::new(MockBalanceFetching::new()),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(MockLimitOrderCounting::new()),
             0,
             Default::default(),
@@ -2227,7 +2216,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             signature_validating,
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             max_limit_orders_per_user,
             Default::default(),
@@ -2439,7 +2428,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             signature_validating,
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             MAX_LIMIT_ORDERS_PER_USER,
             Default::default(),
@@ -2514,7 +2503,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             signature_validating,
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             MAX_LIMIT_ORDERS_PER_USER,
             Default::default(),
@@ -2577,7 +2566,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -2633,7 +2622,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -2693,7 +2682,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -2759,7 +2748,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -2826,7 +2815,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             1,
             Default::default(),
@@ -2887,7 +2876,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             Arc::new(signature_validator),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -2923,9 +2912,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn allows_insufficient_allowance_and_balance_for_presign_orders() {
-        fn assert_allows_failed_transfer(
+    #[tokio::test]
+    async fn allows_insufficient_allowance_and_balance_for_presign_orders() {
+        async fn assert_allows_failed_transfer(
             create_error: impl Fn() -> TransferSimulationError + Send + 'static,
             is_expected_error: impl Fn(ValidationError) -> bool,
         ) {
@@ -2959,7 +2948,7 @@ mod tests {
                 Arc::new(order_quoter),
                 Arc::new(balance_fetcher),
                 Arc::new(MockSignatureValidating::new()),
-                None,
+                passing_order_simulator(),
                 Arc::new(limit_order_counter),
                 0,
                 Default::default(),
@@ -2996,8 +2985,7 @@ mod tests {
                         Default::default(),
                         None,
                     )
-                    .now_or_never()
-                    .unwrap()
+                    .await
                     .unwrap_err();
                 assert!(is_expected_error(err));
             }
@@ -3009,23 +2997,24 @@ mod tests {
             };
             validator
                 .validate_and_construct_order(order, &Default::default(), Default::default(), None)
-                .now_or_never()
-                .unwrap()
+                .await
                 .unwrap();
         }
 
         assert_allows_failed_transfer(
             || TransferSimulationError::InsufficientAllowance,
             |e| matches!(e, ValidationError::InsufficientAllowance),
-        );
+        )
+        .await;
         assert_allows_failed_transfer(
             || TransferSimulationError::InsufficientBalance,
             |e| matches!(e, ValidationError::InsufficientBalance),
-        );
+        )
+        .await;
     }
 
-    #[test]
-    fn allows_insufficient_balance_for_orders_with_sufficient_flashloan_hint() {
+    #[tokio::test]
+    async fn allows_insufficient_balance_for_orders_with_sufficient_flashloan_hint() {
         let mut order_quoter = MockOrderQuoting::new();
         let mut balance_fetcher = MockBalanceFetching::new();
         order_quoter
@@ -3055,7 +3044,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             Arc::new(MockSignatureValidating::new()),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -3100,8 +3089,7 @@ mod tests {
                 Default::default(),
                 None,
             )
-            .now_or_never()
-            .unwrap()
+            .await
             .unwrap();
 
         // Test with flashloan hint that doesn't cover the sell amount
@@ -3138,8 +3126,7 @@ mod tests {
                 Default::default(),
                 None,
             )
-            .now_or_never()
-            .unwrap();
+            .await;
         assert!(matches!(result, Err(ValidationError::InsufficientBalance)));
 
         // Test with flashloan hint for different token
@@ -3176,8 +3163,7 @@ mod tests {
                 Default::default(),
                 None,
             )
-            .now_or_never()
-            .unwrap();
+            .await;
         assert!(matches!(result, Err(ValidationError::InsufficientBalance)));
     }
 
@@ -3474,7 +3460,7 @@ mod tests {
             Arc::new(order_quoter),
             Arc::new(balance_fetcher),
             Arc::new(signature_validating),
-            None,
+            passing_order_simulator(),
             Arc::new(limit_order_counter),
             0,
             Default::default(),
@@ -3538,9 +3524,21 @@ mod tests {
         }
     }
 
+    /// Order simulator for tests whose outcome doesn't depend on the
+    /// simulation.
+    fn passing_order_simulator() -> OrderSimulator {
+        let mut sim = MockOrderSimulating::new();
+        sim.expect_simulate().returning(|_, _, _| {
+            Ok(SimulationSuccess {
+                eip1271_signature_verification_gas: 0,
+            })
+        });
+        order_simulator(sim)
+    }
+
     fn build_1271_validator(
         signature_validator: MockSignatureValidating,
-        order_simulator: Option<OrderSimulator>,
+        order_simulator: OrderSimulator,
         eip1271_skip_creation_validation: bool,
     ) -> OrderValidator {
         // The quote lookup and balance fetch are off the path under test
@@ -3567,7 +3565,7 @@ mod tests {
         signature_validator: MockSignatureValidating,
         balance_fetcher: MockBalanceFetching,
         order_quoter: MockOrderQuoting,
-        order_simulator: Option<OrderSimulator>,
+        order_simulator: OrderSimulator,
         eip1271_skip_creation_validation: bool,
     ) -> OrderValidator {
         let mut limit_order_counter = MockLimitOrderCounting::new();
@@ -3650,8 +3648,7 @@ mod tests {
                         summary: vec![],
                     }),
                 });
-            let validator =
-                build_1271_validator(signature_validator, Some(order_simulator(sim)), false);
+            let validator = build_1271_validator(signature_validator, order_simulator(sim), false);
             let result = validator
                 .validate_and_construct_order(
                     make_1271_order_creation(),
@@ -3679,8 +3676,7 @@ mod tests {
         let mut sim = MockOrderSimulating::new();
         sim.expect_simulate()
             .returning(|_, _, _| Err(OrderSimulationError::Infra(anyhow!("RPC down"))));
-        let validator =
-            build_1271_validator(signature_validator, Some(order_simulator(sim)), false);
+        let validator = build_1271_validator(signature_validator, order_simulator(sim), false);
         let result = validator
             .validate_and_construct_order(
                 make_1271_order_creation(),
@@ -3709,7 +3705,7 @@ mod tests {
                 summary: vec![],
             })
         });
-        let validator = build_1271_validator(signature_validator, Some(order_simulator(sim)), true);
+        let validator = build_1271_validator(signature_validator, order_simulator(sim), true);
         let result = validator
             .validate_and_construct_order(
                 make_1271_order_creation(),
@@ -3735,8 +3731,7 @@ mod tests {
                 eip1271_signature_verification_gas: 0,
             })
         });
-        let validator =
-            build_1271_validator(signature_validator, Some(order_simulator(sim)), false);
+        let validator = build_1271_validator(signature_validator, order_simulator(sim), false);
 
         let eoa_order = OrderCreation {
             // `from = None` so `verify_owner` accepts the address recovered
@@ -3757,28 +3752,6 @@ mod tests {
             )
             .await;
         // `sim.expect_simulate().times(1)` asserts on drop.
-    }
-
-    #[tokio::test]
-    async fn invalid_signature_rejected_when_simulator_disabled() {
-        let mut signature_validator = MockSignatureValidating::new();
-        signature_validator
-            .expect_validate_signature_and_get_additional_gas()
-            .returning(|_| Err(SignatureValidationError::Invalid));
-        let validator = build_1271_validator(signature_validator, None, false);
-        let err = validator
-            .validate_and_construct_order(
-                make_1271_order_creation(),
-                &DomainSeparator::default(),
-                Default::default(),
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, ValidationError::InvalidEip1271Signature(_)),
-            "got {err:?}"
-        );
     }
 
     const LENDER: Address = Address::repeat_byte(0xaa);
@@ -3864,7 +3837,7 @@ mod tests {
             signature_validator,
             balance_fetcher,
             order_quoter,
-            Some(order_simulator_ignoring_legacy_checks(sim)),
+            order_simulator_ignoring_legacy_checks(sim),
             false,
         );
 
@@ -3985,7 +3958,7 @@ mod tests {
                 ignore_legacy_checks_for_lenders,
                 ..order_simulator(sim)
             };
-            let validator = build_1271_validator(signature_validator, Some(simulator), false);
+            let validator = build_1271_validator(signature_validator, simulator, false);
 
             let result = validator
                 .validate_and_construct_order(

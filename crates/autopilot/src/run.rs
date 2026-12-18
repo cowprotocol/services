@@ -208,11 +208,11 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     let http_factory = HttpClientFactory::from(config.http_client);
     let ethrpc_args = shared::web3::Arguments::from(&config.shared.ethrpc);
     let web3 = shared::web3::web3(&ethrpc_args, &config.shared.node_url, "base");
-    let simulation_web3 = config
-        .shared
-        .simulation_node_url
-        .as_ref()
-        .map(|node_url| shared::web3::web3(&ethrpc_args, node_url, "simulation"));
+    let simulation_web3 = shared::web3::web3(
+        &ethrpc_args,
+        &config.shared.simulation_node_url,
+        "simulation",
+    );
 
     let chain_id = web3
         .provider
@@ -380,7 +380,7 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     };
 
     let price_estimator = price_estimator_factory
-        .price_estimator(
+        .unverified_price_estimator(
             &config
                 .order_quoting
                 .price_estimation_drivers
