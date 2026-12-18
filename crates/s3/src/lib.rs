@@ -1,4 +1,5 @@
-//! Small abstraction over the AWS S3 SDK to upload arbitrary json object to S3.
+//! Small abstraction over the AWS S3 SDK to upload arbitrary json object to S3
+//! and to read objects from it.
 
 use {
     anyhow::{Context, Result, anyhow},
@@ -147,6 +148,40 @@ impl Uploader {
         let mut encoded: Vec<u8> = Vec::with_capacity(bytes.len());
         encoder.read_to_end(&mut encoded).context("gzip encoding")?;
         Ok(encoded)
+    }
+}
+
+/// Reads objects from one S3 bucket, with the credentials of the environment.
+#[derive(Debug, Clone)]
+pub struct Reader {
+    bucket: String,
+    client: Client,
+}
+
+impl Reader {
+    pub async fn new(bucket: String) -> Self {
+        Self {
+            bucket,
+            client: Client::new(&aws_config::from_env().load().await),
+        }
+    }
+
+    /// The content of the object stored under `key`.
+    pub async fn get(&self, key: &str) -> Result<Bytes> {
+        let object = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .with_context(|| format!("could not get s3://{}/{key}", self.bucket))?;
+        let body = object
+            .body
+            .collect()
+            .await
+            .with_context(|| format!("could not read s3://{}/{key}", self.bucket))?;
+        Ok(body.into_bytes())
     }
 }
 

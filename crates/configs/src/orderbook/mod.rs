@@ -1,6 +1,7 @@
 use {
     crate::{
         database::DatabasePoolConfig,
+        dynamic::DynamicConfig,
         fee_engine::FeeEngineConfig,
         fee_factor::FeeFactor,
         http_client::HttpClient,
@@ -141,6 +142,11 @@ pub struct Configuration {
     /// auction's submission deadline block has been reached.
     #[serde(default)]
     pub hide_competition_before_deadline: bool,
+
+    /// Where to read an override of this configuration while the service
+    /// runs, and what it may change. Without it only this configuration
+    /// applies.
+    pub dynamic_config: Option<DynamicConfig>,
 }
 
 impl Configuration {
@@ -157,6 +163,12 @@ impl Configuration {
                 path.as_ref().display()
             )),
         }
+    }
+
+    /// Renders the configuration from parsed TOML, for example a static
+    /// configuration that an override was merged into.
+    pub fn from_table(table: toml::Table) -> anyhow::Result<Self> {
+        table.try_into::<Self>()?.validate()
     }
 
     pub fn validate(self) -> anyhow::Result<Self> {
@@ -234,6 +246,7 @@ pub mod test_util {
                 order_simulation_timeout: Duration::from_secs(2),
                 order_simulation_ignore_legacy_checks_for_lenders: Default::default(),
                 hide_competition_before_deadline: false,
+                dynamic_config: None,
             }
         }
     }
@@ -382,6 +395,52 @@ mod tests {
     }
 
     #[test]
+    fn deserialize_dynamic_config() {
+        let toml = r#"
+        unsupported-tokens = ["0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"]
+        order-simulation-timeout = "3s"
+
+        [order-validation]
+        max-order-validity-period = "30d"
+        same-tokens-policy = "allow-sell"
+
+        [ipfs]
+        gateway = "https://gateway.pinata.cloud/ipfs/"
+        auth-token = "my-secret-key"
+
+        [native-price-estimation]
+        estimators = [[{type = "CoinGecko"}]]
+
+        [order-quoting]
+        price-estimation-drivers = [{ name = "a", url = "http://a:8080" }]
+
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
+        [dynamic-config]
+        source = { s3 = { bucket = "some-bucket", key = "overrides/prod_mainnet.toml" } }
+        poll-interval = "30s"
+        allowed-paths = ["order-quoting.price-estimation-drivers.*.suspended"]
+        "#;
+        let config: Configuration = toml::from_str(toml).unwrap();
+
+        let dynamic_config = config.dynamic_config.as_ref().unwrap();
+        assert_eq!(
+            dynamic_config.source,
+            crate::dynamic::Source::S3 {
+                bucket: "some-bucket".to_string(),
+                key: "overrides/prod_mainnet.toml".to_string(),
+            }
+        );
+        assert_eq!(dynamic_config.poll_interval, Duration::from_secs(30));
+
+        // An override is merged into the parsed file, so the configuration
+        // has to come out of that the way it comes out of the file.
+        let rendered = Configuration::from_table(toml::from_str(toml).unwrap()).unwrap();
+        assert_eq!(format!("{rendered:?}"), format!("{config:?}"));
+    }
+
+    #[test]
     fn roundtrip_serialization() {
         let config = Configuration {
             shared: Default::default(),
@@ -423,6 +482,7 @@ mod tests {
             order_simulation_ignore_legacy_checks_for_lenders: HashSet::from([address!(
                 "87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
             )]),
+            dynamic_config: None,
         };
 
         let serialized = toml::to_string_pretty(&config).unwrap();

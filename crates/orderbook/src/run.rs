@@ -95,6 +95,17 @@ pub async fn start(args: impl Iterator<Item = String>) {
     #[cfg(unix)]
     observe::heap_dump_handler::spawn_heap_dump_handler();
     tracing::info!("file configuration:\n{:#?}", config);
+    if let Some(dynamic) = &config.dynamic_config {
+        // Nothing reads the configuration this gives yet. What an override
+        // would change shows in the logs and metrics of the reloader.
+        dynamic_config::spawn(
+            dynamic,
+            configs::loader::load_toml(&args.config).await,
+            Configuration::from_table,
+        )
+        .await
+        .expect("failed to start reloading the configuration");
+    }
     run(config).await;
 }
 
