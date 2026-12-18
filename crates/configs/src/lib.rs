@@ -2,6 +2,7 @@ pub mod autopilot;
 pub mod balance_cache;
 pub mod canonical_batch;
 pub mod database;
+pub mod dynamic;
 pub mod fee_engine;
 pub mod fee_factor;
 pub mod gas_price_estimation;
