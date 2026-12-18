@@ -33,6 +33,10 @@ const fn default_poll_interval() -> Duration {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct DynamicConfig {
+    /// Names the override in logs and metrics, for example
+    /// `quoter-suspensions`.
+    pub name: String,
+
     /// Where the override is published.
     pub source: Source,
 
@@ -72,15 +76,18 @@ mod tests {
     fn deserializes_the_config() {
         let config: DynamicConfig = toml::from_str(
             r#"
+            name = "some-override"
             source = { file = "override.toml" }
             "#,
         )
         .unwrap();
+        assert_eq!(config.name, "some-override");
         assert_eq!(config.poll_interval, Duration::from_mins(1));
         assert_eq!(config.allowed_paths, AllowList::default());
 
         let config: DynamicConfig = toml::from_str(
             r#"
+            name = "some-override"
             source = { s3 = { bucket = "some-bucket", key = "overrides/prod.toml" } }
             poll-interval = "30s"
             allowed-paths = ["order-quoting.price-estimation-drivers.*.suspended"]

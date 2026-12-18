@@ -1,10 +1,15 @@
 use {
     crate::source::Reader,
     anyhow::{Context, Result, ensure},
-    configs::dynamic::{AllowList, DynamicConfig, merge},
-    std::{sync::Arc, time::Duration},
+    configs::dynamic::{AllowList, DynamicConfig, Path, merge},
+    std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+        time::Duration,
+    },
     tokio::{sync::watch, time::MissedTickBehavior},
     toml::Table,
+    tracing::Instrument,
 };
 
 /// A read of the override that takes longer has failed. The service waits for
@@ -12,150 +17,211 @@ use {
 /// hangs delays the start.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Reads the override now and then every `poll-interval`. The returned channel
-/// holds the configuration to run with: the static configuration `base` with
-/// the override applied, as `render` turns it into `C`.
+/// Reads each override now and then every its `poll-interval`. The returned
+/// channel holds the configuration to run with: the static configuration
+/// `base` with the overrides applied in the order of `configs`, as `render`
+/// turns it into `C`. Where two overrides set the same setting, the later one
+/// wins.
 ///
 /// `C` is the configuration the service runs with. `render` builds it from
 /// parsed TOML, for example `Configuration::from_table` for the orderbook, and
 /// fails if that TOML is not a valid configuration.
 ///
-/// The configuration follows the override as it is read. While none is
-/// published, or it cannot be read, the static configuration applies, as with
-/// an empty override. An override that is rejected leaves the configuration as
-/// it is.
+/// The configuration follows each override as it is read. While one is not
+/// published, or cannot be read, the configuration is rendered without it, as
+/// with an empty override. An override that is rejected leaves the
+/// configuration as it is.
 ///
 /// # Errors
 ///
-/// The source cannot be opened, or `render` fails for the static
-/// configuration.
+/// Two overrides have the same name, a source cannot be opened, or `render`
+/// fails for the static configuration.
 pub async fn spawn<C>(
-    config: &DynamicConfig,
+    configs: &[DynamicConfig],
     base: Table,
     render: impl Fn(Table) -> Result<C> + Send + Sync + 'static,
 ) -> Result<watch::Receiver<Arc<C>>>
 where
     C: Send + Sync + 'static,
 {
-    let mut reloader = Reloader::new(config, base, render).await?;
-    reloader.update().await;
-    let receiver = reloader.sender.subscribe();
-    let poll_interval = config.poll_interval;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(poll_interval);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // the first tick completes immediately
-        interval.tick().await;
-        loop {
+    let mut names = HashSet::new();
+    for config in configs {
+        ensure!(
+            names.insert(&config.name),
+            "two overrides are named {}",
+            config.name
+        );
+        ensure!(
+            !config.poll_interval.is_zero(),
+            "the poll-interval of {} is zero",
+            config.name
+        );
+    }
+    let reloader = Arc::new(Mutex::new(Reloader::new(configs, base, render)?));
+    let receiver = reloader.lock().unwrap().sender.subscribe();
+    for (index, config) in configs.iter().enumerate() {
+        let source = Reader::open(&config.source).await?;
+        let span = tracing::info_span!("dynamic_config", name = %config.name);
+        read(&reloader, index, &source)
+            .instrument(span.clone())
+            .await;
+        let reloader = reloader.clone();
+        let poll_interval = config.poll_interval;
+        let follow = async move {
+            let mut interval = tokio::time::interval(poll_interval);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // the first tick completes immediately
             interval.tick().await;
-            reloader.update().await;
-        }
-    });
+            loop {
+                interval.tick().await;
+                read(&reloader, index, &source).await;
+            }
+        };
+        tokio::spawn(follow.instrument(span));
+    }
     Ok(receiver)
 }
 
-/// Follows the override of a service that runs with the configuration `C`.
+/// Reads override `index` from `source` once and applies what it reads.
+async fn read<C>(reloader: &Mutex<Reloader<C>>, index: usize, source: &Reader) {
+    let read = tokio::time::timeout(READ_TIMEOUT, source.read())
+        .await
+        .context("timed out")
+        .and_then(|read| read);
+    reloader.lock().unwrap().update(index, read);
+}
+
+/// Follows the overrides of a service that runs with the configuration `C`.
 struct Reloader<C> {
-    source: Reader,
-    allowed: AllowList,
     /// The static configuration, as parsed TOML.
     base: Table,
+    /// The overrides, in the order they are applied.
+    overrides: Vec<Override>,
     /// Builds the configuration the service runs with from parsed TOML: the
-    /// static configuration, with or without an override merged into it.
+    /// static configuration, with or without overrides merged into it.
     render: Box<dyn Fn(Table) -> Result<C> + Send + Sync>,
-    /// `base`, rendered.
-    static_config: Arc<C>,
-    /// The override the published configuration was rendered with. Empty while
-    /// the static configuration applies.
-    applied: Table,
     sender: watch::Sender<Arc<C>>,
     metrics: &'static Metrics,
 }
 
+/// The settings an override sets, and its entries that are skipped.
+type Changes = (Vec<(Path, toml::Value)>, Vec<Path>);
+
+/// An override and what of it the published configuration was rendered with.
+struct Override {
+    name: String,
+    allowed: AllowList,
+    /// Empty while the override is not applied.
+    applied: Table,
+}
+
 impl<C> Reloader<C> {
-    async fn new(
-        config: &DynamicConfig,
+    fn new(
+        configs: &[DynamicConfig],
         base: Table,
         render: impl Fn(Table) -> Result<C> + Send + Sync + 'static,
     ) -> Result<Self> {
-        ensure!(!config.poll_interval.is_zero(), "poll-interval is zero");
         let static_config =
-            Arc::new(render(base.clone()).context("could not render the static configuration")?);
+            render(base.clone()).context("could not render the static configuration")?;
+        let overrides = configs
+            .iter()
+            .map(|config| Override {
+                name: config.name.clone(),
+                allowed: config.allowed_paths.clone(),
+                applied: Table::new(),
+            })
+            .collect();
         Ok(Self {
-            source: Reader::open(&config.source).await?,
-            allowed: config.allowed_paths.clone(),
             base,
+            overrides,
             render: Box::new(render),
-            sender: watch::Sender::new(static_config.clone()),
-            static_config,
-            applied: Table::new(),
+            sender: watch::Sender::new(Arc::new(static_config)),
             metrics: Metrics::instance(observe::metrics::get_storage_registry()).unwrap(),
         })
     }
 
-    /// Reads the override once and publishes the configuration if the override
+    /// Publishes the configuration if what a read of override `index` gave
     /// changes it.
-    async fn update(&mut self) {
-        let read = tokio::time::timeout(READ_TIMEOUT, self.source.read())
-            .await
-            .context("timed out")
-            .and_then(|read| read);
+    fn update(&mut self, index: usize, read: Result<Option<String>>) {
         let reload = match read {
-            Ok(Some(document)) => self.apply(&document).unwrap_or_else(|err| {
+            Ok(Some(document)) => self.apply(index, &document).unwrap_or_else(|err| {
                 tracing::warn!(?err, "rejected the configuration override");
                 Reload::Rejected
             }),
             Ok(None) => {
                 tracing::debug!("no configuration override is published");
-                self.reset();
+                self.reset(index);
                 Reload::Absent
             }
             Err(err) => {
                 tracing::warn!(?err, "could not read the configuration override");
-                self.reset();
+                self.reset(index);
                 Reload::Unreadable
             }
         };
         self.metrics
             .reloads
-            .with_label_values(&[reload.label()])
+            .with_label_values(&[&self.overrides[index].name, reload.label()])
             .inc();
     }
 
-    /// Goes back to the static configuration.
-    fn reset(&mut self) {
-        if self.applied.is_empty() {
+    /// Renders the configuration without override `index`.
+    fn reset(&mut self, index: usize) {
+        if self.overrides[index].applied.is_empty() {
             return;
         }
-        tracing::warn!("dropped the configuration override, back to the static configuration");
-        self.applied = Table::new();
-        self.metrics.overridden_settings.set(0);
-        self.sender.send_replace(self.static_config.clone());
+        match self.publish(index, Table::new()) {
+            Ok(_) => tracing::warn!("dropped the configuration override"),
+            Err(err) => tracing::error!(?err, "could not drop the configuration override"),
+        }
     }
 
-    /// Applies the override in `document` unless it is the applied one.
-    fn apply(&mut self, document: &str) -> Result<Reload> {
+    /// Applies the override in `document` as override `index` unless it is the
+    /// applied one.
+    fn apply(&mut self, index: usize, document: &str) -> Result<Reload> {
         let overrides: Table = toml::from_str(document).context("not valid TOML")?;
-        if overrides == self.applied {
+        if overrides == self.overrides[index].applied {
             return Ok(Reload::Unchanged);
         }
-
-        let merged = merge(&self.base, &overrides, &self.allowed)?;
-        let config = (self.render)(merged.config)
-            .context("the configuration is not valid with the override")?;
-        let settings: Vec<_> = merged
-            .settings
+        let (settings, skipped) = self.publish(index, overrides)?;
+        let settings: Vec<_> = settings
             .iter()
             .map(|(path, value)| format!("{path} = {value}"))
             .collect();
-        let skipped: Vec<_> = merged.unknown.iter().map(ToString::to_string).collect();
+        let skipped: Vec<_> = skipped.iter().map(ToString::to_string).collect();
         tracing::info!(?settings, ?skipped, "applying a configuration override");
-        self.applied = overrides;
+        Ok(Reload::Applied)
+    }
+
+    /// Publishes the configuration rendered with `overrides` in place of
+    /// override `index`, and returns the settings these set and the entries
+    /// they skip. Nothing changes if the configuration cannot be rendered.
+    fn publish(&mut self, index: usize, overrides: Table) -> Result<Changes> {
+        let mut config = self.base.clone();
+        let mut changes = (vec![], vec![]);
+        for (other, entry) in self.overrides.iter().enumerate() {
+            let applied = if other == index {
+                &overrides
+            } else {
+                &entry.applied
+            };
+            let merged = merge(&config, applied, &entry.allowed)
+                .with_context(|| format!("could not merge {}", entry.name))?;
+            config = merged.config;
+            if other == index {
+                changes = (merged.settings, merged.unknown);
+            }
+        }
+        let config =
+            (self.render)(config).context("the configuration is not valid with the override")?;
+        let name = &self.overrides[index].name;
         self.metrics
             .overridden_settings
-            .set(merged.settings.len().try_into().unwrap_or(u64::MAX));
+            .with_label_values(&[name])
+            .set(changes.0.len().try_into().unwrap_or(u64::MAX));
+        self.overrides[index].applied = overrides;
         self.sender.send_replace(Arc::new(config));
-        Ok(Reload::Applied)
+        Ok(changes)
     }
 }
 
@@ -168,9 +234,9 @@ enum Reload {
     Unchanged,
     /// The override is rejected. The configuration stays as it is.
     Rejected,
-    /// No override is published. The static configuration applies.
+    /// No override is published. The configuration is rendered without it.
     Absent,
-    /// The override cannot be read. The static configuration applies.
+    /// The override cannot be read. The configuration is rendered without it.
     Unreadable,
 }
 
@@ -190,13 +256,14 @@ impl Reload {
 #[derive(prometheus_metric_storage::MetricStorage)]
 #[metric(subsystem = "dynamic_config")]
 struct Metrics {
-    /// Reads of the configuration override, by what came of them.
-    #[metric(labels("result"))]
+    /// Reads of each configuration override, by what came of them.
+    #[metric(labels("name", "result"))]
     reloads: prometheus::IntCounterVec,
 
-    /// Settings that the applied configuration override sets. 0 while the
-    /// static configuration applies.
-    overridden_settings: prometheus::core::GenericGauge<prometheus::core::AtomicU64>,
+    /// Settings that each applied configuration override sets. 0 while it is
+    /// not applied.
+    #[metric(labels("name"))]
+    overridden_settings: prometheus::core::GenericGaugeVec<prometheus::core::AtomicU64>,
 }
 
 #[cfg(test)]
@@ -217,6 +284,7 @@ mod tests {
 
     struct Setup {
         directory: tempfile::TempDir,
+        source: Reader,
         reloader: Reloader<Config>,
         config: watch::Receiver<Arc<Config>>,
     }
@@ -226,26 +294,34 @@ mod tests {
         async fn new() -> Self {
             let directory = tempfile::tempdir().unwrap();
             let config = DynamicConfig {
+                name: "test".to_string(),
                 source: Source::File(directory.path().join("override.toml")),
                 poll_interval: Duration::from_mins(1),
                 allowed_paths: AllowList::from(["limit"]),
             };
-            let reloader = Reloader::new(&config, toml::from_str(BASE).unwrap(), |table| {
+            let source = Reader::open(&config.source).await.unwrap();
+            let reloader = Reloader::new(&[config], toml::from_str(BASE).unwrap(), |table| {
                 Ok(table.try_into()?)
             })
-            .await
             .unwrap();
             Self {
                 config: reloader.sender.subscribe(),
                 reloader,
+                source,
                 directory,
             }
+        }
+
+        /// Reads the override.
+        async fn read(&mut self) {
+            let read = self.source.read().await;
+            self.reloader.update(0, read);
         }
 
         /// Publishes `document` as the override and reads it.
         async fn publish(&mut self, document: &str) {
             std::fs::write(self.directory.path().join("override.toml"), document).unwrap();
-            self.reloader.update().await;
+            self.read().await;
         }
 
         fn limit(&self) -> u32 {
@@ -256,7 +332,7 @@ mod tests {
     #[tokio::test]
     async fn the_static_configuration_applies_without_an_override() {
         let mut setup = Setup::new().await;
-        setup.reloader.update().await;
+        setup.read().await;
         assert_eq!(
             **setup.config.borrow(),
             Config {
@@ -316,9 +392,9 @@ mod tests {
         setup.publish("limit = 5").await;
         std::fs::remove_file(setup.directory.path().join("override.toml")).unwrap();
 
-        setup.reloader.update().await;
+        setup.read().await;
         assert_eq!(setup.limit(), 1);
-        assert!(setup.reloader.applied.is_empty());
+        assert!(setup.reloader.overrides[0].applied.is_empty());
 
         setup.publish("limit = 5").await;
         assert_eq!(setup.limit(), 5);
@@ -338,13 +414,60 @@ mod tests {
     #[tokio::test]
     async fn needs_a_static_configuration_that_renders() {
         let config = DynamicConfig {
+            name: "test".to_string(),
             source: Source::File("override.toml".into()),
             poll_interval: Duration::from_mins(1),
             allowed_paths: AllowList::default(),
         };
         let render = |table: Table| Ok(table.try_into::<Config>()?);
+        assert!(Reloader::new(&[config], toml::from_str("limit = 1").unwrap(), render).is_err());
+    }
+
+    #[test]
+    fn applies_the_overrides_in_their_order() {
+        let config = |name: &str| DynamicConfig {
+            name: name.to_string(),
+            source: Source::File("override.toml".into()),
+            poll_interval: Duration::from_mins(1),
+            allowed_paths: AllowList::from(["limit", "mode"]),
+        };
+        let render = |table: Table| Ok(table.try_into::<Config>()?);
+        let base = toml::from_str(BASE).unwrap();
+        let mut reloader =
+            Reloader::new(&[config("first"), config("second")], base, render).unwrap();
+        let config = reloader.sender.subscribe();
+        let publish = |reloader: &mut Reloader<Config>, index, document: &str| {
+            reloader.update(index, Ok(Some(document.to_string())));
+        };
+        let expected = |limit, mode: &str| Config {
+            limit,
+            mode: mode.to_string(),
+        };
+
+        publish(&mut reloader, 0, "limit = 5\nmode = \"first\"");
+        publish(&mut reloader, 1, "limit = 7");
+        assert_eq!(**config.borrow(), expected(7, "first"));
+
+        // rejected together with the first
+        publish(&mut reloader, 1, "mode = 3");
+        assert_eq!(**config.borrow(), expected(7, "first"));
+
+        reloader.update(1, Ok(None));
+        assert_eq!(**config.borrow(), expected(5, "first"));
+    }
+
+    #[tokio::test]
+    async fn the_overrides_have_different_names() {
+        let config = DynamicConfig {
+            name: "same".to_string(),
+            source: Source::File("override.toml".into()),
+            poll_interval: Duration::from_mins(1),
+            allowed_paths: AllowList::default(),
+        };
+        let render = |table: Table| Ok(table.try_into::<Config>()?);
+        let configs = [config.clone(), config];
         assert!(
-            Reloader::new(&config, toml::from_str("limit = 1").unwrap(), render)
+            spawn(&configs, toml::from_str(BASE).unwrap(), render)
                 .await
                 .is_err()
         );

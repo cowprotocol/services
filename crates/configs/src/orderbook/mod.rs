@@ -143,10 +143,11 @@ pub struct Configuration {
     #[serde(default)]
     pub hide_competition_before_deadline: bool,
 
-    /// Where to read an override of this configuration while the service
-    /// runs, and what it may change. Without it only this configuration
-    /// applies.
-    pub dynamic_config: Option<DynamicConfig>,
+    /// Where to read overrides of this configuration while the service runs,
+    /// and what each may change. They are applied in this order. Without one
+    /// only this configuration applies.
+    #[serde(default)]
+    pub dynamic_config: Vec<DynamicConfig>,
 }
 
 impl Configuration {
@@ -246,7 +247,7 @@ pub mod test_util {
                 order_simulation_timeout: Duration::from_secs(2),
                 order_simulation_ignore_legacy_checks_for_lenders: Default::default(),
                 hide_competition_before_deadline: false,
-                dynamic_config: None,
+                dynamic_config: vec![],
             }
         }
     }
@@ -417,14 +418,17 @@ mod tests {
         [fee-engine]
         usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 
-        [dynamic-config]
+        [[dynamic-config]]
+        name = "quoter-suspensions"
         source = { s3 = { bucket = "some-bucket", key = "overrides/prod_mainnet.toml" } }
         poll-interval = "30s"
         allowed-paths = ["order-quoting.price-estimation-drivers.*.suspended"]
         "#;
         let config: Configuration = toml::from_str(toml).unwrap();
 
-        let dynamic_config = config.dynamic_config.as_ref().unwrap();
+        let [dynamic_config] = config.dynamic_config.as_slice() else {
+            panic!("one dynamic config");
+        };
         assert_eq!(
             dynamic_config.source,
             crate::dynamic::Source::S3 {
@@ -482,7 +486,7 @@ mod tests {
             order_simulation_ignore_legacy_checks_for_lenders: HashSet::from([address!(
                 "87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
             )]),
-            dynamic_config: None,
+            dynamic_config: vec![],
         };
 
         let serialized = toml::to_string_pretty(&config).unwrap();
