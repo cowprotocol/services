@@ -79,7 +79,8 @@ pub struct PriceEstimatorFactory {
     quote_ids: Arc<QuoteIdAllocator>,
     settlement_simulator: Option<SettlementSimulator>,
     trade_verifier: Option<Arc<dyn TradeVerifying>>,
-    estimators: HashMap<String, EstimatorEntry>,
+    /// The estimators of each driver by its name, with the URL they call.
+    estimators: HashMap<String, (PartiallyRedactedUrl, EstimatorEntry)>,
 }
 
 impl PriceEstimatorFactory {
@@ -317,17 +318,24 @@ impl PriceEstimatorFactory {
         }
     }
 
+    /// The estimators of `solver`. A driver keeps its estimators while its URL
+    /// stays the same.
     fn get_estimator(&mut self, solver: &ExternalSolver) -> Result<&EstimatorEntry> {
-        let params = ExternalEstimatorParams {
-            driver: solver.url.clone(),
-        };
-        if !self.estimators.contains_key(&solver.name) {
+        let cached = self
+            .estimators
+            .get(&solver.name)
+            .is_some_and(|(url, _)| *url == solver.url);
+        if !cached {
+            let params = ExternalEstimatorParams {
+                driver: solver.url.clone(),
+            };
             let estimator =
                 self.create_estimator_entry::<ExternalPriceEstimator>(&solver.name, params)?;
-            self.estimators.insert(solver.name.clone(), estimator);
+            self.estimators
+                .insert(solver.name.clone(), (solver.url.clone(), estimator));
         }
 
-        Ok(&self.estimators[&solver.name])
+        Ok(&self.estimators[&solver.name].1)
     }
 
     fn get_estimators(
