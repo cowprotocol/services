@@ -1,0 +1,449 @@
+use {
+    super::{AllowList, Error, Path},
+    toml::{Table, Value},
+};
+
+/// The key that identifies the entries of a list of named tables.
+const NAME: &str = "name";
+
+/// A static configuration with an override applied to it.
+#[derive(Debug, PartialEq)]
+pub struct Merged {
+    pub config: Table,
+    /// The settings the override sets, with their new values.
+    pub settings: Vec<(Path, Value)>,
+    /// Entries of lists of named tables that the override addresses and the
+    /// static configuration does not have. Their settings are not applied.
+    pub unknown: Vec<Path>,
+}
+
+/// Applies `overrides` to the static configuration `base`:
+///
+/// - A table is merged key by key.
+/// - A list of named tables addresses the entries of the static list by their
+///   `name`. Each entry is merged into the entry with its name. It cannot add
+///   an entry: an entry the static list does not have is skipped, so that an
+///   override outlives the removal of an entry it mentions.
+/// - Any other value replaces the static one.
+///
+/// # Errors
+///
+/// Nothing is applied if the override sets a value that `allowed` does not
+/// list, also in an entry that is skipped.
+pub fn merge(base: &Table, overrides: &Table, allowed: &AllowList) -> Result<Merged, Error> {
+    let mut config = base.clone();
+    let mut merge = Merge {
+        allowed,
+        path: Path::default(),
+        settings: vec![],
+        unknown: vec![],
+    };
+    merge.table(&mut config, overrides)?;
+    Ok(Merged {
+        config,
+        settings: merge.settings,
+        unknown: merge.unknown,
+    })
+}
+
+struct Merge<'a> {
+    allowed: &'a AllowList,
+    /// Where the value that is being merged is in the configuration.
+    path: Path,
+    settings: Vec<(Path, Value)>,
+    unknown: Vec<Path>,
+}
+
+impl Merge<'_> {
+    fn table(&mut self, base: &mut Table, overrides: &Table) -> Result<(), Error> {
+        for (key, value) in overrides {
+            self.path.push(key);
+            self.value(base, key, value)?;
+            self.path.pop();
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, base: &mut Table, key: &str, value: &Value) -> Result<(), Error> {
+        match value {
+            Value::Table(overrides) => match base.get_mut(key) {
+                Some(Value::Table(base)) => self.table(base, overrides),
+                Some(_) => Err(Error::Mismatch(self.path.clone())),
+                None => {
+                    // Only a setting brings a table into being. An empty table
+                    // sets nothing that could be checked, yet could turn on a
+                    // section in which every key is optional.
+                    let mut added = Table::new();
+                    self.table(&mut added, overrides)?;
+                    if !added.is_empty() {
+                        base.insert(key.to_string(), Value::Table(added));
+                    }
+                    Ok(())
+                }
+            },
+            Value::Array(overrides) if !overrides.is_empty() && is_named(overrides) => {
+                match base.get_mut(key) {
+                    Some(Value::Array(base)) if is_named(base) => self.named(base, overrides),
+                    Some(_) => Err(Error::Mismatch(self.path.clone())),
+                    None => self.named(&mut [], overrides),
+                }
+            }
+            _ => {
+                if matches!(base.get(key), Some(Value::Table(_))) {
+                    return Err(Error::Mismatch(self.path.clone()));
+                }
+                if !self.allowed.allows(&self.path) {
+                    return Err(Error::NotAllowed(self.path.clone()));
+                }
+                base.insert(key.to_string(), value.clone());
+                self.settings.push((self.path.clone(), value.clone()));
+                Ok(())
+            }
+        }
+    }
+
+    fn named(&mut self, base: &mut [Value], overrides: &[Value]) -> Result<(), Error> {
+        for entry in overrides {
+            let mut settings = entry.as_table().expect("checked by is_named").clone();
+            let Some(Value::String(name)) = settings.remove(NAME) else {
+                unreachable!("checked by is_named");
+            };
+            self.path.push(&name);
+            self.entry(base, &name, &settings)?;
+            self.path.pop();
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self, base: &mut [Value], name: &str, settings: &Table) -> Result<(), Error> {
+        let mut named = base
+            .iter_mut()
+            .filter(|entry| name_of(entry) == Some(name))
+            .filter_map(Value::as_table_mut);
+        let entry = named.next();
+        if named.next().is_some() {
+            return Err(Error::Ambiguous(self.path.clone()));
+        }
+        if let Some(entry) = entry {
+            return self.table(entry, settings);
+        }
+
+        // The settings are dropped, but they still have to be allowed.
+        let applied = self.settings.len();
+        let unknown = self.unknown.len();
+        self.table(&mut Table::new(), settings)?;
+        self.settings.truncate(applied);
+        self.unknown.truncate(unknown);
+        self.unknown.push(self.path.clone());
+        Ok(())
+    }
+}
+
+fn name_of(entry: &Value) -> Option<&str> {
+    entry.as_table()?.get(NAME)?.as_str()
+}
+
+fn is_named(list: &[Value]) -> bool {
+    list.iter().all(|entry| name_of(entry).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+        bind-address = "0.0.0.0:8080"
+        unsupported-tokens = ["0x01"]
+
+        [database]
+        max-connections = 10
+
+        [order-quoting]
+        fast-path-quote-validity = "30s"
+
+        [[order-quoting.price-estimation-drivers]]
+        name = "a"
+        url = "http://a"
+
+        [[order-quoting.price-estimation-drivers]]
+        name = "b"
+        url = "http://b"
+        suspended = false
+    "#;
+
+    const DRIVER_SUSPENDED: &str = "order-quoting.price-estimation-drivers.*.suspended";
+
+    fn table(toml: &str) -> Table {
+        toml::from_str(toml).unwrap()
+    }
+
+    fn merged<const N: usize>(overrides: &str, allowed: [&str; N]) -> Result<Merged, Error> {
+        merge(&table(BASE), &table(overrides), &AllowList::from(allowed))
+    }
+
+    #[test]
+    fn an_empty_override_changes_nothing() {
+        let merged = merged("", []).unwrap();
+        assert_eq!(merged.config, table(BASE));
+        assert!(merged.settings.is_empty());
+        assert!(merged.unknown.is_empty());
+    }
+
+    #[test]
+    fn sets_keys_of_named_entries() {
+        let merged = merged(
+            r#"
+            [[order-quoting.price-estimation-drivers]]
+            name = "b"
+            suspended = true
+
+            [[order-quoting.price-estimation-drivers]]
+            name = "a"
+            suspended = true
+            "#,
+            [DRIVER_SUSPENDED],
+        )
+        .unwrap();
+        assert_eq!(
+            merged.config,
+            table(
+                r#"
+                bind-address = "0.0.0.0:8080"
+                unsupported-tokens = ["0x01"]
+
+                [database]
+                max-connections = 10
+
+                [order-quoting]
+                fast-path-quote-validity = "30s"
+
+                [[order-quoting.price-estimation-drivers]]
+                name = "a"
+                url = "http://a"
+                suspended = true
+
+                [[order-quoting.price-estimation-drivers]]
+                name = "b"
+                url = "http://b"
+                suspended = true
+                "#
+            )
+        );
+        assert_eq!(
+            merged.settings,
+            [
+                (
+                    Path::from([
+                        "order-quoting",
+                        "price-estimation-drivers",
+                        "b",
+                        "suspended"
+                    ]),
+                    Value::Boolean(true)
+                ),
+                (
+                    Path::from([
+                        "order-quoting",
+                        "price-estimation-drivers",
+                        "a",
+                        "suspended"
+                    ]),
+                    Value::Boolean(true)
+                ),
+            ]
+        );
+        assert!(merged.unknown.is_empty());
+    }
+
+    #[test]
+    fn merges_tables_and_replaces_other_values() {
+        let merged = merged(
+            r#"
+            unsupported-tokens = ["0x02", "0x03"]
+
+            [database]
+            max-connections = 20
+            min-connections = 2
+
+            [ipfs]
+            gateway = "http://ipfs"
+            "#,
+            ["unsupported-tokens", "database.*", "ipfs.gateway"],
+        )
+        .unwrap();
+        let config = merged.config;
+        assert_eq!(
+            config["unsupported-tokens"],
+            table(r#"v = ["0x02", "0x03"]"#)["v"]
+        );
+        assert_eq!(
+            config["database"],
+            Value::Table(table("max-connections = 20\nmin-connections = 2"))
+        );
+        assert_eq!(
+            config["ipfs"],
+            Value::Table(table(r#"gateway = "http://ipfs""#))
+        );
+        assert_eq!(config["bind-address"].as_str(), Some("0.0.0.0:8080"));
+        assert_eq!(merged.settings.len(), 4);
+    }
+
+    #[test]
+    fn rejects_settings_that_are_not_allowed() {
+        let cases = [
+            (
+                r#"bind-address = "0.0.0.0:1""#,
+                Path::from(["bind-address"]),
+            ),
+            (
+                "[database]\nmax-connections = 20",
+                Path::from(["database", "max-connections"]),
+            ),
+            (
+                r#"
+                [[order-quoting.price-estimation-drivers]]
+                name = "a"
+                suspended = true
+                url = "http://elsewhere"
+                "#,
+                Path::from(["order-quoting", "price-estimation-drivers", "a", "url"]),
+            ),
+            // a table that is new still needs each of its keys allowed
+            (
+                r#"ipfs = { gateway = "http://ipfs" }"#,
+                Path::from(["ipfs", "gateway"]),
+            ),
+            // lists without names are replaced as a whole
+            (
+                "order-quoting.price-estimation-drivers = []",
+                Path::from(["order-quoting", "price-estimation-drivers"]),
+            ),
+            (
+                r#"order-quoting.price-estimation-drivers = [{ url = "http://c" }]"#,
+                Path::from(["order-quoting", "price-estimation-drivers"]),
+            ),
+        ];
+        for (overrides, path) in cases {
+            assert_eq!(
+                merged(overrides, [DRIVER_SUSPENDED]),
+                Err(Error::NotAllowed(path)),
+                "{overrides}"
+            );
+        }
+    }
+
+    #[test]
+    fn skips_entries_the_static_configuration_does_not_have() {
+        let merged = merged(
+            r#"
+            [[order-quoting.price-estimation-drivers]]
+            name = "removed"
+            suspended = true
+
+            [[order-quoting.price-estimation-drivers]]
+            name = "a"
+            suspended = true
+
+            [[native-price-estimation.estimators]]
+            name = "never-existed"
+            suspended = true
+            "#,
+            [
+                DRIVER_SUSPENDED,
+                "native-price-estimation.estimators.*.suspended",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            merged.unknown,
+            [
+                Path::from(["native-price-estimation", "estimators", "never-existed"]),
+                Path::from(["order-quoting", "price-estimation-drivers", "removed"]),
+            ]
+        );
+        assert_eq!(
+            merged.settings,
+            [(
+                Path::from([
+                    "order-quoting",
+                    "price-estimation-drivers",
+                    "a",
+                    "suspended"
+                ]),
+                Value::Boolean(true)
+            )]
+        );
+        let drivers = merged.config["order-quoting"]["price-estimation-drivers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(drivers.len(), 2);
+        assert!(!merged.config.contains_key("native-price-estimation"));
+    }
+
+    #[test]
+    fn a_skipped_entry_is_still_checked() {
+        assert_eq!(
+            merged(
+                r#"
+                [[order-quoting.price-estimation-drivers]]
+                name = "c"
+                url = "http://c"
+                "#,
+                [DRIVER_SUSPENDED],
+            ),
+            Err(Error::NotAllowed(Path::from([
+                "order-quoting",
+                "price-estimation-drivers",
+                "c",
+                "url"
+            ])))
+        );
+    }
+
+    #[test]
+    fn an_empty_table_does_not_add_a_section() {
+        let merged = merged("[ipfs]\n[order-quoting.limits]", ["ipfs.*"]).unwrap();
+        assert_eq!(merged.config, table(BASE));
+    }
+
+    #[test]
+    fn rejects_values_of_another_kind() {
+        let cases = [
+            ("database = 5", Path::from(["database"])),
+            ("bind-address = { port = 1 }", Path::from(["bind-address"])),
+            (
+                r#"unsupported-tokens = [{ name = "a" }]"#,
+                Path::from(["unsupported-tokens"]),
+            ),
+            (r#"database = [{ name = "a" }]"#, Path::from(["database"])),
+        ];
+        for (overrides, path) in cases {
+            assert_eq!(
+                merged(
+                    overrides,
+                    ["database", "bind-address.port", "unsupported-tokens"]
+                ),
+                Err(Error::Mismatch(path)),
+                "{overrides}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_name_the_static_configuration_has_twice() {
+        let base = table(
+            r#"
+            [[drivers]]
+            name = "a"
+
+            [[drivers]]
+            name = "a"
+            "#,
+        );
+        let overrides = table("drivers = [{ name = \"a\", suspended = true }]");
+        assert_eq!(
+            merge(&base, &overrides, &AllowList::from(["drivers.*.suspended"])),
+            Err(Error::Ambiguous(Path::from(["drivers", "a"])))
+        );
+    }
+}
