@@ -4657,6 +4657,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "dynamic-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "configs",
+ "observe",
+ "prometheus",
+ "prometheus-metric-storage",
+ "s3",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "e2e"
 version = "1.0.0"
 dependencies = [
@@ -7122,6 +7139,7 @@ dependencies = [
  "const-hex",
  "contracts",
  "database",
+ "dynamic-config",
  "eth-domain-types",
  "ethrpc",
  "event-bus-dto",

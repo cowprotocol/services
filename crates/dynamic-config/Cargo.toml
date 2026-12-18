@@ -1,0 +1,27 @@
+[package]
+name = "dynamic-config"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+s3 = ["dep:s3"]
+
+[dependencies]
+anyhow = { workspace = true }
+configs = { workspace = true }
+observe = { workspace = true }
+prometheus = { workspace = true }
+prometheus-metric-storage = { workspace = true }
+s3 = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+configs = { workspace = true, features = ["test-util"] }
+serde = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
+
+[lints]
+workspace = true
