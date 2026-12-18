@@ -86,13 +86,15 @@ async fn local_node_order_creation_simulation_explains_reverts() {
 
 /// The order creation simulation pins reverts on the first thing that went
 /// wrong, and judges the sell token balance and allowance after the pre-hooks
-/// ran.
+/// ran. It still accepts orders of owners who aren't fully funded yet but
+/// approved all sell tokens, or hold and approved some, without hooks.
 async fn order_creation_simulation_explains_reverts(web3: Web3) {
     let mut onchain = OnchainComponents::deploy(web3.clone()).await;
     let [
         trader,
         unapproved,
         unfunded,
+        underapproved,
         hook_funded,
         funder,
         safe_owner,
@@ -104,12 +106,17 @@ async fn order_creation_simulation_explains_reverts(web3: Web3) {
     let sell_amount = 1u64.eth();
     let contracts = onchain.contracts();
 
-    for account in [&trader, &unapproved] {
+    for account in [&trader, &unapproved, &underapproved] {
         token.mint(account.address(), sell_amount).await;
     }
-    for account in [&trader, &unfunded] {
+    for (account, allowance) in [
+        (&trader, sell_amount),
+        (&unfunded, sell_amount),
+        (&underapproved, U256::ONE),
+        (&hook_funded, U256::ONE),
+    ] {
         token
-            .approve(contracts.allowance, sell_amount)
+            .approve(contracts.allowance, allowance)
             .from(account.address())
             .send_and_watch()
             .await
@@ -124,8 +131,8 @@ async fn order_creation_simulation_explains_reverts(web3: Web3) {
             .to_vec(),
         gas_limit: 100_000,
     };
-    // `hook_funded` holds no tokens and didn't approve any. Its pre-hook pulls
-    // the sell tokens in from `funder`, so only the allowance is missing.
+    // `hook_funded` holds no tokens and approved a single one. Its pre-hook
+    // pulls the sell tokens in from `funder`, so only the allowance is missing.
     token.mint(funder.address(), sell_amount).await;
     token
         .approve(*contracts.hooks.address(), sell_amount)
@@ -172,15 +179,32 @@ async fn order_creation_simulation_explains_reverts(web3: Web3) {
             .await,
         RevertCause::InsufficientAllowance
     );
+    // Not funded yet, but it approved all the sell tokens.
+    simulator
+        .simulate(sign(order("{}"), &unfunded), unfunded.address())
+        .await
+        .unwrap();
     assert_eq!(
         simulator
-            .revert_cause(sign(order("{}"), &unfunded), unfunded.address())
+            .revert_cause(
+                OrderCreation {
+                    full_balance_check: true,
+                    ..sign(order("{}"), &unfunded)
+                },
+                unfunded.address()
+            )
             .await,
         RevertCause::InsufficientBalance
     );
+    // Holds and approved some sell tokens.
+    simulator
+        .simulate(sign(order("{}"), &underapproved), underapproved.address())
+        .await
+        .unwrap();
     // Shows that balance and allowance are read after the pre-hook: before it,
     // `hook_funded` has no tokens, and since the balance is checked first,
-    // reading then would report an insufficient balance.
+    // reading then would report an insufficient balance. The tokens from the
+    // hook don't count as holding some though, so the order still reverts.
     assert_eq!(
         simulator
             .revert_cause(
@@ -191,8 +215,25 @@ async fn order_creation_simulation_explains_reverts(web3: Web3) {
         RevertCause::InsufficientAllowance
     );
 
-    // The safe accepts the signature but holds no tokens.
-    let mut safe_order = order("{}");
+    // The safe accepts the signature but holds a single sell token. Its
+    // pre-hook approves all of them, which doesn't count as having approved
+    // some, so the order still reverts.
+    token.mint(safe.address(), U256::ONE).await;
+    let approval = safe.sign_transaction(
+        *token.address(),
+        token
+            .approve(contracts.allowance, sell_amount)
+            .calldata()
+            .to_vec(),
+        safe.nonce().await,
+    );
+    let approving_hook = Hook {
+        target: safe.address(),
+        call_data: approval.calldata().to_vec(),
+        gas_limit: 100_000,
+    };
+    let mut safe_order =
+        order(&json!({ "metadata": { "hooks": { "pre": [approving_hook] } } }).to_string());
     safe.sign_order(&mut safe_order, &onchain);
     assert_eq!(
         simulator
@@ -221,7 +262,8 @@ async fn order_creation_simulation_explains_reverts(web3: Web3) {
         RevertCause::InvalidEip1271Signature
     );
 
-    // The sell token transfer fails too, but the pre-hook failed first.
+    // The sell token transfer fails too, but the pre-hook failed first. So the
+    // order is rejected, although `unfunded` approved all sell tokens.
     let pre_hook_app_data =
         json!({ "metadata": { "hooks": { "pre": [broken_hook] } } }).to_string();
     let cause = simulator
@@ -372,7 +414,7 @@ impl CreationSimulator {
             ..Default::default()
         };
         self.simulator
-            .simulate(&simulated_order, app_data, false)
+            .simulate(&simulated_order, app_data, order.full_balance_check)
             .await
     }
 
