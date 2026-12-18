@@ -33,6 +33,7 @@ pub struct Config {
     pub max_partial_attempts: usize,
     pub solution_gas_offset: eth::SignedGas,
     pub flashloan_gas_cost: eth::Gas,
+    pub internalize_interactions: bool,
     pub native_token_price_estimation_amount: eth::U256,
     pub uni_v3_node_url: Option<Url>,
     pub ethrpc: ethrpc::Config,
@@ -69,6 +70,10 @@ struct Inner {
     /// and repaying the flashloan.
     flashloan_gas_cost: eth::Gas,
 
+    /// Whether to internalize the solution interactions using the Settlement
+    /// contract buffers.
+    internalize_interactions: bool,
+
     /// The amount of the native token to use to estimate native price of a
     /// token
     native_token_price_estimation_amount: eth::U256,
@@ -101,6 +106,7 @@ impl Solver {
             max_partial_attempts: config.max_partial_attempts,
             solution_gas_offset: config.solution_gas_offset,
             flashloan_gas_cost: config.flashloan_gas_cost,
+            internalize_interactions: config.internalize_interactions,
             native_token_price_estimation_amount: config.native_token_price_estimation_amount,
             uni_v3_quoter_v2,
         }))
@@ -266,12 +272,12 @@ impl Inner {
                     ))?
                     .into();
 
-                Some(
-                    solution
-                        .into_solution(fee)?
-                        .with_id(solution::Id(i as u64))
-                        .with_buffers_internalizations(&auction.tokens),
-                )
+                let solution = solution.into_solution(fee)?.with_id(solution::Id(i as u64));
+                if self.internalize_interactions {
+                    Some(solution.with_buffers_internalizations(&auction.tokens))
+                } else {
+                    Some(solution)
+                }
             };
 
             for request in self.requests_for_order(&order) {
