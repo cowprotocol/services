@@ -836,6 +836,17 @@ impl Competition {
                 })
             },
         )?;
+        // A bundle that locks a vote account would never land, so such a
+        // settlement goes out alone: its creations land first, through the
+        // RPC endpoint, as with bundles off.
+        let creations = if locks_vote_account {
+            tracing::info!("settlement locks a vote account, sending it without a bundle");
+            self.land_creations(&creations, submission_deadline_slot)
+                .await?;
+            Vec::new()
+        } else {
+            creations
+        };
         let transaction = resolved
             .encode(self.solver.signer(), blockhash, estimate)
             .await?;
@@ -871,34 +882,26 @@ impl Competition {
         }
 
         let signature = match &self.bundles {
-            // The bundle would never land, but a plain `sendTransaction` to the
-            // bundle endpoints goes out over TPU, where a vote account doesn't
-            // matter. So the settlement goes there, behind its creations, and
-            // keeps the tip the endpoints require. No bundle goes out, so a
-            // failed creation proves the settlement unsent and surfaces as
-            // `FailedToCreate`. The landing window opens before the creations,
-            // so they use up part of it.
-            Some(bundles) if locks_vote_account => {
-                tracing::info!("settlement locks a vote account, sending it without a bundle");
-                self.land_creations(&creations, submission_deadline_slot)
-                    .await?;
-                let landing_slot = slot
-                    .saturating_add(bundles.landing_slots)
-                    .min(submission_deadline_slot);
-                self.submit_without_bundle(&transaction, landing_slot, submission_deadline_slot)
-                    .await?
-            }
             Some(bundles) => {
                 let landing_slot = slot
                     .saturating_add(bundles.landing_slots)
                     .min(submission_deadline_slot);
-                self.submit_bundle(
-                    &creations,
-                    &transaction,
-                    landing_slot,
-                    submission_deadline_slot,
-                )
-                .await?
+                if locks_vote_account {
+                    // Block engines would drop the bundle, but a plain
+                    // `sendTransaction` to the same endpoints goes out over
+                    // TPU, where a vote account doesn't matter. The settlement
+                    // keeps the tip the endpoints require.
+                    self.submit_without_bundle(&transaction, landing_slot, submission_deadline_slot)
+                        .await?
+                } else {
+                    self.submit_bundle(
+                        &creations,
+                        &transaction,
+                        landing_slot,
+                        submission_deadline_slot,
+                    )
+                    .await?
+                }
             }
             None => self.submit(&transaction, submission_deadline_slot).await?,
         };
