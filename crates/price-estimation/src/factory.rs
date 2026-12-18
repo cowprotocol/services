@@ -37,6 +37,8 @@ use {
 
 #[derive(Clone)]
 struct EstimatorEntry {
+    /// The driver the estimators ask for quotes.
+    url: PartiallyRedactedUrl,
     /// The estimator wrapped in trade verification (falls back to the
     /// unverified estimator when no trade verifier is configured).
     verified: Arc<dyn PriceEstimating>,
@@ -79,8 +81,8 @@ pub struct PriceEstimatorFactory {
     quote_ids: Arc<QuoteIdAllocator>,
     settlement_simulator: Option<SettlementSimulator>,
     trade_verifier: Option<Arc<dyn TradeVerifying>>,
-    /// The estimators of each driver by its name, with the URL they call.
-    estimators: HashMap<String, (PartiallyRedactedUrl, EstimatorEntry)>,
+    /// The estimators of each driver by its name.
+    estimators: HashMap<String, EstimatorEntry>,
 }
 
 impl PriceEstimatorFactory {
@@ -185,16 +187,23 @@ impl PriceEstimatorFactory {
         ))
     }
 
-    fn create_estimator_entry<T>(&self, name: &str, params: T::Params) -> Result<EstimatorEntry>
-    where
-        T: PriceEstimating + PriceEstimatorCreating,
-        T::Params: Clone,
-    {
-        let estimator = T::init(self, name, params.clone())?;
+    /// Builds the estimators that ask `driver` for quotes.
+    fn create_estimator_entry(&self, driver: &ExternalSolver) -> EstimatorEntry {
+        let name = &driver.name;
+        let external = || {
+            ExternalPriceEstimator::new(
+                driver.url.clone(),
+                self.components.http_factory.create(),
+                self.rate_limiter(name),
+                self.network.block_stream.clone(),
+                self.quote_ids.clone(),
+            )
+        };
+        let estimator = external();
         let verified = self
             .trade_verifier
             .as_ref()
-            .and_then(|trade_verifier| estimator.verified(trade_verifier));
+            .map(|trade_verifier| estimator.verified(trade_verifier.clone()));
 
         let unverified = instrument(estimator, name);
         let verified = match verified {
@@ -209,13 +218,14 @@ impl PriceEstimatorFactory {
         // native price estimator (this is because request sharing isn't
         // benificial), nor do we configure the trade verifier (because
         // external price precision is less critical).
-        let native = instrument(T::init(self, name, params)?, name);
+        let native = instrument(external(), name);
 
-        Ok(EstimatorEntry {
+        EstimatorEntry {
+            url: driver.url.clone(),
             verified,
             unverified,
             native,
-        })
+        }
     }
 
     async fn create_native_estimator(
@@ -237,7 +247,7 @@ impl PriceEstimatorFactory {
             NativePriceEstimatorSource::Driver(driver) => {
                 let native_token_price_estimation_amount =
                     self.native_token_price_estimation_amount()?;
-                let estimator = self.get_estimator(driver)?.native.clone();
+                let estimator = self.get_estimator(driver).native.clone();
                 Ok((
                     driver.name.clone(),
                     Arc::new(InstrumentedPriceEstimator::new(
@@ -320,36 +330,31 @@ impl PriceEstimatorFactory {
 
     /// The estimators of `solver`. A driver keeps its estimators while its URL
     /// stays the same.
-    fn get_estimator(&mut self, solver: &ExternalSolver) -> Result<&EstimatorEntry> {
+    fn get_estimator(&mut self, solver: &ExternalSolver) -> &EstimatorEntry {
         let cached = self
             .estimators
             .get(&solver.name)
-            .is_some_and(|(url, _)| *url == solver.url);
+            .is_some_and(|entry| entry.url == solver.url);
         if !cached {
-            let params = ExternalEstimatorParams {
-                driver: solver.url.clone(),
-            };
-            let estimator =
-                self.create_estimator_entry::<ExternalPriceEstimator>(&solver.name, params)?;
-            self.estimators
-                .insert(solver.name.clone(), (solver.url.clone(), estimator));
+            let estimator = self.create_estimator_entry(solver);
+            self.estimators.insert(solver.name.clone(), estimator);
         }
 
-        Ok(&self.estimators[&solver.name].1)
+        &self.estimators[&solver.name]
     }
 
     fn get_estimators(
         &mut self,
         solvers: &[ExternalSolver],
         select: impl Fn(&EstimatorEntry) -> &Arc<dyn PriceEstimating>,
-    ) -> Result<Vec<(String, Arc<dyn PriceEstimating>)>> {
+    ) -> Vec<(String, Arc<dyn PriceEstimating>)> {
         solvers
             .iter()
             .map(|solver| {
-                Ok((
+                (
                     solver.name.clone(),
-                    select(self.get_estimator(solver)?).clone(),
-                ))
+                    select(self.get_estimator(solver)).clone(),
+                )
             })
             .collect()
     }
@@ -403,12 +408,12 @@ impl PriceEstimatorFactory {
         solvers: &[ExternalSolver],
         native: Arc<dyn NativePriceEstimating>,
         gas: Arc<dyn GasPriceEstimating>,
-    ) -> Result<Arc<CompetitionEstimator<Arc<dyn PriceEstimating>>>> {
-        let estimators = self.get_estimators(solvers, |entry| &entry.verified)?;
-        Ok(Arc::new(
+    ) -> Arc<CompetitionEstimator<Arc<dyn PriceEstimating>>> {
+        let estimators = self.get_estimators(solvers, |entry| &entry.verified);
+        Arc::new(
             self.sanitized_competition(estimators, PriceRanking::BestBangForBuck { native, gas })
                 .with_verification(self.args.quote_verification),
-        ))
+        )
     }
 
     /// Like [`Self::price_estimator`] but without quote verification: all
@@ -420,12 +425,11 @@ impl PriceEstimatorFactory {
         solvers: &[ExternalSolver],
         native: Arc<dyn NativePriceEstimating>,
         gas: Arc<dyn GasPriceEstimating>,
-    ) -> Result<Arc<CompetitionEstimator<Arc<dyn PriceEstimating>>>> {
-        let estimators = self.get_estimators(solvers, |entry| &entry.unverified)?;
-        Ok(Arc::new(self.sanitized_competition(
-            estimators,
-            PriceRanking::BestBangForBuck { native, gas },
-        )))
+    ) -> Arc<CompetitionEstimator<Arc<dyn PriceEstimating>>> {
+        let estimators = self.get_estimators(solvers, |entry| &entry.unverified);
+        Arc::new(
+            self.sanitized_competition(estimators, PriceRanking::BestBangForBuck { native, gas }),
+        )
     }
 
     pub fn fast_price_estimator(
@@ -434,12 +438,12 @@ impl PriceEstimatorFactory {
         fast_price_estimation_results_required: NonZeroUsize,
         native: Arc<dyn NativePriceEstimating>,
         gas: Arc<dyn GasPriceEstimating>,
-    ) -> Result<Arc<CompetitionEstimator<Arc<dyn PriceEstimating>>>> {
-        let estimators = self.get_estimators(solvers, |entry| &entry.unverified)?;
-        Ok(Arc::new(
+    ) -> Arc<CompetitionEstimator<Arc<dyn PriceEstimating>>> {
+        let estimators = self.get_estimators(solvers, |entry| &entry.unverified);
+        Arc::new(
             self.sanitized_competition(estimators, PriceRanking::BestBangForBuck { native, gas })
                 .with_early_return(fast_price_estimation_results_required),
-        ))
+        )
     }
 
     /// Creates a native price estimator from the given sources.
@@ -561,42 +565,6 @@ impl PriceEstimatorFactory {
         }
 
         Ok(approximation_tokens)
-    }
-}
-
-/// Trait for modelling the initialization of a Price estimator and its verified
-/// counter-part. This allows for generic price estimator creation, as well as
-/// per-type trade verification configuration.
-trait PriceEstimatorCreating: Sized {
-    type Params;
-
-    fn init(factory: &PriceEstimatorFactory, name: &str, params: Self::Params) -> Result<Self>;
-
-    fn verified(&self, _: &Arc<dyn TradeVerifying>) -> Option<Self> {
-        None
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ExternalEstimatorParams {
-    driver: PartiallyRedactedUrl,
-}
-
-impl PriceEstimatorCreating for ExternalPriceEstimator {
-    type Params = ExternalEstimatorParams;
-
-    fn init(factory: &PriceEstimatorFactory, name: &str, params: Self::Params) -> Result<Self> {
-        Ok(Self::new(
-            params.driver,
-            factory.components.http_factory.create(),
-            factory.rate_limiter(name),
-            factory.network.block_stream.clone(),
-            factory.quote_ids.clone(),
-        ))
-    }
-
-    fn verified(&self, verifier: &Arc<dyn TradeVerifying>) -> Option<Self> {
-        Some(self.verified(verifier.clone()))
     }
 }
 

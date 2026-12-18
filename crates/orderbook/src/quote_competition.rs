@@ -68,7 +68,7 @@ impl QuoteCompetitions {
             tokio::spawn(async move {
                 while reloaded.changed().await.is_ok() {
                     let config = reloaded.borrow_and_update().clone();
-                    drivers.follow(&config.order_quoting);
+                    drivers.apply(&config.order_quoting);
                 }
             });
         }
@@ -94,22 +94,20 @@ impl Builder {
     fn build(&mut self, drivers: &[ExternalSolver]) -> Result<Estimators> {
         ensure!(!drivers.is_empty(), "no driver to quote with");
         Ok(Estimators {
-            verified: self.factory.price_estimator(
-                drivers,
-                self.native.clone(),
-                self.gas.clone(),
-            )?,
+            verified: self
+                .factory
+                .price_estimator(drivers, self.native.clone(), self.gas.clone()),
             unverified: self.factory.unverified_price_estimator(
                 drivers,
                 self.native.clone(),
                 self.gas.clone(),
-            )?,
+            ),
             fast: self.factory.fast_price_estimator(
                 drivers,
                 self.fast_results_required,
                 self.native.clone(),
                 self.gas.clone(),
-            )?,
+            ),
         })
     }
 }
@@ -126,7 +124,7 @@ type Replace = Box<dyn FnMut(&[ExternalSolver]) -> Result<()> + Send>;
 impl Drivers {
     /// Replaces the drivers if `config` lists other ones. The current ones
     /// stay if the listed ones cannot be put in their place.
-    fn follow(&mut self, config: &OrderQuoting) {
+    fn apply(&mut self, config: &OrderQuoting) {
         let listed = quote_drivers(config);
         if listed == self.current {
             return;
@@ -190,12 +188,29 @@ mod tests {
             }),
         };
 
-        drivers.follow(&config(&["follow-a", "follow-b", "follow-c"]));
-        drivers.follow(&config(&["follow-a", "follow-c"]));
-        drivers.follow(&config(&["follow-a", "follow-c"]));
-        assert_eq!(names(&drivers.current), ["follow-a", "follow-c"]);
+        drivers.apply(&config(&["follow-a", "follow-b", "follow-c"]));
+        assert_eq!(
+            names(&drivers.current),
+            ["follow-a", "follow-b", "follow-c"]
+        );
+        assert!(replacements.lock().unwrap().is_empty());
 
-        drivers.follow(&config(&["follow-a", "follow-b", "follow-c"]));
+        drivers.apply(&config(&["follow-a", "follow-c"]));
+        assert_eq!(names(&drivers.current), ["follow-a", "follow-c"]);
+        assert_eq!(
+            *replacements.lock().unwrap(),
+            [vec!["follow-a", "follow-c"]]
+        );
+
+        drivers.apply(&config(&["follow-a", "follow-c"]));
+        assert_eq!(names(&drivers.current), ["follow-a", "follow-c"]);
+        assert_eq!(replacements.lock().unwrap().len(), 1);
+
+        drivers.apply(&config(&["follow-a", "follow-b", "follow-c"]));
+        assert_eq!(
+            names(&drivers.current),
+            ["follow-a", "follow-b", "follow-c"]
+        );
         assert_eq!(
             *replacements.lock().unwrap(),
             [
@@ -219,12 +234,14 @@ mod tests {
             }),
         };
 
-        drivers.follow(&config(&["keep-a"]));
+        drivers.apply(&config(&["keep-a"]));
         assert_eq!(names(&drivers.current), ["keep-a", "keep-b"]);
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
 
         // tried again, because the listed drivers are still not the current
         // ones
-        drivers.follow(&config(&["keep-a"]));
+        drivers.apply(&config(&["keep-a"]));
+        assert_eq!(names(&drivers.current), ["keep-a", "keep-b"]);
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 }

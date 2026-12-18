@@ -130,7 +130,6 @@ async fn override_suspends_a_quote_driver(web3: Web3) {
     wait_for_condition(TIMEOUT, || async { !asks_mock_quoter().await })
         .await
         .unwrap();
-    assert!(!asks_mock_quoter().await);
 
     tracing::info!("Removing the override.");
     std::fs::remove_file(&override_path).unwrap();
