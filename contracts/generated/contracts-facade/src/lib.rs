@@ -31,6 +31,7 @@ pub use {
     cow_contract_balancerv2weightedpoolfactoryv4 as BalancerV2WeightedPoolFactoryV4,
     cow_contract_balancerv3batchrouter as BalancerV3BatchRouter,
     cow_contract_baoswaprouter as BaoswapRouter,
+    cow_contract_basicauthwrapper as BasicAuthWrapper,
     cow_contract_cowswapethflow as CoWSwapEthFlow,
     cow_contract_cowswaponchainorders as CoWSwapOnchainOrders,
     cow_contract_erc20 as ERC20,

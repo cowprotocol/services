@@ -206,6 +206,14 @@ pub fn run(artifacts_dir: &Path) -> Result<()> {
             "mds1/multicall does not commit build artifacts; ABI and creation bytecode were \
              taken from the verified mainnet deployment at \
              0xcA11bde05977b3631167028862bE2a173976CA11",
+        )
+        .manual(
+            "BasicAuthWrapper",
+            "cowprotocol/bundles-template does not commit build artifacts; ABI and creation \
+             bytecode were compiled with its foundry.toml (solc 0.8.27, optimizer off, evm \
+             prague) from \
+             src/examples/BasicAuthWrapper.sol at commit \
+             a0afe85de571769e1c92970313ab483abbda1882",
         );
 
     Ok(())

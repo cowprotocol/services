@@ -3126,6 +3126,7 @@ dependencies = [
  "cow-contract-balancerv3batchrouter",
  "cow-contract-balances",
  "cow-contract-baoswaprouter",
+ "cow-contract-basicauthwrapper",
  "cow-contract-counter",
  "cow-contract-cowprotocoltoken",
  "cow-contract-cowswapethflow",
@@ -3512,6 +3513,16 @@ dependencies = [
  "alloy-provider",
  "alloy-sol-types",
  "anyhow",
+]
+
+[[package]]
+name = "cow-contract-basicauthwrapper"
+version = "0.1.0"
+dependencies = [
+ "alloy-contract",
+ "alloy-primitives",
+ "alloy-provider",
+ "alloy-sol-types",
 ]
 
 [[package]]

@@ -435,6 +435,7 @@ fn build_module() -> Module {
         ]))
         .add_contract(Contract::new("Solver7702Delegate"))
         .add_contract(Contract::new("ICowWrapper"))
+        .add_contract(Contract::new("BasicAuthWrapper"))
         .add_contract(Contract::new("Permit2").with_networks(networks![
             MAINNET => ("0x000000000022D473030F116dDEE9F6B43aC78BA3", 15986406),
             GNOSIS => ("0x000000000022D473030F116dDEE9F6B43aC78BA3", 27338672),
