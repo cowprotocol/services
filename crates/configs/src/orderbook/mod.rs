@@ -174,6 +174,11 @@ impl Configuration {
 
     pub fn validate(self) -> anyhow::Result<Self> {
         self.shared.validate()?;
+        // Also when an override replaces the list of drivers.
+        anyhow::ensure!(
+            !self.order_quoting.price_estimation_drivers.is_empty(),
+            "the orderbook needs a price-estimation-driver that is not suspended"
+        );
         Ok(self)
     }
 }
@@ -442,6 +447,101 @@ mod tests {
         // has to come out of that the way it comes out of the file.
         let rendered = Configuration::from_table(toml::from_str(toml).unwrap()).unwrap();
         assert_eq!(format!("{rendered:?}"), format!("{config:?}"));
+    }
+
+    #[test]
+    fn an_override_takes_drivers_out_of_the_configuration() {
+        use crate::dynamic::{AllowList, merge};
+
+        let base: toml::Table = toml::from_str(
+            r#"
+            [native-price-estimation]
+            estimators = [[{type = "CoinGecko"}]]
+
+            [order-quoting]
+            price-estimation-drivers = [
+                { name = "a", url = "http://a:8080" },
+                { name = "b", url = "http://b:8080" },
+                { name = "c", url = "http://c:8080" },
+            ]
+
+            [fee-engine]
+            usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            "#,
+        )
+        .unwrap();
+        let allowed = AllowList::from(["order-quoting.price-estimation-drivers.*.suspended"]);
+        let drivers = |overrides: &str| {
+            let overrides: toml::Table = toml::from_str(overrides).unwrap();
+            let merged = merge(&base, &overrides, &allowed).unwrap();
+            Configuration::from_table(merged.config).map(|config| {
+                let drivers = config.order_quoting.price_estimation_drivers;
+                let names: Vec<_> = drivers.into_iter().map(|driver| driver.name).collect();
+                names.join(",")
+            })
+        };
+
+        assert_eq!(drivers("").unwrap(), "a,b,c");
+        assert_eq!(
+            drivers(
+                r#"
+                [[order-quoting.price-estimation-drivers]]
+                name = "b"
+                suspended = true
+                "#
+            )
+            .unwrap(),
+            "a,c"
+        );
+        assert_eq!(
+            drivers(
+                r#"
+                [[order-quoting.price-estimation-drivers]]
+                name = "b"
+                suspended = true
+
+                [[order-quoting.price-estimation-drivers]]
+                name = "c"
+                suspended = true
+                "#
+            )
+            .unwrap(),
+            "a"
+        );
+        assert!(
+            drivers(
+                r#"
+                [[order-quoting.price-estimation-drivers]]
+                name = "a"
+                suspended = true
+
+                [[order-quoting.price-estimation-drivers]]
+                name = "b"
+                suspended = true
+
+                [[order-quoting.price-estimation-drivers]]
+                name = "c"
+                suspended = true
+                "#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn needs_a_quote_driver() {
+        let config = r#"
+            [native-price-estimation]
+            estimators = [[{type = "CoinGecko"}]]
+
+            [order-quoting]
+            price-estimation-drivers = []
+
+            [fee-engine]
+            usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        "#;
+        let err = Configuration::from_table(toml::from_str(config).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("price-estimation-driver"), "{err}");
     }
 
     #[test]
