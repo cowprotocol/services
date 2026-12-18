@@ -427,6 +427,59 @@ impl CreationSimulator {
     }
 }
 
+#[tokio::test]
+#[ignore]
+async fn local_node_unsettleable_order_rejected() {
+    run_test(unsettleable_order_rejected).await;
+}
+
+/// The orderbook rejects orders whose settlement reverts, even if their
+/// signature and sell token transfer are fine. Here the receiver can't accept
+/// the native ETH payout.
+async fn unsettleable_order_rejected(web3: Web3) {
+    let mut onchain = OnchainComponents::deploy(web3.clone()).await;
+
+    let [solver] = onchain.make_solvers(10u64.eth()).await;
+    let [trader] = onchain.make_accounts(1u64.eth()).await;
+    let [token] = onchain
+        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
+        .await;
+
+    let sell_amount = 1u64.eth();
+    token.mint(trader.address(), sell_amount).await;
+    token
+        .approve(onchain.contracts().allowance, sell_amount)
+        .from(trader.address())
+        .send_and_watch()
+        .await
+        .unwrap();
+
+    let services = Services::new(&onchain).await;
+    services.start_protocol(solver).await;
+
+    // The token contract has no `receive` function, so paying out ETH to it
+    // reverts.
+    let order = OrderCreation {
+        sell_token: *token.address(),
+        buy_token: BUY_ETH_ADDRESS,
+        sell_amount,
+        buy_amount: 0.5.eth(),
+        kind: OrderKind::Sell,
+        receiver: (*token.address()).into(),
+        valid_to: model::time::now_in_epoch_seconds() + 300,
+        ..Default::default()
+    }
+    .sign(
+        EcdsaSigningScheme::Eip712,
+        &onchain.contracts().domain_separator,
+        &trader.signer,
+    );
+    let (status, body) = services.create_order(&order).await.unwrap_err();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("OrderSimulationFailed"), "{body}");
+    assert!(body.contains("PayoutFailed: "), "{body}");
+}
+
 /// Settlements can be submitted with access lists, which pay for cold state
 /// accesses upfront. This order only settles with such an access list:
 /// - its pre-hook (a Safe transaction approving the vault relayer) only fits

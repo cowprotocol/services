@@ -132,10 +132,15 @@ pub struct Configuration {
     #[serde(default = "default_simulation_timeout", with = "humantime_serde")]
     pub order_simulation_timeout: Duration,
 
-    /// Flashloan lenders whose orders a passing order-creation simulation
-    /// accepts even when the EIP-1271 signature or transfer check fails.
+    /// Even if `order-simulation-authorative` is not a successful simulation
+    /// for orders with these flashloan lenders will be allowed.
     #[serde(default)]
     pub order_simulation_ignore_legacy_checks_for_lenders: HashSet<Address>,
+
+    /// All checks when placing an order now run via the new simulation
+    /// based approach that is compatible with all order features.
+    #[serde(default)]
+    pub order_simulation_authoritative: bool,
 
     /// When enabled, solver competition endpoints return 404 until the
     /// auction's submission deadline block has been reached.
@@ -233,6 +238,7 @@ pub mod test_util {
                 price_estimation: PriceEstimation::test_default(),
                 order_simulation_timeout: Duration::from_secs(2),
                 order_simulation_ignore_legacy_checks_for_lenders: Default::default(),
+                order_simulation_authoritative: true,
                 hide_competition_before_deadline: false,
             }
         }
@@ -263,6 +269,7 @@ mod tests {
         hide-competition-before-deadline = true
         order-simulation-timeout = "3s"
         order-simulation-ignore-legacy-checks-for-lenders = ["0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"]
+        order-simulation-authoritative = true
 
         [banned-users]
         addresses = ["0xdead000000000000000000000000000000000000"]
@@ -321,6 +328,7 @@ mod tests {
             config.order_simulation_ignore_legacy_checks_for_lenders,
             HashSet::from([address!("87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2")])
         );
+        assert!(config.order_simulation_authoritative);
 
         assert!(matches!(
             config.order_validation.same_tokens_policy,
@@ -379,6 +387,7 @@ mod tests {
                 .order_simulation_ignore_legacy_checks_for_lenders
                 .is_empty()
         );
+        assert!(!config.order_simulation_authoritative);
     }
 
     #[test]
@@ -423,6 +432,7 @@ mod tests {
             order_simulation_ignore_legacy_checks_for_lenders: HashSet::from([address!(
                 "87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
             )]),
+            order_simulation_authoritative: true,
         };
 
         let serialized = toml::to_string_pretty(&config).unwrap();
@@ -449,6 +459,10 @@ mod tests {
         assert_eq!(
             config.order_simulation_ignore_legacy_checks_for_lenders,
             deserialized.order_simulation_ignore_legacy_checks_for_lenders
+        );
+        assert_eq!(
+            config.order_simulation_authoritative,
+            deserialized.order_simulation_authoritative
         );
         assert_eq!(config.http_client.timeout, deserialized.http_client.timeout)
     }

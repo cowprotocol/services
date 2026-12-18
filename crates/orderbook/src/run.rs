@@ -411,6 +411,7 @@ pub async fn run(config: Configuration) {
         ignore_legacy_checks_for_lenders: config
             .order_simulation_ignore_legacy_checks_for_lenders
             .clone(),
+        authoritative: config.order_simulation_authoritative,
     };
 
     // Shared between the fast-path limit-price check in `OrderValidator` and

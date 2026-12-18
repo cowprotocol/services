@@ -215,112 +215,65 @@ async fn app_data(web3: Web3) {
     .expect("quoted app data is stored");
 }
 
-/// Tests that orders can be placed with an app data JSON containing
-/// all supported features.
+/// Tests that app data using all supported features is accepted and stored.
+/// It's only uploaded, since no order can use all of them at once (e.g. borrow
+/// from the made-up lender below).
 async fn app_data_full_format(web3: Web3) {
     let mut onchain = OnchainComponents::deploy(web3).await;
     let [solver] = onchain.make_solvers(1u64.eth()).await;
-    let [trader] = onchain.make_accounts(1u64.eth()).await;
-    let [token_a, token_b] = onchain
-        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
-        .await;
-
-    token_a.mint(trader.address(), 10u64.eth()).await;
-
-    token_a
-        .approve(onchain.contracts().allowance, 10u64.eth())
-        .from(trader.address())
-        .send_and_watch()
-        .await
-        .unwrap();
-
-    let mut valid_to: u32 = model::time::now_in_epoch_seconds() + 300;
-    let mut create_order = |app_data| {
-        let order = OrderCreation {
-            app_data,
-            sell_token: *token_a.address(),
-            sell_amount: 2u64.eth(),
-            buy_token: *token_b.address(),
-            buy_amount: 1u64.eth(),
-            valid_to,
-            kind: OrderKind::Sell,
-            ..Default::default()
-        }
-        .sign(
-            EcdsaSigningScheme::Eip712,
-            &onchain.contracts().domain_separator,
-            &trader.signer,
-        );
-        // Adjust valid to make sure we get unique UIDs.
-        valid_to += 1;
-        order
-    };
-
     let services = Services::new(&onchain).await;
     services.start_protocol(solver).await;
 
-    // Unknown hashes are not accepted.
-    let order0 = create_order(OrderCreationAppData::Hash {
-        hash: AppDataHash([0; 32]),
-    });
-    let order_uid = services.create_order(&order0).await.unwrap();
-
-    // appdata using all features
-    let app_data = format!(
-        r#"{{
+    let app_data = r#"{
         "version": "0.9.0",
         "appCode": "CoW Swap",
         "environment": "barn",
-        "metadata": {{
-            "quote": {{
+        "metadata": {
+            "quote": {
                 "slippageBps": "50"
-            }},
-            "hooks": {{
+            },
+            "hooks": {
                 "pre": [
-                    {{
+                    {
                         "target": "0x0000000000000000000000000000000000000000",
                         "callData": "0x12345678",
                         "gasLimit": "21000"
-                    }}
+                    }
                 ],
                 "post": [
-                    {{
+                    {
                         "target": "0x0000000000000000000000000000000000000000",
                         "callData": "0x12345678",
                         "gasLimit": "21000"
-                    }}
+                    }
                 ]
-            }},
-            "flashloan": {{
+            },
+            "flashloan": {
                 "liquidityProvider": "0x1111111111111111111111111111111111111111",
                 "receiver": "0x2222222222222222222222222222222222222222",
                 "token": "0x3333333333333333333333333333333333333333",
                 "protocolAdapter": "0x4444444444444444444444444444444444444444",
                 "amount": "1234"
-            }},
-            "signer": "{:?}",
-            "replacedOrder": {{
-                "uid": "{}"
-            }},
-            "partnerFee": {{
+            },
+            "signer": "0x5555555555555555555555555555555555555555",
+            "replacedOrder": {
+                "uid": "0x66666666666666666666666666666666666666666666666666666666666666665555555555555555555555555555555555555555ffffffff"
+            },
+            "partnerFee": {
                 "bps": 1,
                 "recipient": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            }}
-        }}
-    }}"#,
-        trader.address(),
-        order_uid
+            }
+        }
+    }"#;
+
+    let app_data_hash = services.put_app_data(None, app_data).await.unwrap();
+    let app_data_hash = AppDataHash::from_str(&app_data_hash).unwrap();
+    assert_eq!(
+        app_data_hash,
+        AppDataHash(hash_full_app_data(app_data.as_bytes()))
     );
-
-    let app_data_hash = AppDataHash(hash_full_app_data(app_data.as_bytes()));
-    let order1 = create_order(OrderCreationAppData::Full {
-        full: app_data.to_string(),
-    });
-    let uid = services.create_order(&order1).await.unwrap();
-    let order1_ = services.get_order(&uid).await.unwrap();
-    assert_eq!(order1_.data.app_data, app_data_hash);
-    assert_eq!(order1_.metadata.full_app_data, Some(app_data.to_string()));
-
-    let app_data_ = services.get_app_data(app_data_hash).await.unwrap();
-    assert_eq!(app_data_, app_data);
+    assert_eq!(
+        services.get_app_data(app_data_hash).await.unwrap(),
+        app_data
+    );
 }
