@@ -26,7 +26,7 @@ use {
     async_trait::async_trait,
     balance_overrides::BalanceOverrideRequest,
     configs::canonical_batch::CanonicalBatchInterval,
-    contracts::{HooksTrampoline, WETH9},
+    contracts::{BasicAuthWrapper, HooksTrampoline, WETH9},
     eth_domain_types::Receiver,
     futures::future::OptionFuture,
     model::{
@@ -286,7 +286,7 @@ pub trait OrderValidating: Send + Sync {
     /// This validates an order's app-data and returns the parsed
     /// `ProtocolAppData` value along with the corresponding rendered
     /// interactions that were specified in the `app_data`.
-    fn validate_app_data(
+    async fn validate_app_data(
         &self,
         app_data: &OrderCreationAppData,
         full_app_data_override: &Option<String>,
@@ -547,12 +547,86 @@ impl PreOrderData {
     }
 }
 
+/// Length of the `nestedAppData` prefix of an auth wrapper's data: the hash of
+/// the order's app-data document without that wrapper's entry.
+const NESTED_APP_DATA_LEN: usize = 32;
+
+/// Offset of the wrapper-specific params in an auth wrapper's data, which is
+/// laid out as `nestedAppData(32) ‖ order(384) ‖ signature(65) ‖ params`. The
+/// order is EIP-712 encoded and the signature authorizes it for the wrapper.
+const AUTH_WRAPPER_PARAMS_OFFSET: usize = NESTED_APP_DATA_LEN + 384 + 65;
+
 pub struct OrderAppData {
     pub inner: ValidatedAppData,
     pub interactions: Interactions,
 }
 
 impl OrderValidator {
+    /// Returns whether one of the order's wrappers is an auth wrapper that
+    /// commits to `expected` as the order's on-chain appData, so the order
+    /// can be stored under `expected` although it isn't
+    /// `keccak256(full_app_data)`.
+    ///
+    /// A wrapper qualifies only if all of these hold, checked in this order
+    /// so the cheap local checks run before any RPC call:
+    /// 1. It isn't omittable. Solvers may drop an omittable wrapper, and the
+    ///    point of this feature is that the wrapper does additional checks.
+    /// 2. Its data is long enough to hold the auth wrapper layout (see
+    ///    [`AUTH_WRAPPER_PARAMS_OFFSET`]).
+    /// 3. The data's `nestedAppData` prefix is the hash of `full_app_data`
+    ///    without this wrapper's entry (see [`app_data::without_wrapper`]). The
+    ///    wrapper checks the order against this prefix on-chain, so it must
+    ///    match the document solvers get.
+    /// 4. The wrapper can be trusted to settle orders (see
+    ///    [`order_validation::wrappers::Validator`]), since any contract could
+    ///    claim to compute the envelope.
+    /// 5. The wrapper's `computeOrderAppData(document, params)` returns
+    ///    `expected`, where `document` is `full_app_data` without this
+    ///    wrapper's entry and `params` is the data from
+    ///    [`AUTH_WRAPPER_PARAMS_OFFSET`] on.
+    ///
+    /// Any RPC or decode error counts as "doesn't qualify", so the order
+    /// falls through to the standard `AppDataHashMismatch` rejection.
+    ///
+    /// The envelope doesn't depend on the order, so orders with the same
+    /// document (without the wrapper) and params share it. Their full
+    /// documents differ though, since the wrapper data embeds the order and
+    /// its authorization, and only one document can be stored per appData.
+    /// Clients tell such orders apart by adding a salt to the document.
+    async fn auth_wrapper_envelope_matches(
+        &self,
+        full_app_data: &str,
+        wrappers: &[app_data::WrapperCall],
+        expected: AppDataHash,
+    ) -> bool {
+        let expected = B256::from(expected.0);
+        for (index, wrapper) in wrappers.iter().enumerate() {
+            if wrapper.is_omittable || wrapper.data.len() < AUTH_WRAPPER_PARAMS_OFFSET {
+                continue;
+            }
+            let Some(document) = app_data::without_wrapper(full_app_data.as_bytes(), index) else {
+                continue;
+            };
+            if wrapper.data[..NESTED_APP_DATA_LEN]
+                != app_data::hash_full_app_data(document.as_bytes())
+            {
+                continue;
+            }
+            let call = BasicAuthWrapper::BasicAuthWrapper::computeOrderAppDataCall {
+                nestedAppData: document,
+                wrapperParams: wrapper.data[AUTH_WRAPPER_PARAMS_OFFSET..].to_vec().into(),
+            };
+            let envelope = self
+                .wrapper_validator
+                .auth_wrapper_order_app_data(wrapper.address, call)
+                .await;
+            if matches!(envelope, Ok(Some(envelope)) if envelope == expected) {
+                return true;
+            }
+        }
+        false
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         native_token: WETH9::Instance,
@@ -926,10 +1000,11 @@ impl OrderValidating for OrderValidator {
     /// its size.
     ///
     /// * In the case the app data contains both a hash and the data, the data
-    ///   will be compared against the hash.
+    ///   must hash to it, unless an auth wrapper vouches for the hash (see
+    ///   [`Self::auth_wrapper_envelope_matches`]).
     /// * The app data the override will be ignored unless the provided app data
     ///   is a hash.
-    fn validate_app_data(
+    async fn validate_app_data(
         &self,
         app_data: &OrderCreationAppData,
         full_app_data_override: &Option<String>,
@@ -945,13 +1020,26 @@ impl OrderValidating for OrderValidator {
         let app_data = match app_data {
             OrderCreationAppData::Both { full, expected } => {
                 let validated = validate(full)?;
-                if validated.hash != *expected {
+                if validated.hash == *expected {
+                    validated
+                } else if self
+                    .auth_wrapper_envelope_matches(
+                        &validated.document,
+                        &validated.protocol.wrappers,
+                        *expected,
+                    )
+                    .await
+                {
+                    ValidatedAppData {
+                        hash: *expected,
+                        ..validated
+                    }
+                } else {
                     return Err(AppDataValidationError::Mismatch {
                         provided: *expected,
                         actual: validated.hash,
                     });
                 }
-                validated
             }
             OrderCreationAppData::Hash { hash } => {
                 // Eventually we're not going to accept orders that set only a
@@ -1003,7 +1091,9 @@ impl OrderValidating for OrderValidator {
         // Happens before signature verification because a miscalculated app
         // data hash by the API user would lead to being unable to
         // validate the signature below.
-        let app_data = self.validate_app_data(&order.app_data, &full_app_data_override)?;
+        let app_data = self
+            .validate_app_data(&order.app_data, &full_app_data_override)
+            .await?;
         let app_data_signer = app_data.inner.protocol.signer;
 
         let owner = order.verify_owner(domain_separator, app_data_signer)?;
@@ -1503,8 +1593,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn hash_app_data_keeps_full_document_for_simulation() {
+    #[tokio::test]
+    async fn hash_app_data_keeps_full_document_for_simulation() {
         let native_token = WETH9::Instance::new([0xef; 20].into(), ethrpc::mock::web3().provider);
         let validity_configuration = OrderValidPeriodConfiguration {
             min: Duration::from_secs(1),
@@ -1549,6 +1639,7 @@ mod tests {
                 },
                 &Some(full.to_string()),
             )
+            .await
             .unwrap();
 
         // The `Hash` branch used to hardcode the document to `"{}"`, which made
@@ -1565,6 +1656,7 @@ mod tests {
                 },
                 &None,
             )
+            .await
             .unwrap();
         assert!(!reparsed.interactions.pre.is_empty());
     }
@@ -2214,6 +2306,7 @@ mod tests {
         std::assert_matches!(
             without_batches
                 .validate_app_data(&order(now + 100).app_data, &None)
+                .await
                 .err(),
             Some(AppDataValidationError::WaitForCowDisabled)
         );
