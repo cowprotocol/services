@@ -24,9 +24,10 @@ impl fmt::Display for Path {
     }
 }
 
-impl<const N: usize> From<[&str; N]> for Path {
-    fn from(keys: [&str; N]) -> Self {
-        Self(keys.map(str::to_string).to_vec())
+#[cfg(test)]
+impl Path {
+    pub fn new(keys: &[&str]) -> Self {
+        Self(keys.iter().map(ToString::to_string).collect())
     }
 }
 
@@ -137,7 +138,7 @@ mod tests {
             .parse()
             .unwrap();
         let path = |name| {
-            Path::from([
+            Path::new(&[
                 "order-quoting",
                 "price-estimation-drivers",
                 name,
@@ -148,16 +149,16 @@ mod tests {
         assert!(pattern.matches(&path("b")));
 
         for other in [
-            Path::from(["order-quoting", "price-estimation-drivers", "a", "url"]),
-            Path::from(["order-quoting", "price-estimation-drivers", "a"]),
-            Path::from([
+            Path::new(&["order-quoting", "price-estimation-drivers", "a", "url"]),
+            Path::new(&["order-quoting", "price-estimation-drivers", "a"]),
+            Path::new(&[
                 "order-quoting",
                 "price-estimation-drivers",
                 "a",
                 "suspended",
                 "x",
             ]),
-            Path::from([
+            Path::new(&[
                 "order-quoting",
                 "price-estimation-drivers",
                 "a",
@@ -191,7 +192,7 @@ mod tests {
 
     #[test]
     fn an_empty_list_allows_nothing() {
-        assert!(!AllowList::default().allows(&Path::from(["a"])));
+        assert!(!AllowList::default().allows(&Path::new(&["a"])));
     }
 
     #[test]

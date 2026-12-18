@@ -5,6 +5,33 @@ use {
 };
 
 /// The key that identifies the entries of a list of named tables.
+///
+/// An override addresses an entry by its name, not by its position. The static
+/// list gains, loses and reorders entries from one deployment to the next, and
+/// the process that writes the override does not know their order. Neither can
+/// the override replace the list: it would have to repeat every entry, and
+/// whatever it repeats, such as a URL, it could also change. With the static
+/// configuration
+///
+/// ```toml
+/// [[order-quoting.price-estimation-drivers]]
+/// name = "a"
+/// url = "http://a"
+///
+/// [[order-quoting.price-estimation-drivers]]
+/// name = "b"
+/// url = "http://b"
+/// ```
+///
+/// the override
+///
+/// ```toml
+/// [[order-quoting.price-estimation-drivers]]
+/// name = "b"
+/// suspended = true
+/// ```
+///
+/// suspends `b`, wherever it is in the list, and leaves `a` as it is.
 const NAME: &str = "name";
 
 /// The result of applying an override to a static configuration.
@@ -262,7 +289,7 @@ mod tests {
             merged.settings,
             [
                 (
-                    Path::from([
+                    Path::new(&[
                         "order-quoting",
                         "price-estimation-drivers",
                         "b",
@@ -271,7 +298,7 @@ mod tests {
                     Value::Boolean(true)
                 ),
                 (
-                    Path::from([
+                    Path::new(&[
                         "order-quoting",
                         "price-estimation-drivers",
                         "a",
@@ -322,11 +349,11 @@ mod tests {
         let cases = [
             (
                 r#"bind-address = "0.0.0.0:1""#,
-                Path::from(["bind-address"]),
+                Path::new(&["bind-address"]),
             ),
             (
                 "[database]\nmax-connections = 20",
-                Path::from(["database", "max-connections"]),
+                Path::new(&["database", "max-connections"]),
             ),
             (
                 r#"
@@ -335,21 +362,21 @@ mod tests {
                 suspended = true
                 url = "http://elsewhere"
                 "#,
-                Path::from(["order-quoting", "price-estimation-drivers", "a", "url"]),
+                Path::new(&["order-quoting", "price-estimation-drivers", "a", "url"]),
             ),
             // a table that is new still needs each of its keys allowed
             (
                 r#"ipfs = { gateway = "http://ipfs" }"#,
-                Path::from(["ipfs", "gateway"]),
+                Path::new(&["ipfs", "gateway"]),
             ),
             // lists without names are replaced as a whole
             (
                 "order-quoting.price-estimation-drivers = []",
-                Path::from(["order-quoting", "price-estimation-drivers"]),
+                Path::new(&["order-quoting", "price-estimation-drivers"]),
             ),
             (
                 r#"order-quoting.price-estimation-drivers = [{ url = "http://c" }]"#,
-                Path::from(["order-quoting", "price-estimation-drivers"]),
+                Path::new(&["order-quoting", "price-estimation-drivers"]),
             ),
         ];
         for (overrides, path) in cases {
@@ -386,14 +413,14 @@ mod tests {
         assert_eq!(
             merged.unknown,
             [
-                Path::from(["native-price-estimation", "estimators", "never-existed"]),
-                Path::from(["order-quoting", "price-estimation-drivers", "removed"]),
+                Path::new(&["native-price-estimation", "estimators", "never-existed"]),
+                Path::new(&["order-quoting", "price-estimation-drivers", "removed"]),
             ]
         );
         assert_eq!(
             merged.settings,
             [(
-                Path::from([
+                Path::new(&[
                     "order-quoting",
                     "price-estimation-drivers",
                     "a",
@@ -420,7 +447,7 @@ mod tests {
                 "#,
                 [DRIVER_SUSPENDED],
             ),
-            Err(Error::NotAllowed(Path::from([
+            Err(Error::NotAllowed(Path::new(&[
                 "order-quoting",
                 "price-estimation-drivers",
                 "c",
@@ -438,13 +465,13 @@ mod tests {
     #[test]
     fn rejects_values_of_another_kind() {
         let cases = [
-            ("database = 5", Path::from(["database"])),
-            ("bind-address = { port = 1 }", Path::from(["bind-address"])),
+            ("database = 5", Path::new(&["database"])),
+            ("bind-address = { port = 1 }", Path::new(&["bind-address"])),
             (
                 r#"unsupported-tokens = [{ name = "a" }]"#,
-                Path::from(["unsupported-tokens"]),
+                Path::new(&["unsupported-tokens"]),
             ),
-            (r#"database = [{ name = "a" }]"#, Path::from(["database"])),
+            (r#"database = [{ name = "a" }]"#, Path::new(&["database"])),
         ];
         for (overrides, path) in cases {
             assert_eq!(
@@ -474,7 +501,7 @@ mod tests {
             );
             assert_eq!(
                 merged(&overrides, [DRIVER_SUSPENDED]),
-                Err(Error::Duplicate(Path::from([
+                Err(Error::Duplicate(Path::new(&[
                     "order-quoting",
                     "price-estimation-drivers",
                     name
@@ -498,7 +525,7 @@ mod tests {
         let overrides = table("drivers = [{ name = \"a\", suspended = true }]");
         assert_eq!(
             merge(&base, &overrides, &AllowList::from(["drivers.*.suspended"])),
-            Err(Error::Ambiguous(Path::from(["drivers", "a"])))
+            Err(Error::Ambiguous(Path::new(&["drivers", "a"])))
         );
     }
 }
