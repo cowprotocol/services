@@ -489,7 +489,7 @@ async fn quote_timeout(web3: Web3) {
     let order = OrderCreation {
         sell_token: *sell_token.address(),
         sell_amount: 1u64.eth(),
-        buy_token: Default::default(),
+        buy_token: *onchain.contracts().weth.address(),
         buy_amount: 1u64.eth(),
         valid_to: model::time::now_in_epoch_seconds() + 300,
         kind: OrderKind::Sell,

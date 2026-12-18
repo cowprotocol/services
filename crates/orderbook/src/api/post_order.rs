@@ -13,11 +13,14 @@ use {
         order::{AppdataFromMismatch, OrderCreation},
         signature,
     },
-    shared::order_validation::{
-        AppDataValidationError,
-        OrderValidToError,
-        PartialValidationError,
-        ValidationError,
+    shared::{
+        order_creation_simulation::RevertCause,
+        order_validation::{
+            AppDataValidationError,
+            OrderValidToError,
+            PartialValidationError,
+            ValidationError,
+        },
     },
     std::sync::Arc,
 };
@@ -237,6 +240,14 @@ impl IntoResponse for ValidationErrorWrapper {
                 )
             }
             .into_response(),
+            ValidationError::OrderSimulationFailed { cause, reason } => (
+                StatusCode::BAD_REQUEST,
+                error(
+                    "OrderSimulationFailed",
+                    describe_simulation_failure(cause, reason),
+                ),
+            )
+                .into_response(),
             ValidationError::QuoteNotVerified => (
                 StatusCode::BAD_REQUEST,
                 error(
@@ -322,6 +333,28 @@ impl IntoResponse for ValidationErrorWrapper {
             }
         }
     }
+}
+
+/// Describes why an order's simulated settlement reverted as
+/// `<cause>: <revert string>`. It maps every [`RevertCause`] explicitly, so
+/// changing that type can't change the API format unnoticed.
+fn describe_simulation_failure(cause: RevertCause, settlement_revert: String) -> String {
+    // Causes without a specific failing call report the settlement's revert.
+    let (cause, revert) = match cause {
+        RevertCause::WrapperSetupFailed { error, .. } => ("WrapperSetupFailed", error),
+        RevertCause::CallerNotSolver { .. } => ("CallerNotSolver", settlement_revert),
+        RevertCause::PreHookFailed { error, .. } => ("PreHookFailed", error),
+        RevertCause::HookGasLimitTooHigh => ("HookGasLimitTooHigh", settlement_revert),
+        RevertCause::InvalidEip1271Signature => ("InvalidEip1271Signature", settlement_revert),
+        RevertCause::InsufficientBalance => ("InsufficientBalance", settlement_revert),
+        RevertCause::InsufficientAllowance => ("InsufficientAllowance", settlement_revert),
+        RevertCause::SellTokenTransferFailed { error } => ("SellTokenTransferFailed", error),
+        RevertCause::PayoutFailed { error } => ("PayoutFailed", error),
+        RevertCause::PostHookFailed { error, .. } => ("PostHookFailed", error),
+        RevertCause::WrapperExitFailed { error, .. } => ("WrapperExitFailed", error),
+        RevertCause::Other => ("Other", settlement_revert),
+    };
+    format!("{cause}: {revert}")
 }
 
 impl IntoResponse for AddOrderError {
