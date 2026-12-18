@@ -166,22 +166,30 @@ impl Reader {
         }
     }
 
-    /// The content of the object stored under `key`.
-    pub async fn get(&self, key: &str) -> Result<Bytes> {
-        let object = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-            .with_context(|| format!("could not get s3://{}/{key}", self.bucket))?;
+    /// The content of the object stored under `key`, or `None` if the bucket
+    /// has no such object.
+    pub async fn get(&self, key: &str) -> Result<Option<Bytes>> {
+        let request = self.client.get_object().bucket(&self.bucket).key(key);
+        let object = match request.send().await {
+            Ok(object) => object,
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|err| err.is_no_such_key()) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("could not get s3://{}/{key}", self.bucket));
+            }
+        };
         let body = object
             .body
             .collect()
             .await
             .with_context(|| format!("could not read s3://{}/{key}", self.bucket))?;
-        Ok(body.into_bytes())
+        Ok(Some(body.into_bytes()))
     }
 }
 

@@ -16,10 +16,14 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// holds the configuration to run with: the static configuration `base` with
 /// the override applied, as `render` turns it into `C`.
 ///
-/// The configuration follows the override as it is read. While it cannot be
-/// read, for example because it does not exist, the static configuration
-/// applies, as with an empty override. An override that is rejected leaves the
-/// configuration as it is.
+/// `C` is the configuration the service runs with. `render` builds it from
+/// parsed TOML, for example `Configuration::from_table` for the orderbook, and
+/// fails if that TOML is not a valid configuration.
+///
+/// The configuration follows the override as it is read. While none is
+/// published, or it cannot be read, the static configuration applies, as with
+/// an empty override. An override that is rejected leaves the configuration as
+/// it is.
 ///
 /// # Errors
 ///
@@ -50,11 +54,16 @@ where
     Ok(receiver)
 }
 
+/// Follows the override of a service that runs with the configuration `C`.
 struct Reloader<C> {
     source: Reader,
     allowed: AllowList,
+    /// The static configuration, as parsed TOML.
     base: Table,
+    /// Builds the configuration the service runs with from parsed TOML: the
+    /// static configuration, with or without an override merged into it.
     render: Box<dyn Fn(Table) -> Result<C> + Send + Sync>,
+    /// `base`, rendered.
     static_config: Arc<C>,
     /// The override the published configuration was rendered with. Empty while
     /// the static configuration applies.
@@ -87,23 +96,30 @@ impl<C> Reloader<C> {
     /// Reads the override once and publishes the configuration if the override
     /// changes it.
     async fn update(&mut self) {
-        let read = async {
-            tokio::time::timeout(READ_TIMEOUT, self.source.read())
-                .await
-                .context("timed out")?
-        };
-        let result = match read.await {
-            Ok(document) => self.apply(&document).unwrap_or_else(|err| {
+        let read = tokio::time::timeout(READ_TIMEOUT, self.source.read())
+            .await
+            .context("timed out")
+            .and_then(|read| read);
+        let reload = match read {
+            Ok(Some(document)) => self.apply(&document).unwrap_or_else(|err| {
                 tracing::warn!(?err, "rejected the configuration override");
-                "rejected"
+                Reload::Rejected
             }),
+            Ok(None) => {
+                tracing::debug!("no configuration override is published");
+                self.reset();
+                Reload::Absent
+            }
             Err(err) => {
                 tracing::warn!(?err, "could not read the configuration override");
                 self.reset();
-                "unreadable"
+                Reload::Unreadable
             }
         };
-        self.metrics.reloads.with_label_values(&[result]).inc();
+        self.metrics
+            .reloads
+            .with_label_values(&[reload.label()])
+            .inc();
     }
 
     /// Goes back to the static configuration.
@@ -118,11 +134,10 @@ impl<C> Reloader<C> {
     }
 
     /// Applies the override in `document` unless it is the applied one.
-    /// Returns what was done, as the metrics name it.
-    fn apply(&mut self, document: &str) -> Result<&'static str> {
+    fn apply(&mut self, document: &str) -> Result<Reload> {
         let overrides: Table = toml::from_str(document).context("not valid TOML")?;
         if overrides == self.applied {
-            return Ok("unchanged");
+            return Ok(Reload::Unchanged);
         }
 
         let merged = merge(&self.base, &overrides, &self.allowed)?;
@@ -138,9 +153,37 @@ impl<C> Reloader<C> {
         self.applied = overrides;
         self.metrics
             .overridden_settings
-            .set(merged.settings.len().try_into().unwrap_or(i64::MAX));
+            .set(merged.settings.len().try_into().unwrap_or(u64::MAX));
         self.sender.send_replace(Arc::new(config));
-        Ok("applied")
+        Ok(Reload::Applied)
+    }
+}
+
+/// What came of a read of the override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reload {
+    /// The override changed the configuration.
+    Applied,
+    /// The override is the applied one.
+    Unchanged,
+    /// The override is rejected. The configuration stays as it is.
+    Rejected,
+    /// No override is published. The static configuration applies.
+    Absent,
+    /// The override cannot be read. The static configuration applies.
+    Unreadable,
+}
+
+impl Reload {
+    /// The label of the reload in the metrics.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Unchanged => "unchanged",
+            Self::Rejected => "rejected",
+            Self::Absent => "absent",
+            Self::Unreadable => "unreadable",
+        }
     }
 }
 
@@ -153,7 +196,7 @@ struct Metrics {
 
     /// Settings that the applied configuration override sets. 0 while the
     /// static configuration applies.
-    overridden_settings: prometheus::IntGauge,
+    overridden_settings: prometheus::core::GenericGauge<prometheus::core::AtomicU64>,
 }
 
 #[cfg(test)]
@@ -268,7 +311,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_static_configuration_applies_while_the_source_cannot_be_read() {
+    async fn the_static_configuration_applies_while_no_override_is_published() {
         let mut setup = Setup::new().await;
         setup.publish("limit = 5").await;
         std::fs::remove_file(setup.directory.path().join("override.toml")).unwrap();

@@ -28,15 +28,20 @@ impl Reader {
         }
     }
 
-    /// The override as it is published now.
-    pub(crate) async fn read(&self) -> Result<String> {
+    /// The override as it is published now, or `None` if none is published.
+    pub(crate) async fn read(&self) -> Result<Option<String>> {
         match self {
-            Self::File(path) => tokio::fs::read_to_string(path)
-                .await
-                .with_context(|| format!("could not read {}", path.display())),
+            Self::File(path) => match tokio::fs::read_to_string(path).await {
+                Ok(document) => Ok(Some(document)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err).with_context(|| format!("could not read {}", path.display())),
+            },
             #[cfg(feature = "s3")]
-            Self::S3 { reader, key } => String::from_utf8(reader.get(key).await?.into())
-                .context("the override is not UTF-8"),
+            Self::S3 { reader, key } => reader
+                .get(key)
+                .await?
+                .map(|object| String::from_utf8(object.into()).context("the override is not UTF-8"))
+                .transpose(),
         }
     }
 }
