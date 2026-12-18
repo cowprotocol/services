@@ -1,4 +1,8 @@
-use {observe::redact::PartiallyRedactedUrl, serde::Deserialize, std::time::Duration};
+use {
+    observe::redact::PartiallyRedactedUrl,
+    serde::{Deserialize, Deserializer, de::Error},
+    std::time::Duration,
+};
 
 const fn default_eip1271_onchain_quote_validity() -> Duration {
     Duration::from_mins(10)
@@ -22,12 +26,44 @@ pub struct ExternalSolver {
     pub url: PartiallyRedactedUrl,
 }
 
+/// An entry of `price-estimation-drivers`.
+#[derive(Deserialize)]
+struct ListedDriver {
+    #[serde(flatten)]
+    driver: ExternalSolver,
+    #[serde(default)]
+    suspended: bool,
+}
+
+/// Leaves out the drivers that are listed with `suspended = true`.
+fn active_drivers<'de, D>(deserializer: D) -> Result<Vec<ExternalSolver>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let listed = Vec::<ListedDriver>::deserialize(deserializer)?;
+    // Without a driver nothing can be quoted. Rejecting the configuration lets
+    // a service that reloads it keep the drivers it has.
+    if !listed.is_empty() && listed.iter().all(|listed| listed.suspended) {
+        return Err(D::Error::custom(
+            "every price-estimation-driver is suspended",
+        ));
+    }
+    Ok(listed
+        .into_iter()
+        .filter(|listed| !listed.suspended)
+        .map(|listed| listed.driver)
+        .collect())
+}
+
 /// Configuration for the order quoting / creation process.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(any(test, feature = "test-util"), derive(serde::Serialize))]
 #[serde(rename_all = "kebab-case")]
 pub struct OrderQuoting {
-    /// A list of external drivers used for price estimation.
+    /// A list of external drivers used for price estimation. A driver that is
+    /// listed with `suspended = true` is not part of it. A configuration that
+    /// suspends every listed driver is rejected.
+    #[serde(deserialize_with = "active_drivers")]
     pub price_estimation_drivers: Vec<ExternalSolver>,
 
     /// The time period an EIP1271-quote request is valid.
@@ -169,6 +205,61 @@ mod tests {
         assert_eq!(config.price_estimation_drivers.len(), 2);
         assert_eq!(config.price_estimation_drivers[0].name, "solver-a");
         assert_eq!(config.price_estimation_drivers[1].name, "solver-b");
+    }
+
+    fn driver_names(toml: &str) -> Result<Vec<String>, toml::de::Error> {
+        let config: OrderQuoting = toml::from_str(toml)?;
+        Ok(config
+            .price_estimation_drivers
+            .into_iter()
+            .map(|driver| driver.name)
+            .collect())
+    }
+
+    #[test]
+    fn leaves_out_suspended_drivers() {
+        let toml = r#"
+        [[price-estimation-drivers]]
+        name = "solver-a"
+        url = "http://solver-a:8080"
+        suspended = true
+
+        [[price-estimation-drivers]]
+        name = "solver-b"
+        url = "http://solver-b:9090"
+        suspended = false
+
+        [[price-estimation-drivers]]
+        name = "solver-c"
+        url = "http://solver-c:9090"
+        "#;
+        assert_eq!(driver_names(toml).unwrap(), ["solver-b", "solver-c"]);
+    }
+
+    #[test]
+    fn not_every_driver_can_be_suspended() {
+        let list = |suspended: usize, active: usize| {
+            let driver = |name: usize, suspended: bool| {
+                format!("{{ name = \"{name}\", url = \"http://{name}\", suspended = {suspended} }}")
+            };
+            let drivers: Vec<_> = (0..suspended)
+                .map(|name| driver(name, true))
+                .chain((suspended..suspended + active).map(|name| driver(name, false)))
+                .collect();
+            format!("price-estimation-drivers = [{}]", drivers.join(", "))
+        };
+        for (suspended, active) in [(0, 0), (0, 1), (1, 1), (2, 1), (5, 1)] {
+            let names = driver_names(&list(suspended, active)).unwrap();
+            assert_eq!(names.len(), active, "{suspended} of {}", suspended + active);
+        }
+        for suspended in [1, 3] {
+            let err = driver_names(&list(suspended, 0)).unwrap_err();
+            assert!(
+                err.message()
+                    .contains("every price-estimation-driver is suspended"),
+                "{suspended}: {err}"
+            );
+        }
     }
 
     #[test]
