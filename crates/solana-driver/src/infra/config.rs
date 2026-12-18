@@ -133,7 +133,9 @@ pub struct Rpc {
 /// endpoints in one bundle with the order creations it needs. A bundle's
 /// transactions land in order in one slot, or none of them land. If no endpoint
 /// accepts the bundle, or it doesn't land in time, the driver sends the same
-/// transactions one by one through the RPC endpoint instead.
+/// transactions one by one through the RPC endpoint instead. Block engines drop
+/// a bundle that locks a vote account, so such a settlement skips the bundle
+/// and goes through the RPC endpoint right away.
 #[serde_as]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
