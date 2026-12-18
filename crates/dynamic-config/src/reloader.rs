@@ -1,7 +1,7 @@
 use {
     crate::source::Reader,
     anyhow::{Context, Result, ensure},
-    configs::dynamic::{AllowList, DynamicConfig, Path, merge},
+    configs::dynamic::{AllowList, DynamicConfig, merge},
     std::{
         collections::HashSet,
         sync::{Arc, Mutex},
@@ -29,8 +29,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// The configuration follows each override as it is read. While one is not
 /// published, or cannot be read, the configuration is rendered without it, as
-/// with an empty override. An override that is rejected leaves the
-/// configuration as it is.
+/// with an empty override. An override that does not render with the static
+/// configuration on its own is rejected and leaves the configuration as it is.
+/// The configuration is rendered with the latest version of every override
+/// that is not rejected, and stays as it is while those do not render together.
 ///
 /// # Errors
 ///
@@ -104,15 +106,13 @@ struct Reloader<C> {
     metrics: &'static Metrics,
 }
 
-/// The settings an override sets, and its entries that are skipped.
-type Changes = (Vec<(Path, toml::Value)>, Vec<Path>);
-
-/// An override and what of it the published configuration was rendered with.
+/// An override and its latest version.
 struct Override {
     name: String,
     allowed: AllowList,
-    /// Empty while the override is not applied.
-    applied: Table,
+    /// The latest version that was read and not rejected. Empty while none is
+    /// published. The published configuration may lag behind it.
+    document: Table,
 }
 
 impl<C> Reloader<C> {
@@ -128,7 +128,7 @@ impl<C> Reloader<C> {
             .map(|config| Override {
                 name: config.name.clone(),
                 allowed: config.allowed_paths.clone(),
-                applied: Table::new(),
+                document: Table::new(),
             })
             .collect();
         Ok(Self {
@@ -167,61 +167,73 @@ impl<C> Reloader<C> {
 
     /// Renders the configuration without override `index`.
     fn reset(&mut self, index: usize) {
-        if self.overrides[index].applied.is_empty() {
+        if self.overrides[index].document.is_empty() {
             return;
         }
-        match self.publish(index, Table::new()) {
+        self.overrides[index].document = Table::new();
+        match self.publish() {
             Ok(_) => tracing::warn!("dropped the configuration override"),
-            Err(err) => tracing::error!(?err, "could not drop the configuration override"),
+            Err(err) => tracing::error!(
+                ?err,
+                "dropped the configuration override, but the others do not render without it"
+            ),
         }
     }
 
-    /// Applies the override in `document` as override `index` unless it is the
-    /// applied one.
+    /// Takes `document` as the latest version of override `index` unless it
+    /// is that already, and publishes the configuration if the overrides
+    /// render together.
     fn apply(&mut self, index: usize, document: &str) -> Result<Reload> {
-        let overrides: Table = toml::from_str(document).context("not valid TOML")?;
-        if overrides == self.overrides[index].applied {
+        let document: Table = toml::from_str(document).context("not valid TOML")?;
+        let entry = &self.overrides[index];
+        if document == entry.document {
             return Ok(Reload::Unchanged);
         }
-        let (settings, skipped) = self.publish(index, overrides)?;
-        let settings: Vec<_> = settings
+        // On its own first, so that an override applied after it cannot hide
+        // a setting it gets wrong.
+        let merged = merge(&self.base, &document, &entry.allowed)?;
+        (self.render)(merged.config).context("the configuration is not valid with the override")?;
+        self.overrides[index].document = document;
+        let settings: Vec<_> = merged
+            .settings
             .iter()
             .map(|(path, value)| format!("{path} = {value}"))
             .collect();
-        let skipped: Vec<_> = skipped.iter().map(ToString::to_string).collect();
+        let skipped: Vec<_> = merged.unknown.iter().map(ToString::to_string).collect();
+        if let Err(err) = self.publish() {
+            tracing::warn!(
+                ?err,
+                ?settings,
+                ?skipped,
+                "the configuration override does not render with the others yet"
+            );
+            return Ok(Reload::Pending);
+        }
         tracing::info!(?settings, ?skipped, "applying a configuration override");
         Ok(Reload::Applied)
     }
 
-    /// Publishes the configuration rendered with `overrides` in place of
-    /// override `index`, and returns the settings these set and the entries
-    /// they skip. Nothing changes if the configuration cannot be rendered.
-    fn publish(&mut self, index: usize, overrides: Table) -> Result<Changes> {
+    /// Publishes the configuration rendered with the latest version of every
+    /// override. Nothing changes if it cannot be rendered.
+    fn publish(&mut self) -> Result<()> {
         let mut config = self.base.clone();
-        let mut changes = (vec![], vec![]);
-        for (other, entry) in self.overrides.iter().enumerate() {
-            let applied = if other == index {
-                &overrides
-            } else {
-                &entry.applied
-            };
-            let merged = merge(&config, applied, &entry.allowed)
+        let mut settings = Vec::with_capacity(self.overrides.len());
+        for entry in &self.overrides {
+            let merged = merge(&config, &entry.document, &entry.allowed)
                 .with_context(|| format!("could not merge {}", entry.name))?;
             config = merged.config;
-            if other == index {
-                changes = (merged.settings, merged.unknown);
-            }
+            settings.push(merged.settings.len());
         }
         let config =
-            (self.render)(config).context("the configuration is not valid with the override")?;
-        let name = &self.overrides[index].name;
-        self.metrics
-            .overridden_settings
-            .with_label_values(&[name])
-            .set(changes.0.len().try_into().unwrap_or(u64::MAX));
-        self.overrides[index].applied = overrides;
+            (self.render)(config).context("the configuration is not valid with the overrides")?;
+        for (entry, settings) in self.overrides.iter().zip(settings) {
+            self.metrics
+                .overridden_settings
+                .with_label_values(&[&entry.name])
+                .set(settings.try_into().unwrap_or(u64::MAX));
+        }
         self.sender.send_replace(Arc::new(config));
-        Ok(changes)
+        Ok(())
     }
 }
 
@@ -234,6 +246,9 @@ enum Reload {
     Unchanged,
     /// The override is rejected. The configuration stays as it is.
     Rejected,
+    /// The override is taken, but does not render with the others. The
+    /// configuration stays as it is until they change.
+    Pending,
     /// No override is published. The configuration is rendered without it.
     Absent,
     /// The override cannot be read. The configuration is rendered without it.
@@ -247,6 +262,7 @@ impl Reload {
             Self::Applied => "applied",
             Self::Unchanged => "unchanged",
             Self::Rejected => "rejected",
+            Self::Pending => "pending",
             Self::Absent => "absent",
             Self::Unreadable => "unreadable",
         }
@@ -394,7 +410,7 @@ mod tests {
 
         setup.read().await;
         assert_eq!(setup.limit(), 1);
-        assert!(setup.reloader.overrides[0].applied.is_empty());
+        assert!(setup.reloader.overrides[0].document.is_empty());
 
         setup.publish("limit = 5").await;
         assert_eq!(setup.limit(), 5);
@@ -423,14 +439,18 @@ mod tests {
         assert!(Reloader::new(&[config], toml::from_str("limit = 1").unwrap(), render).is_err());
     }
 
-    #[test]
-    fn applies_the_overrides_in_their_order() {
-        let config = |name: &str| DynamicConfig {
+    /// An override that may change every setting.
+    fn config(name: &str) -> DynamicConfig {
+        DynamicConfig {
             name: name.to_string(),
             source: Source::File("override.toml".into()),
             poll_interval: Duration::from_mins(1),
             allowed_paths: AllowList::from(["limit", "mode"]),
-        };
+        }
+    }
+
+    #[test]
+    fn applies_the_overrides_in_their_order() {
         let render = |table: Table| Ok(table.try_into::<Config>()?);
         let base = toml::from_str(BASE).unwrap();
         let mut reloader =
@@ -448,12 +468,53 @@ mod tests {
         publish(&mut reloader, 1, "limit = 7");
         assert_eq!(**config.borrow(), expected(7, "first"));
 
-        // rejected together with the first
+        // rejected
         publish(&mut reloader, 1, "mode = 3");
         assert_eq!(**config.borrow(), expected(7, "first"));
 
         reloader.update(1, Ok(None));
         assert_eq!(**config.borrow(), expected(5, "first"));
+    }
+
+    #[test]
+    fn applies_overrides_that_only_render_once_both_changed() {
+        // As with two drivers that must not both be suspended.
+        let render = |table: Table| {
+            let config: Config = table.try_into()?;
+            anyhow::ensure!(config.limit > 0 || config.mode != "off", "all is off");
+            Ok(config)
+        };
+        let base = toml::from_str(BASE).unwrap();
+        let mut reloader =
+            Reloader::new(&[config("first"), config("second")], base, render).unwrap();
+        let config = reloader.sender.subscribe();
+        reloader.update(0, Ok(Some("limit = 0".to_string())));
+        reloader.update(1, Ok(Some("limit = 0".to_string())));
+
+        // with the second override's limit, it does not render
+        reloader.update(0, Ok(Some("mode = \"off\"".to_string())));
+        assert_eq!(config.borrow().limit, 0);
+
+        reloader.update(1, Ok(Some("mode = \"off\"".to_string())));
+        assert_eq!(
+            (config.borrow().limit, config.borrow().mode.as_str()),
+            (1, "off")
+        );
+    }
+
+    #[test]
+    fn an_override_cannot_hide_what_another_one_gets_wrong() {
+        let render = |table: Table| Ok(table.try_into::<Config>()?);
+        let base = toml::from_str(BASE).unwrap();
+        let mut reloader =
+            Reloader::new(&[config("first"), config("second")], base, render).unwrap();
+        let config = reloader.sender.subscribe();
+        reloader.update(1, Ok(Some("limit = 5".to_string())));
+        // the second override would set the limit it gets wrong
+        reloader.update(0, Ok(Some("limit = \"many\"".to_string())));
+
+        reloader.update(1, Ok(None));
+        assert_eq!(config.borrow().limit, 1);
     }
 
     #[tokio::test]
