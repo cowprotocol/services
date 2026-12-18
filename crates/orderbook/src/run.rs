@@ -261,9 +261,10 @@ pub async fn run(config: Configuration) {
         web3: web3.clone(),
     })));
 
+    let price_estimation = Arc::new(config.price_estimation);
     let mut price_estimator_factory = PriceEstimatorFactory::new(
-        &config.price_estimation,
-        &config.native_price_estimation.shared,
+        price_estimation.clone(),
+        config.native_price_estimation.shared.clone(),
         factory::Network {
             web3: web3.clone(),
             simulation_web3,
@@ -383,8 +384,8 @@ pub async fn run(config: Configuration) {
                 )
                 .unwrap(),
             },
-            config.price_estimation.quote_timeout,
-            config.price_estimation.max_quote_timeout,
+            price_estimation.quote_timeout,
+            price_estimation.max_quote_timeout,
             usd_reference_token.address,
         )
     };
@@ -520,7 +521,7 @@ pub async fn run(config: Configuration) {
             let _ = shutdown_receiver.await;
         },
         native_price_estimator,
-        config.price_estimation.quote_timeout,
+        price_estimation.quote_timeout,
         current_block_stream,
         config.hide_competition_before_deadline,
         config.order_validation.canonical_batch_interval,
