@@ -14,10 +14,10 @@ use {
 #[serde(rename_all = "kebab-case")]
 pub enum QuoteVerificationMode {
     /// Quotes do not get verified.
-    #[default]
     Unverified,
     /// Quotes get verified whenever possible and verified
     /// quotes are preferred over unverified ones.
+    #[default]
     Prefer,
 }
 
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(config.quote_inaccuracy_limit, BigDecimal::from(1));
         assert!(matches!(
             config.quote_verification,
-            QuoteVerificationMode::Unverified
+            QuoteVerificationMode::Prefer
         ));
         assert_eq!(config.quote_timeout, Duration::from_secs(5));
         assert_eq!(config.balance_overrides.probing_depth, 60);
