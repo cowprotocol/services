@@ -327,7 +327,7 @@ pub struct SellFunds {
 
 impl SellFunds {
     /// The part of the balance the settlement can pull.
-    pub fn funded(self) -> u64 {
+    pub fn effective_balance(self) -> u64 {
         self.balance.min(self.allowance)
     }
 }
@@ -880,13 +880,13 @@ mod tests {
             allowance,
         };
         assert_eq!(funds(delegated), held(600));
-        assert_eq!(funds(delegated).funded(), 600);
+        assert_eq!(funds(delegated).effective_balance(), 600);
         assert_eq!(
             funds(TokenAccount {
                 delegated_amount: 5_000,
                 ..delegated
             })
-            .funded(),
+            .effective_balance(),
             1_000
         );
         assert_eq!(

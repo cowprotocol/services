@@ -22,6 +22,7 @@ use {
     },
     app_data::{AppDataHash, OrderCreationAppData},
     axum::{Json, http::StatusCode},
+    base64::{Engine, prelude::BASE64_STANDARD},
     bigdecimal::{BigDecimal, ToPrimitive},
     cow_settlement_interface::{
         SettlementError,
@@ -112,8 +113,8 @@ enum PlacementError {
     InvalidSignature,
     BlockhashExpired,
     DuplicatedOrder,
-    InsufficientBalance,
-    InsufficientAllowance,
+    InsufficientBalance { balance: u64, needed: u64 },
+    InsufficientAllowance { allowance: u64, needed: u64 },
 }
 
 impl From<PlacementError> for error::Reply {
@@ -165,11 +166,11 @@ impl From<PlacementError> for error::Reply {
                 "the transaction's blockhash is no longer valid, sign a fresh one",
             ),
             PlacementError::DuplicatedOrder => ("DuplicatedOrder", "an order with this uid exists"),
-            PlacementError::InsufficientBalance => (
+            PlacementError::InsufficientBalance { .. } => (
                 "InsufficientBalance",
                 "the sell token account holds too little of the sell token once the creation runs",
             ),
-            PlacementError::InsufficientAllowance => (
+            PlacementError::InsufficientAllowance { .. } => (
                 "InsufficientAllowance",
                 "the sell token account delegates too little of the sell token to the settlement \
                  state PDA once the creation runs",
@@ -329,10 +330,17 @@ async fn place(
         return Err(PlacementError::DuplicatedOrder.into());
     }
     if let Err(failure) = check_funding(sponsoring, &transaction, &order).await {
+        // A refused order is not stored, so the log carries its creation
+        // transaction.
+        tracing::warn!(
+            order_uid = %order.uid,
+            ?failure,
+            transaction = %BASE64_STANDARD.encode(&order.presigned_transaction),
+            "order fails the funds check"
+        );
         if sponsoring.refuse_unfunded_orders {
             return Err(failure);
         }
-        tracing::warn!(order_uid = %order.uid, ?failure, "placing an order that fails the funds check");
     }
 
     let quote = find_or_create_quote(
@@ -743,10 +751,18 @@ async fn check_funding(
         order.sell_amount
     };
     if funds.balance < needed {
-        return Err(PlacementError::InsufficientBalance.into());
+        return Err(PlacementError::InsufficientBalance {
+            balance: funds.balance,
+            needed,
+        }
+        .into());
     }
     if funds.allowance < needed {
-        return Err(PlacementError::InsufficientAllowance.into());
+        return Err(PlacementError::InsufficientAllowance {
+            allowance: funds.allowance,
+            needed,
+        }
+        .into());
     }
     Ok(())
 }

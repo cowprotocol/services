@@ -4732,11 +4732,11 @@ async fn solana_db_create_order_checks_the_funds_its_creation_leaves() {
         })
     );
 
-    let stranger = sponsored_intent(solana_sdk::pubkey::Pubkey::new_unique(), false);
+    let stranger_intent = sponsored_intent(solana_sdk::pubkey::Pubkey::new_unique(), false);
     for (account, expected) in [
         (None, "InsufficientBalance"),
         (
-            Some(sell_account(&stranger, 1_000, 1_000)),
+            Some(sell_account(&stranger_intent, 1_000, 1_000)),
             "InsufficientBalance",
         ),
         (

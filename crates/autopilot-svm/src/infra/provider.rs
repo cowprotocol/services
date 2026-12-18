@@ -619,7 +619,7 @@ fn funded_orders(
                         &Pubkey::new_from_array(order.owner.0),
                         state_pda,
                     )
-                    .funded()
+                    .effective_balance()
                 });
             order.sell_balance = Some(balance);
             let funded = if order.partially_fillable {
