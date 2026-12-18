@@ -290,7 +290,8 @@ impl QuoteHandler {
 
         let app_data = self
             .order_validator
-            .validate_app_data(&request.app_data, &full_app_data_override)?;
+            .validate_app_data(&request.app_data, &full_app_data_override)
+            .await?;
 
         let order = PreOrderData::from(request);
         // Capture valid_to once so the value validated here is the exact value
@@ -301,9 +302,12 @@ impl QuoteHandler {
         // EthFlow orders only carry the app-data hash on-chain, so keep the
         // document for when the order gets indexed. The quote doesn't wait for
         // the write. It only has to land before the indexing, and that waits
-        // for the user to sign and mine the order.
+        // for the user to sign and mine the order. Auth wrapper envelopes
+        // aren't the document's hash, so they get skipped: the registry would
+        // refuse them, and their orders bring the document along anyway.
         if let OrderCreationAppData::Full { full } | OrderCreationAppData::Both { full, .. } =
             &request.app_data
+            && app_data.inner.hash == request.app_data.hash()
         {
             let (registry, hash, full) = (self.app_data.clone(), app_data.inner.hash, full.clone());
             tokio::spawn(

@@ -6,8 +6,8 @@
 
 use {
     alloy_contract::Error,
-    alloy_primitives::Address,
-    contracts::{GPv2AllowListAuthentication, ICowWrapper},
+    alloy_primitives::{Address, B256},
+    contracts::{BasicAuthWrapper::BasicAuthWrapper, GPv2AllowListAuthentication, ICowWrapper},
     ethrpc::alloy::errors::ContractErrorExt,
     std::collections::HashSet,
 };
@@ -42,6 +42,27 @@ impl Validator {
             }
         }
         Ok(None)
+    }
+
+    /// The appData an auth wrapper sets for the orders it settles, computed
+    /// by the wrapper itself. `None` if the wrapper can't be trusted to settle
+    /// orders, since any contract can claim to compute an appData.
+    ///
+    /// Works for any auth wrapper, not only `BasicAuthWrapper`: they all
+    /// inherit `computeOrderAppData` from `CowAuthWrapper`.
+    pub async fn auth_wrapper_order_app_data(
+        &self,
+        wrapper: Address,
+        call: BasicAuthWrapper::computeOrderAppDataCall,
+    ) -> Result<Option<B256>, Error> {
+        if self.is_invalid(wrapper).await? {
+            return Ok(None);
+        }
+        BasicAuthWrapper::new(wrapper, self.authenticator.provider())
+            .call_builder(&call)
+            .call()
+            .await
+            .map(Some)
     }
 
     /// A wrapper is invalid if it isn't an authorized solver since only those
