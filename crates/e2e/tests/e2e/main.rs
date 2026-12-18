@@ -7,6 +7,7 @@
 mod api_version;
 mod app_data;
 mod app_data_signer;
+mod auth_wrapper;
 mod autopilot_leader;
 mod buffers;
 mod contract_revert;
