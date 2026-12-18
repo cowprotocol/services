@@ -1,6 +1,6 @@
 use {
     ::alloy::{
-        primitives::keccak256,
+        primitives::{Address, keccak256},
         providers::{
             Provider,
             ext::{AnvilApi, ImpersonateConfig},
@@ -201,46 +201,98 @@ async fn auth_wrapper_order(web3: Web3) {
         .call()
         .await
         .unwrap();
-    let app_data_document = |wrapper_data: Vec<u8>| {
+    let wrapper_entry = |wrapper: Address, data: &[u8]| {
         json!({
-            "appCode": "e2e-auth-wrapper",
-            "metadata": {
-                "wrappers": [{
-                    "address": wrapper.address(),
-                    "data": ::alloy::primitives::hex::encode_prefixed(wrapper_data),
-                    "isOmittable": false,
-                }],
-            },
+            "address": wrapper,
+            "data": ::alloy::primitives::hex::encode_prefixed(data),
+            "isOmittable": false,
+        })
+    };
+    let app_data_document = |app_code: &str, wrapper_entry: serde_json::Value| {
+        json!({
+            "appCode": app_code,
+            "metadata": { "wrappers": [wrapper_entry] },
             "version": "1.1.0",
         })
         .to_string()
     };
+    let valid_wrapper_data = wrapper_data(&trader_signature, &params);
+    let full_app_data = app_data_document(
+        "e2e-auth-wrapper",
+        wrapper_entry(*wrapper.address(), &valid_wrapper_data),
+    );
 
+    // The orderbook only accepts the envelope as the order's appData if a
+    // trusted wrapper vouches for it, for the document solvers get.
+    let rejected_envelope = async |full: String| {
+        let order = OrderCreation {
+            app_data: OrderCreationAppData::Both {
+                full,
+                expected: envelope,
+            },
+            ..order_template.clone()
+        };
+        let (status, body) = services.create_order(&order).await.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("AppDataHashMismatch"), "{body}");
+    };
     // Params other than the ones the envelope commits to make the wrapper
-    // compute a different envelope, so the orderbook rejects the order.
+    // compute a different envelope.
     let tampered_params = WrapperParams {
         target: trader.address(),
         amount: 43,
         label: "e2e".to_string(),
     }
     .abi_encode();
-    let tampered_order = OrderCreation {
-        app_data: OrderCreationAppData::Both {
-            full: app_data_document(wrapper_data(&trader_signature, &tampered_params)),
-            expected: envelope,
-        },
-        ..order_template.clone()
-    };
-    let (status, body) = services.create_order(&tampered_order).await.unwrap_err();
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body.contains("AppDataHashMismatch"), "{body}");
+    rejected_envelope(app_data_document(
+        "e2e-auth-wrapper",
+        wrapper_entry(
+            *wrapper.address(),
+            &wrapper_data(&trader_signature, &tampered_params),
+        ),
+    ))
+    .await;
+    // Anyone can deploy a wrapper computing the same envelope, but only
+    // allow-listed ones are trusted.
+    let untrusted_wrapper = BasicAuthWrapper::Instance::deploy(
+        web3.provider.clone(),
+        *onchain.contracts().gp_settlement.address(),
+    )
+    .await
+    .unwrap();
+    rejected_envelope(app_data_document(
+        "e2e-auth-wrapper",
+        wrapper_entry(*untrusted_wrapper.address(), &valid_wrapper_data),
+    ))
+    .await;
+    // The wrapper data commits to a different document than the one solvers
+    // get.
+    rejected_envelope(app_data_document(
+        "e2e-other-app",
+        wrapper_entry(*wrapper.address(), &valid_wrapper_data),
+    ))
+    .await;
+    // Too short for the auth wrapper data layout.
+    rejected_envelope(app_data_document(
+        "e2e-auth-wrapper",
+        wrapper_entry(*wrapper.address(), &valid_wrapper_data[..480]),
+    ))
+    .await;
+    // Solvers may drop omittable wrappers, and the envelope doesn't cover the
+    // flag.
+    let mut omittable_entry = wrapper_entry(*wrapper.address(), &valid_wrapper_data);
+    omittable_entry["isOmittable"] = true.into();
+    rejected_envelope(app_data_document("e2e-auth-wrapper", omittable_entry)).await;
 
     // Only the params' `target` may authorize the order. The orderbook can't
     // tell from the app data, but the wrapper refuses to settle it, so the
     // order creation simulation rejects it.
     let unauthorized_order = OrderCreation {
         app_data: OrderCreationAppData::Both {
-            full: app_data_document(wrapper_data(&sign(&impostor), &params)),
+            full: app_data_document(
+                "e2e-auth-wrapper",
+                wrapper_entry(*wrapper.address(), &wrapper_data(&sign(&impostor), &params)),
+            ),
             expected: envelope,
         },
         ..order_template.clone()
@@ -252,7 +304,6 @@ async fn auth_wrapper_order(web3: Web3) {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("WrapperSetupFailed"), "{body}");
 
-    let full_app_data = app_data_document(wrapper_data(&trader_signature, &params));
     let order = OrderCreation {
         app_data: OrderCreationAppData::Both {
             full: full_app_data.clone(),
