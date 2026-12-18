@@ -69,9 +69,9 @@ pub struct Components {
 }
 
 /// A factory for initializing shared price estimators.
-pub struct PriceEstimatorFactory<'a> {
-    args: &'a PriceEstimation,
-    config: &'a NativePriceConfig,
+pub struct PriceEstimatorFactory {
+    args: Arc<PriceEstimation>,
+    config: NativePriceConfig,
     network: Network,
     components: Components,
     /// Hands out the ids quote requests are sent with. Shared by all external
@@ -82,18 +82,18 @@ pub struct PriceEstimatorFactory<'a> {
     estimators: HashMap<String, EstimatorEntry>,
 }
 
-impl<'a> PriceEstimatorFactory<'a> {
+impl PriceEstimatorFactory {
     pub async fn new(
-        args: &'a PriceEstimation,
-        config: &'a NativePriceConfig,
+        args: Arc<PriceEstimation>,
+        config: NativePriceConfig,
         network: Network,
         components: Components,
     ) -> Result<Self> {
         let (settlement_simulator, tenderly) =
-            Self::build_simulator(args, &network, &components).await?;
+            Self::build_simulator(&args, &network, &components).await?;
         let trade_verifier = settlement_simulator
             .as_ref()
-            .map(|simulator| Self::build_trade_verifier(args, simulator.clone(), tenderly));
+            .map(|simulator| Self::build_trade_verifier(&args, simulator.clone(), tenderly));
         Ok(Self {
             settlement_simulator,
             trade_verifier,
