@@ -6,6 +6,7 @@ use {
         ipfs::Ipfs,
         ipfs_app_data::IpfsAppData,
         orderbook::Orderbook,
+        quote_competition::{self, QuoteCompetitions},
         quoter::QuoteHandler,
     },
     account_balances::{self, BalanceSimulator},
@@ -43,7 +44,10 @@ use {
     },
     std::{future::Future, net::SocketAddr, sync::Arc, time::Duration},
     token_info::{CachedTokenInfoFetcher, DenyListedTokens, TokenInfoFetcher},
-    tokio::task::{self, JoinHandle},
+    tokio::{
+        sync::watch,
+        task::{self, JoinHandle},
+    },
 };
 
 pub async fn start(args: impl Iterator<Item = String>) {
@@ -95,21 +99,26 @@ pub async fn start(args: impl Iterator<Item = String>) {
     #[cfg(unix)]
     observe::heap_dump_handler::spawn_heap_dump_handler();
     tracing::info!("file configuration:\n{:#?}", config);
-    if !config.dynamic_config.is_empty() {
-        // Nothing reads the configuration this gives yet. What an override
-        // would change shows in the logs and metrics of the reloader.
-        dynamic_config::spawn(
-            &config.dynamic_config,
-            configs::loader::load_toml(&args.config).await,
-            Configuration::from_table,
-        )
-        .await
-        .expect("failed to start reloading the configuration");
-    }
-    run(config).await;
+    let reloaded = match config.dynamic_config.as_slice() {
+        [] => None,
+        dynamic => Some(
+            dynamic_config::spawn(
+                dynamic,
+                configs::loader::load_toml(&args.config).await,
+                Configuration::from_table,
+            )
+            .await
+            .expect("failed to start reloading the configuration"),
+        ),
+    };
+    run(config, reloaded).await;
 }
 
-pub async fn run(config: Configuration) {
+/// Runs the orderbook with `config`. `reloaded` holds that configuration with
+/// the current overrides applied. Of its settings, only the
+/// `order-quoting.price-estimation-drivers` are followed while the orderbook
+/// runs.
+pub async fn run(config: Configuration, reloaded: Option<watch::Receiver<Arc<Configuration>>>) {
     let http_factory = HttpClientFactory::from(config.http_client);
 
     let ethrpc_args = shared::web3::Arguments::from(&config.shared.ethrpc);
@@ -323,30 +332,18 @@ pub async fn run(config: Configuration) {
             .await,
     );
 
-    let price_estimation_solvers: Vec<_> = config
-        .order_quoting
-        .price_estimation_drivers
-        .iter()
-        .map(|driver| configs::native_price_estimators::ExternalSolver {
-            name: driver.name.clone(),
-            url: driver.url.clone(),
-        })
-        .collect();
-    let price_estimator = price_estimator_factory
-        .price_estimator(
-            &price_estimation_solvers,
-            native_price_estimator.clone(),
-            gas_price_estimator.clone(),
-        )
-        .unwrap();
-    let fast_price_estimator = price_estimator_factory
-        .fast_price_estimator(
-            &price_estimation_solvers,
-            config.native_price_estimation.shared.results_required,
-            native_price_estimator.clone(),
-            gas_price_estimator.clone(),
-        )
-        .unwrap();
+    let order_simulator = price_estimator_factory.settlement_simulator().cloned();
+    let quote_competitions = QuoteCompetitions::new(
+        quote_competition::Builder {
+            factory: price_estimator_factory,
+            native: native_price_estimator.clone(),
+            gas: gas_price_estimator.clone(),
+            fast_results_required: config.native_price_estimation.shared.results_required,
+        },
+        &config.order_quoting,
+        reloaded,
+    )
+    .expect("failed to build the quote competitions");
 
     let validity_configuration = OrderValidPeriodConfiguration {
         min: config.order_validation.min_order_validity_period,
@@ -391,29 +388,22 @@ pub async fn run(config: Configuration) {
     };
 
     let verified_quoter = Arc::new(
-        create_quoter(price_estimator.clone()).with_streaming_estimator(price_estimator.clone()),
+        create_quoter(quote_competitions.verified.clone())
+            .with_streaming_estimator(quote_competitions.verified),
     );
 
-    let unverified_price_estimator = price_estimator_factory
-        .unverified_price_estimator(
-            &price_estimation_solvers,
-            native_price_estimator.clone(),
-            gas_price_estimator.clone(),
-        )
-        .unwrap();
     let optimal_quoter = Arc::new(
-        create_quoter(unverified_price_estimator.clone())
-            .with_streaming_estimator(unverified_price_estimator),
+        create_quoter(quote_competitions.unverified.clone())
+            .with_streaming_estimator(quote_competitions.unverified),
     );
 
     // Fast quoting is able to return early and if none of the produced quotes
     // are verifiable we are left with no quote at all. Since fast estimates
     // don't make any promises on correctness we can just skip quote
     // verification for them.
-    let fast_quoter = Arc::new(create_quoter(fast_price_estimator));
+    let fast_quoter = Arc::new(create_quoter(quote_competitions.fast));
 
     let app_data_validator = Validator::new(config.app_data_size_limit);
-    let order_simulator = price_estimator_factory.settlement_simulator().cloned();
 
     let validator_simulator = order_simulator.clone().map(|settlement_simulator| {
         let simulator: Arc<dyn shared::order_creation_simulation::OrderSimulating> = Arc::new(

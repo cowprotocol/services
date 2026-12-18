@@ -232,7 +232,7 @@ impl<'a> Services<'a> {
             ..config
         };
 
-        tokio::task::spawn(orderbook::run(config));
+        tokio::task::spawn(orderbook::run(config, None));
 
         Self::wait_for_api_to_come_up().await;
     }
