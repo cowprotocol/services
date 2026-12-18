@@ -165,7 +165,18 @@ impl Transaction {
                         )
                         .map_err(Error::SignatureRecover)?)
                         .into(),
-                        executed: trade.executedAmount.into(),
+                        // The settlement contract reads `executedAmount` only
+                        // for partially fillable orders and fills any other
+                        // order completely, whatever the field says.
+                        executed: if flags.partially_fillable() {
+                            trade.executedAmount
+                        } else {
+                            match flags.side() {
+                                order::Side::Sell => trade.sellAmount,
+                                order::Side::Buy => trade.buyAmount,
+                            }
+                        }
+                        .into(),
                         uniform_prices,
                         custom_prices: ClearingPrices {
                             sell: lookup(&clearing_prices, trade.sellTokenIndex)?,
