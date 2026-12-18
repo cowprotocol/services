@@ -28,4 +28,6 @@ pub enum Error {
     Mismatch(Path),
     #[error("the static configuration has several entries named `{0}`")]
     Ambiguous(Path),
+    #[error("the override has several entries named `{0}`")]
+    Duplicate(Path),
 }

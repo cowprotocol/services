@@ -1,5 +1,5 @@
 use {
-    serde::{Deserialize, Serialize},
+    serde::{Deserialize, Serialize, Serializer},
     std::{fmt, str::FromStr},
 };
 
@@ -10,12 +10,11 @@ use {
 pub struct Path(Vec<String>);
 
 impl Path {
-    pub(super) fn push(&mut self, key: &str) {
-        self.0.push(key.to_string());
-    }
-
-    pub(super) fn pop(&mut self) {
-        self.0.pop();
+    /// The path of `key` in the table at this path.
+    pub(super) fn join(&self, key: &str) -> Self {
+        let mut keys = self.0.clone();
+        keys.push(key.to_string());
+        Self(keys)
     }
 }
 
@@ -32,8 +31,8 @@ impl<const N: usize> From<[&str; N]> for Path {
 }
 
 /// A [`Path`] in which `*` stands for any one key.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Pattern(Vec<Segment>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,17 +79,24 @@ impl TryFrom<String> for Pattern {
     }
 }
 
-impl From<Pattern> for String {
-    fn from(pattern: Pattern) -> Self {
-        let segments: Vec<_> = pattern
-            .0
-            .into_iter()
-            .map(|segment| match segment {
+impl fmt::Display for Pattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, segment) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(".")?;
+            }
+            f.write_str(match segment {
                 Segment::Key(key) => key,
-                Segment::Any => "*".to_string(),
-            })
-            .collect();
-        segments.join(".")
+                Segment::Any => "*",
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Pattern {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
@@ -160,6 +166,19 @@ mod tests {
             ]),
         ] {
             assert!(!pattern.matches(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_is_displayed_as_it_is_written() {
+        for written in [
+            "a",
+            "a.*.b",
+            "*",
+            "order-quoting.price-estimation-drivers.*.suspended",
+        ] {
+            let pattern: Pattern = written.parse().unwrap();
+            assert_eq!(pattern.to_string(), written);
         }
     }
 

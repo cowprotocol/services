@@ -1,16 +1,19 @@
 use {
     super::{AllowList, Error, Path},
+    std::collections::HashSet,
     toml::{Table, Value},
 };
 
 /// The key that identifies the entries of a list of named tables.
 const NAME: &str = "name";
 
-/// A static configuration with an override applied to it.
+/// The result of applying an override to a static configuration.
 #[derive(Debug, PartialEq)]
 pub struct Merged {
+    /// The static configuration with the override applied.
     pub config: Table,
-    /// The settings the override sets, with their new values.
+    /// The settings the override sets in `config`, with their new values, in
+    /// the order the override has them.
     pub settings: Vec<(Path, Value)>,
     /// Entries of lists of named tables that the override addresses and the
     /// static configuration does not have. Their settings are not applied.
@@ -29,16 +32,11 @@ pub struct Merged {
 /// # Errors
 ///
 /// Nothing is applied if the override sets a value that `allowed` does not
-/// list, also in an entry that is skipped.
+/// list, also in an entry that is skipped, or names an entry twice.
 pub fn merge(base: &Table, overrides: &Table, allowed: &AllowList) -> Result<Merged, Error> {
     let mut config = base.clone();
-    let mut merge = Merge {
-        allowed,
-        path: Path::default(),
-        settings: vec![],
-        unknown: vec![],
-    };
-    merge.table(&mut config, overrides)?;
+    let mut merge = Merge::new(allowed);
+    merge.table(&Path::default(), &mut config, overrides)?;
     Ok(Merged {
         config,
         settings: merge.settings,
@@ -46,35 +44,52 @@ pub fn merge(base: &Table, overrides: &Table, allowed: &AllowList) -> Result<Mer
     })
 }
 
+/// What the merge of an override has found so far. Each step is given the path
+/// of the value it merges, to report the settings and errors there.
 struct Merge<'a> {
     allowed: &'a AllowList,
-    /// Where the value that is being merged is in the configuration.
-    path: Path,
     settings: Vec<(Path, Value)>,
     unknown: Vec<Path>,
 }
 
-impl Merge<'_> {
-    fn table(&mut self, base: &mut Table, overrides: &Table) -> Result<(), Error> {
+impl<'a> Merge<'a> {
+    fn new(allowed: &'a AllowList) -> Self {
+        Self {
+            allowed,
+            settings: vec![],
+            unknown: vec![],
+        }
+    }
+
+    /// Merges the table that the override has at `path` into the static table
+    /// `base`, key by key.
+    fn table(&mut self, path: &Path, base: &mut Table, overrides: &Table) -> Result<(), Error> {
         for (key, value) in overrides {
-            self.path.push(key);
-            self.value(base, key, value)?;
-            self.path.pop();
+            self.value(&path.join(key), base, key, value)?;
         }
         Ok(())
     }
 
-    fn value(&mut self, base: &mut Table, key: &str, value: &Value) -> Result<(), Error> {
+    /// Merges the value that the override has at `path` into `key` of the
+    /// static table `base`: a table key by key, a list of named tables entry by
+    /// entry. Any other value replaces the static one, if `path` is allowed.
+    fn value(
+        &mut self,
+        path: &Path,
+        base: &mut Table,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), Error> {
         match value {
             Value::Table(overrides) => match base.get_mut(key) {
-                Some(Value::Table(base)) => self.table(base, overrides),
-                Some(_) => Err(Error::Mismatch(self.path.clone())),
+                Some(Value::Table(base)) => self.table(path, base, overrides),
+                Some(_) => Err(Error::Mismatch(path.clone())),
                 None => {
                     // Only a setting brings a table into being. An empty table
                     // sets nothing that could be checked, yet could turn on a
                     // section in which every key is optional.
                     let mut added = Table::new();
-                    self.table(&mut added, overrides)?;
+                    self.table(path, &mut added, overrides)?;
                     if !added.is_empty() {
                         base.insert(key.to_string(), Value::Table(added));
                     }
@@ -83,66 +98,80 @@ impl Merge<'_> {
             },
             Value::Array(overrides) if !overrides.is_empty() && is_named(overrides) => {
                 match base.get_mut(key) {
-                    Some(Value::Array(base)) if is_named(base) => self.named(base, overrides),
-                    Some(_) => Err(Error::Mismatch(self.path.clone())),
-                    None => self.named(&mut [], overrides),
+                    Some(Value::Array(base)) if is_named(base) => self.named(path, base, overrides),
+                    Some(_) => Err(Error::Mismatch(path.clone())),
+                    None => self.named(path, &mut [], overrides),
                 }
             }
             _ => {
                 if matches!(base.get(key), Some(Value::Table(_))) {
-                    return Err(Error::Mismatch(self.path.clone()));
+                    return Err(Error::Mismatch(path.clone()));
                 }
-                if !self.allowed.allows(&self.path) {
-                    return Err(Error::NotAllowed(self.path.clone()));
+                if !self.allowed.allows(path) {
+                    return Err(Error::NotAllowed(path.clone()));
                 }
                 base.insert(key.to_string(), value.clone());
-                self.settings.push((self.path.clone(), value.clone()));
+                self.settings.push((path.clone(), value.clone()));
                 Ok(())
             }
         }
     }
 
-    fn named(&mut self, base: &mut [Value], overrides: &[Value]) -> Result<(), Error> {
+    /// Merges the list of named tables that the override has at `path` into the
+    /// static list `base`: each entry into the static entry with its name.
+    fn named(&mut self, path: &Path, base: &mut [Value], overrides: &[Value]) -> Result<(), Error> {
+        let mut names = HashSet::new();
         for entry in overrides {
+            let name = name_of(entry).expect("checked by is_named");
+            let path = path.join(name);
+            // Which of two entries with one name wins would depend on their
+            // order. The process that writes the override got it wrong.
+            if !names.insert(name) {
+                return Err(Error::Duplicate(path));
+            }
             let mut settings = entry.as_table().expect("checked by is_named").clone();
-            let Some(Value::String(name)) = settings.remove(NAME) else {
-                unreachable!("checked by is_named");
-            };
-            self.path.push(&name);
-            self.entry(base, &name, &settings)?;
-            self.path.pop();
+            settings.remove(NAME);
+            self.entry(&path, base, name, &settings)?;
         }
         Ok(())
     }
 
-    fn entry(&mut self, base: &mut [Value], name: &str, settings: &Table) -> Result<(), Error> {
+    /// Merges the `settings` of the override's entry named `name`, which is at
+    /// `path`, into the entry of the static list `base` with that name. If the
+    /// static list has no such entry, the entry is skipped and reported as
+    /// unknown.
+    fn entry(
+        &mut self,
+        path: &Path,
+        base: &mut [Value],
+        name: &str,
+        settings: &Table,
+    ) -> Result<(), Error> {
         let mut named = base
             .iter_mut()
             .filter(|entry| name_of(entry) == Some(name))
             .filter_map(Value::as_table_mut);
         let entry = named.next();
         if named.next().is_some() {
-            return Err(Error::Ambiguous(self.path.clone()));
+            return Err(Error::Ambiguous(path.clone()));
         }
         if let Some(entry) = entry {
-            return self.table(entry, settings);
+            return self.table(path, entry, settings);
         }
 
         // The settings are dropped, but they still have to be allowed.
-        let applied = self.settings.len();
-        let unknown = self.unknown.len();
-        self.table(&mut Table::new(), settings)?;
-        self.settings.truncate(applied);
-        self.unknown.truncate(unknown);
-        self.unknown.push(self.path.clone());
+        Merge::new(self.allowed).table(path, &mut Table::new(), settings)?;
+        self.unknown.push(path.clone());
         Ok(())
     }
 }
 
+/// The name of an entry of a list of named tables.
 fn name_of(entry: &Value) -> Option<&str> {
     entry.as_table()?.get(NAME)?.as_str()
 }
 
+/// Whether every entry of `list` is a table with a name.
 fn is_named(list: &[Value]) -> bool {
     list.iter().all(|entry| name_of(entry).is_some())
 }
@@ -425,6 +454,32 @@ mod tests {
                 ),
                 Err(Error::Mismatch(path)),
                 "{overrides}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_an_entry_the_override_names_twice() {
+        for name in ["a", "removed"] {
+            let overrides = format!(
+                r#"
+                [[order-quoting.price-estimation-drivers]]
+                name = "{name}"
+                suspended = true
+
+                [[order-quoting.price-estimation-drivers]]
+                name = "{name}"
+                suspended = false
+                "#
+            );
+            assert_eq!(
+                merged(&overrides, [DRIVER_SUSPENDED]),
+                Err(Error::Duplicate(Path::from([
+                    "order-quoting",
+                    "price-estimation-drivers",
+                    name
+                ]))),
+                "{name}"
             );
         }
     }
