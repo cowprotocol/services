@@ -380,23 +380,21 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         )
     };
 
-    let price_estimator = price_estimator_factory
-        .price_estimator(
-            &config
-                .order_quoting
-                .price_estimation_drivers
-                .iter()
-                .map(
-                    |price_estimator_driver| configs::native_price_estimators::ExternalSolver {
-                        name: price_estimator_driver.name.clone(),
-                        url: price_estimator_driver.url.clone(),
-                    },
-                )
-                .collect::<Vec<_>>(),
-            api_native_price_estimator.clone(),
-            gas_price_estimator.clone(),
-        )
-        .unwrap();
+    let price_estimator = price_estimator_factory.price_estimator(
+        &config
+            .order_quoting
+            .price_estimation_drivers
+            .iter()
+            .map(
+                |price_estimator_driver| configs::native_price_estimators::ExternalSolver {
+                    name: price_estimator_driver.name.clone(),
+                    url: price_estimator_driver.url.clone(),
+                },
+            )
+            .collect::<Vec<_>>(),
+        api_native_price_estimator.clone(),
+        gas_price_estimator.clone(),
+    );
 
     let skip_event_sync_start = if config.ethflow.skip_event_sync {
         Some(
