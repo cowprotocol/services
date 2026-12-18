@@ -104,7 +104,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 alloy = { workspace = true, features = ["signer-mnemonic"] }
 app-data = { workspace = true, features = ["test_helpers"] }
-brotli = { workspace = true }
+burli = { workspace = true }
 contracts = { workspace = true }
 ethrpc = { workspace = true, features = ["test-util"] }
 flate2 = { workspace = true }

@@ -8,7 +8,6 @@ use {
         },
     },
     alloy::primitives::{Address, U256},
-    brotli::enc::writer::CompressorWriter,
     bytes::Bytes,
     chrono::{DateTime, Utc},
     eth_domain_types as eth,
@@ -26,7 +25,6 @@ use {
         borrow::Cow,
         collections::{HashMap, HashSet},
         convert::Infallible,
-        io::Write,
         time::Duration,
     },
 };
@@ -185,16 +183,11 @@ fn compress(json: &[u8]) -> Option<Bytes> {
     // quality 1: fastest brotli level. Already beats gzip-3 on both
     // ratio and speed for our JSON payloads.
     //
-    // lgwin 22: LZ77 window = 2^22 - 16 ≈ 4 MB. How far back the
-    // compressor looks for repeated patterns. The decompressor must
-    // allocate up to this much memory, regardless of the body size.
-    //
-    // 4096: internal I/O buffer for flushing to the output Vec.
-    // Doesn't affect compression ratio. Tested 512 B to 256 KB with
-    // no meaningful difference; 4 KB is a standard default.
-    let mut encoder = CompressorWriter::new(Vec::new(), 4096, 1, 22);
-    match encoder.write_all(json).and_then(|_| encoder.flush()) {
-        Ok(()) => Some(Bytes::from(encoder.into_inner())),
+    // burli's window is lgwin 22: LZ77 window = 2^22 - 16 ≈ 4 MB. How far
+    // back the compressor looks for repeated patterns. The decompressor
+    // must allocate up to this much memory, regardless of the body size.
+    match burli::compress(json, 1) {
+        Ok(compressed) => Some(Bytes::from(compressed)),
         Err(err) => {
             tracing::error!(
                 ?err,
