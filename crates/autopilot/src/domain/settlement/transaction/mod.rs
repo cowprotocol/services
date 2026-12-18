@@ -168,6 +168,8 @@ impl Transaction {
                         // The settlement contract reads `executedAmount` only
                         // for partially fillable orders and fills any other
                         // order completely, whatever the field says.
+                        // https://github.com/cowprotocol/contracts/blob/main/src/contracts/GPv2Settlement.sol#L385-L386
+                        // https://github.com/cowprotocol/contracts/blob/main/src/contracts/GPv2Settlement.sol#L407-L408
                         executed: if flags.partially_fillable() {
                             trade.executedAmount
                         } else {
