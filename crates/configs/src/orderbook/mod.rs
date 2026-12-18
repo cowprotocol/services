@@ -174,6 +174,11 @@ impl Configuration {
 
     pub fn validate(self) -> anyhow::Result<Self> {
         self.shared.validate()?;
+        // Also when an override replaces the list of drivers.
+        anyhow::ensure!(
+            !self.order_quoting.price_estimation_drivers.is_empty(),
+            "the orderbook needs a price-estimation-driver that is not suspended"
+        );
         Ok(self)
     }
 }
@@ -521,6 +526,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn needs_a_quote_driver() {
+        let config = r#"
+            [native-price-estimation]
+            estimators = [[{type = "CoinGecko"}]]
+
+            [order-quoting]
+            price-estimation-drivers = []
+
+            [fee-engine]
+            usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        "#;
+        let err = Configuration::from_table(toml::from_str(config).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("price-estimation-driver"), "{err}");
     }
 
     #[test]
