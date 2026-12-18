@@ -38,8 +38,10 @@ compute-unit-limit-headroom-units = 20000
 # slot, or none of them land. If no endpoint accepts the bundle, or it doesn't
 # land within `landing-slots`, the driver sends the same transactions one by one
 # through the RPC endpoint instead. Block engines drop a bundle that locks a
-# vote account, so such a settlement skips the bundle and goes through the RPC
-# endpoint right away. Omit the section to send through the RPC endpoint only.
+# vote account, so such a settlement skips the bundle: its creations go through
+# the RPC endpoint, then the settlement goes to the same endpoints through
+# `sendTransaction`, with the same fallback. Omit the section to send through
+# the RPC endpoint only.
 # [bundles]
 # Every bundle goes to all of the endpoints at once.
 # endpoints = ["https://bundles.example.com"]
