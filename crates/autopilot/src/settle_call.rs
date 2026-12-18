@@ -102,17 +102,29 @@ impl SettleCall {
     ) -> Result<TxId, SettleError> {
         let auction_id = request.auction_id();
         let deadline = request.submission_deadline_latest_block();
-
-        let settle = async move {
-            let current_block = self.eth.current_block().borrow().number;
-            anyhow::ensure!(current_block < deadline, "submission deadline was missed");
-
-            self.store_execution_started(auction_id, solver, solution_uid, current_block, deadline);
-            request
-                .send(driver, self.max_settlement_transaction_wait)
-                .await
+        let current_block = self.eth.current_block().borrow().number;
+        if current_block >= deadline {
+            return Err(SettleError::Other(anyhow::anyhow!(
+                "submission deadline was missed"
+            )));
         }
-        .boxed();
+
+        // The started and ended writes are order independent in the database
+        // layer (end write is an upsert, start write is `ON CONFLICT DO
+        // NOTHING`), so they can run on independent background tasks.
+        let execution_started = ExecutionStarted {
+            auction_id,
+            solver,
+            solution_uid,
+            start_timestamp: chrono::Utc::now(),
+            start_block: current_block,
+            deadline_block: deadline,
+        };
+        self.store_execution_started(execution_started.clone());
+
+        let settle = request
+            .send(driver, self.max_settlement_transaction_wait)
+            .boxed();
 
         let wait_for_settlement_transaction = self
             .wait_for_settlement_transaction(auction_id, solver, deadline, solution_uid)
@@ -130,32 +142,16 @@ impl SettleCall {
             }
         };
 
-        self.store_execution_ended(solver, auction_id, solution_uid, &result);
+        self.store_execution_ended(&result, execution_started);
 
         result
     }
 
     /// Stores settlement execution started event in the DB in a background
     /// task to not block the caller.
-    fn store_execution_started(
-        &self,
-        auction_id: i64,
-        solver: eth::Address,
-        solution_uid: usize,
-        start_block: u64,
-        deadline_block: u64,
-    ) {
+    fn store_execution_started(&self, execution_started: ExecutionStarted) {
         let persistence = self.persistence.clone();
         tokio::spawn(async move {
-            let execution_started = ExecutionStarted {
-                auction_id,
-                solver,
-                solution_uid,
-                start_timestamp: chrono::Utc::now(),
-                start_block,
-                deadline_block,
-            };
-
             if let Err(err) = persistence
                 .store_settlement_execution_started(execution_started)
                 .await
@@ -166,17 +162,19 @@ impl SettleCall {
     }
 
     /// Stores settlement execution ended event in the DB in a background task
-    /// to not block the caller.
-    fn store_execution_ended(
-        &self,
-        solver: eth::Address,
-        auction_id: i64,
-        solution_uid: usize,
-        result: &Result<TxId, SettleError>,
-    ) {
+    /// to not block the caller. The start fields of `started` are forwarded so
+    /// the end write can upsert the row even if the started insert has not
+    /// committed yet or failed.
+    fn store_execution_ended(&self, result: &Result<TxId, SettleError>, started: ExecutionStarted) {
         let end_timestamp = chrono::Utc::now();
         let current_block = self.eth.current_block().borrow().number;
         let persistence = self.persistence.clone();
+        let auction_id = started.auction_id;
+        let solver = started.solver;
+        let solution_uid = started.solution_uid;
+        let start_timestamp = started.start_timestamp;
+        let start_block = started.start_block;
+        let deadline_block = started.deadline_block;
         let outcome = match result {
             Ok(_) => "success".to_string(),
             Err(SettleError::Timeout) => "timeout".to_string(),
@@ -188,6 +186,9 @@ impl SettleCall {
                 auction_id,
                 solver,
                 solution_uid,
+                start_timestamp,
+                start_block,
+                deadline_block,
                 end_timestamp,
                 end_block: current_block,
                 outcome,
