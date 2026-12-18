@@ -836,12 +836,16 @@ impl Competition {
                 })
             },
         )?;
-        // No bundle endpoint sees a settlement that locks a vote account, so
-        // it pays no tip.
-        let resolved = if locks_vote_account {
-            resolved.with_tip(None)
+        // A bundle that locks a vote account would never land, so such a
+        // settlement is sent as with bundles off: its creations land first,
+        // and it goes through the RPC endpoint alone, without the tip.
+        let (resolved, creations) = if locks_vote_account {
+            tracing::info!("settlement locks a vote account, sending it without a bundle");
+            self.land_creations(&creations, submission_deadline_slot)
+                .await?;
+            (resolved.with_tip(None), Vec::new())
         } else {
-            resolved
+            (resolved, creations)
         };
         let transaction = resolved
             .encode(self.solver.signer(), blockhash, estimate)
@@ -878,17 +882,7 @@ impl Competition {
         }
 
         let signature = match &self.bundles {
-            // The bundle would never land, so the settlement goes through the
-            // RPC endpoint right away, behind its creations. No bundle goes
-            // out, so a failed creation proves the settlement unsent and
-            // surfaces as `FailedToCreate`.
-            Some(_) if locks_vote_account => {
-                tracing::info!("settlement locks a vote account, sending it without a bundle");
-                self.land_creations(&creations, submission_deadline_slot)
-                    .await?;
-                self.submit(&transaction, submission_deadline_slot).await?
-            }
-            Some(bundles) => {
+            Some(bundles) if !locks_vote_account => {
                 let landing_slot = slot
                     .saturating_add(bundles.landing_slots)
                     .min(submission_deadline_slot);
@@ -900,7 +894,7 @@ impl Competition {
                 )
                 .await?
             }
-            None => self.submit(&transaction, submission_deadline_slot).await?,
+            _ => self.submit(&transaction, submission_deadline_slot).await?,
         };
 
         Ok(signature)
