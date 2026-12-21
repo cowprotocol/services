@@ -19,7 +19,6 @@ use {
         token_program::TokenProgram,
     },
     cow_solana_rpc::SolanaRPC,
-    futures::future::join_all,
     moka::sync::Cache,
     observe::tracing::lazy::Lazy,
     solana_sdk::{
@@ -238,49 +237,29 @@ impl Verifier {
         matches!(self.mode, QuoteVerificationMode::Prefer)
     }
 
-    /// Verify each of the `quotes` of `order`, whose quoted order `owner`
-    /// owns: a verified quote is marked, the rest stay as the drivers gave
-    /// them. Returns the quotes kept and the inaccurate ones dropped.
-    pub async fn verify(
-        &self,
-        order: &Order,
-        owner: Pubkey,
-        quotes: Vec<Quote>,
-    ) -> (Vec<Quote>, Vec<Quote>) {
-        let largest_sell = quotes
-            .iter()
-            .map(|quote| quote.sell_amount)
-            .max()
-            .unwrap_or(0);
-        let funding = self
-            .funding(order, largest_sell)
-            .await
-            .inspect_err(|err| tracing::debug!(?err, "quote funding not read"))
-            .ok();
-        let verdicts = join_all(quotes.into_iter().map(|quote| async {
-            let verdict = match &funding {
-                Some(funding) => self.verify_one(order, owner, funding, &quote).await,
-                None => Verdict::Unverified,
-            };
-            metrics()
-                .quote_verifications
-                .with_label_values(&[verdict.label(), quote.driver.as_str()])
-                .inc();
-            (quote, verdict)
-        }))
-        .await;
-        let (mut kept, mut dropped) = (Vec::new(), Vec::new());
-        for (mut quote, verdict) in verdicts {
-            match verdict {
-                Verdict::Verified => {
-                    quote.verified = true;
-                    kept.push(quote);
-                }
-                Verdict::Unverified => kept.push(quote),
-                Verdict::Inaccurate => dropped.push(quote),
+    /// Verify `quote` of `order`, whose quoted order `owner` owns: a verified
+    /// quote is marked, an unverified one stays as the driver gave it, an
+    /// inaccurate one is `None`.
+    pub async fn verify(&self, order: &Order, owner: Pubkey, mut quote: Quote) -> Option<Quote> {
+        let verdict = match self.funding(order, quote.sell_amount).await {
+            Ok(funding) => self.verify_one(order, owner, &funding, &quote).await,
+            Err(err) => {
+                tracing::debug!(?err, "quote funding not read");
+                Verdict::Unverified
             }
+        };
+        metrics()
+            .quote_verifications
+            .with_label_values(&[verdict.label(), quote.driver.as_str()])
+            .inc();
+        match verdict {
+            Verdict::Verified => {
+                quote.verified = true;
+                Some(quote)
+            }
+            Verdict::Unverified => Some(quote),
+            Verdict::Inaccurate => None,
         }
-        (kept, dropped)
     }
 
     /// Settle `quote`'s transaction behind the creation of the quoted order
