@@ -12,9 +12,8 @@ max-back-off = "8s"
 # The most orders one batched solution fills. 1 disables batching: each pair
 # then quotes only its most permissive sell order.
 max-batch-size = 4
-# Orders worth less than this many lamports at the auction's native prices are
-# not quoted, which saves API requests on small orders. 0, the default, quotes
-# every order. Quotes carry no prices and are never filtered.
+# Skip orders worth less than this many lamports at the auction's native
+# prices. Orders without a price, like quotes, are kept. 0 skips none.
 min-order-value-lamports = 0
 
 [dex]

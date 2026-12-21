@@ -33,12 +33,9 @@ pub struct Config<D> {
     #[serde(default = "default_max_batch_size")]
     pub max_batch_size: NonZeroUsize,
 
-    /// Orders worth less than this many lamports at the auction's native
-    /// prices are not quoted. An order is valued by its fixed leg (the sell
-    /// amount of a sell, the buy amount of a buy), or by its limit leg when
-    /// the fixed leg's mint has no price. An order with no priced mint is
-    /// kept, so quotes, which carry no prices, are never filtered. 0, the
-    /// default, quotes every order.
+    /// Skip orders worth less than this many lamports at the auction's
+    /// native prices. Orders without a price, like quotes, are kept. 0, the
+    /// default, skips none.
     #[serde(default)]
     pub min_order_value_lamports: u64,
 
