@@ -18,6 +18,10 @@ pub struct QuoteRequestedEvent {
     /// `appCode` from the order's app-data document, if present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_code: Option<String>,
+    /// Integrator named by the `X-Integrator` request header, if present. The
+    /// gateway sets the header for requests made with a partner API key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrator: Option<String>,
     /// Symbol of the sell token, if known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sell_token_symbol: Option<String>,
@@ -54,6 +58,7 @@ mod tests {
             },
             from: "0x0000000000000000000000000000000000000000".into(),
             app_code: Some("CoW Swap".into()),
+            integrator: Some("partner".into()),
             sell_token_symbol: Some("WETH".into()),
             buy_token_symbol: Some("USDC".into()),
             price_quality: PriceQuality::Optimal,
@@ -69,6 +74,7 @@ mod tests {
                 },
                 "from": "0x0000000000000000000000000000000000000000",
                 "appCode": "CoW Swap",
+                "integrator": "partner",
                 "sellTokenSymbol": "WETH",
                 "buyTokenSymbol": "USDC",
                 "priceQuality": "optimal",
@@ -87,12 +93,14 @@ mod tests {
             },
             from: "0x0000000000000000000000000000000000000000".into(),
             app_code: None,
+            integrator: None,
             sell_token_symbol: None,
             buy_token_symbol: None,
             price_quality: PriceQuality::Fast,
         };
         let value = serde_json::to_value(&event).unwrap();
         assert!(value.get("appCode").is_none());
+        assert!(value.get("integrator").is_none());
         assert!(value.get("sellTokenSymbol").is_none());
         assert!(value.get("buyTokenSymbol").is_none());
     }

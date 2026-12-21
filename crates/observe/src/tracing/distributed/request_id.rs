@@ -83,6 +83,16 @@ pub fn from_current_span() -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Looks up the integrator from the current tracing span. A blank value
+/// counts as missing.
+pub fn integrator_from_current_span() -> Option<String> {
+    propagated_values_from_current_span()?
+        .get(&INTEGRATOR)
+        .map(str::trim)
+        .filter(|integrator| !integrator.is_empty())
+        .map(str::to_owned)
+}
+
 /// Looks up the propagated header values from the closest request span.
 pub(crate) fn propagated_values_from_current_span() -> Option<PropagatedValues> {
     let mut result = None;
@@ -266,6 +276,33 @@ mod test {
         }
         .instrument(crate::tracing::distributed::axum::make_span(&request))
         .await
+    }
+
+    #[tokio::test]
+    async fn make_span_is_readable_by_integrator_from_current_span() {
+        init_tracing("error");
+        let span = |integrator: Option<&str>| {
+            let mut request = axum::http::Request::builder().header("X-Request-ID", "abc123");
+            if let Some(integrator) = integrator {
+                request = request.header("X-Integrator", integrator);
+            }
+            crate::tracing::distributed::axum::make_span(&request.body(()).unwrap())
+        };
+        async {
+            assert_eq!(Some("partner".to_string()), integrator_from_current_span());
+        }
+        .instrument(span(Some("partner")))
+        .await;
+        async {
+            assert_eq!(None, integrator_from_current_span());
+        }
+        .instrument(span(Some(" ")))
+        .await;
+        async {
+            assert_eq!(None, integrator_from_current_span());
+        }
+        .instrument(span(None))
+        .await;
     }
 
     #[test]
