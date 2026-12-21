@@ -36,6 +36,7 @@ pub async fn start(args: impl IntoIterator<Item = String>) {
                 config.concurrent_requests,
                 config.rate_limiting(),
                 config.max_batch_size,
+                config.min_order_value_lamports,
             )
         }
         Command::Bitget { config: path } => {
@@ -47,6 +48,7 @@ pub async fn start(args: impl IntoIterator<Item = String>) {
                 config.concurrent_requests,
                 config.rate_limiting(),
                 config.max_batch_size,
+                config.min_order_value_lamports,
             )
         }
     };

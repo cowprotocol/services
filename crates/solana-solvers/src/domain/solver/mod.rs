@@ -17,6 +17,10 @@ use {
     tracing::Instrument,
 };
 
+/// The atoms a mint's reference price is quoted for, see
+/// [`auction::Token::reference_price`].
+const REFERENCE_PRICE_ATOMS: u128 = 1_000_000_000;
+
 /// Prices orders and builds the swaps of the quotes kept. A seam over [`Dex`]
 /// so the loop is testable without the network.
 pub trait Aggregator {
@@ -58,6 +62,8 @@ pub struct Solver<Q> {
     rate_limiter: RateLimiter,
     /// See `Config::max_batch_size`.
     max_batch_size: NonZeroUsize,
+    /// See `Config::min_order_value_lamports`.
+    min_order_value: u64,
 }
 
 impl<Q: Aggregator + Sync> Solver<Q> {
@@ -66,12 +72,14 @@ impl<Q: Aggregator + Sync> Solver<Q> {
         concurrent_requests: NonZeroUsize,
         rate_limiting: Strategy,
         max_batch_size: NonZeroUsize,
+        min_order_value: u64,
     ) -> Self {
         Self {
             quoter,
             concurrent_requests,
             rate_limiter: RateLimiter::from_strategy(rate_limiting, "dex_api".to_string()),
             max_batch_size,
+            min_order_value,
         }
     }
 
@@ -150,11 +158,17 @@ impl<Q: Aggregator + Sync> Solver<Q> {
     /// auction batches the same on every run. In a competition, a pair whose
     /// buy mint has no price is left out: the arbitrator cannot score its
     /// solution. Quotes carry no prices and are never scored, so their pairs
-    /// stay.
+    /// stay. Orders worth less than `min_order_value` are left out before
+    /// batching.
     fn batches<'a>(&self, auction: &'a Auction) -> Vec<Vec<&'a auction::Order>> {
         let mut pairs: Vec<Vec<&auction::Order>> = Vec::new();
         let mut pair_index = HashMap::new();
         for order in &auction.orders {
+            if native_value(order, auction).is_some_and(|value| value < self.min_order_value.into())
+            {
+                tracing::debug!(order = %order.uid, "skipping order below the minimum value");
+                continue;
+            }
             let pair = *pair_index
                 .entry((
                     order.side,
@@ -351,6 +365,22 @@ fn limit_to_native(order: &auction::Order, auction: &Auction) -> Option<f64> {
     })
 }
 
+/// `order`'s size in lamports at the auction's native prices: its fixed leg
+/// (the sell amount of a sell, the buy amount of a buy), or its limit leg
+/// when the fixed leg's mint has no price. `None` when neither mint has one.
+fn native_value(order: &auction::Order, auction: &Auction) -> Option<u128> {
+    let sell = (order.sell_amount, order.sell_mint);
+    let buy = (order.buy_amount, order.buy_mint);
+    let legs = match order.side {
+        dex::Side::Sell => [sell, buy],
+        dex::Side::Buy => [buy, sell],
+    };
+    legs.into_iter().find_map(|(amount, mint)| {
+        let price = auction.native_price(&mint)?;
+        Some(u128::from(amount) * u128::from(price) / REFERENCE_PRICE_ATOMS)
+    })
+}
+
 /// Splits `orders`, all of one side and sorted most permissive first, into
 /// runs of up to `max_batch_size` whose quoted amounts sum within a `u64`,
 /// so each run can be quoted as one swap.
@@ -518,6 +548,7 @@ mod tests {
             NonZeroUsize::new(concurrent_requests).unwrap(),
             Strategy::try_new(2.0, min_back_off, min_back_off * 8).unwrap(),
             NonZeroUsize::new(1).unwrap(),
+            0,
         )
     }
 
@@ -528,6 +559,7 @@ mod tests {
             NonZeroUsize::new(concurrent_requests).unwrap(),
             Strategy::try_new(2.0, Duration::ZERO, Duration::ZERO).unwrap(),
             NonZeroUsize::new(max_batch_size).unwrap(),
+            0,
         )
     }
 
@@ -780,6 +812,58 @@ mod tests {
             }
         }
         assert_eq!(take(&Mutex::default(), &pubkey(3), 100), 0);
+    }
+
+    /// At a price of one lamport per atom, a sell of 1000 is worth 1000
+    /// lamports and one of 5000 is worth 5000: a minimum of 2000 quotes only
+    /// the second.
+    #[tokio::test]
+    async fn skips_orders_below_the_minimum_value() {
+        let auction = auction(
+            vec![sell(0x01), sell_of(0x02, pubkey(0x11), 5_000, 0)],
+            Duration::from_secs(60),
+        );
+        let mut solver = solver(1, Duration::ZERO);
+        solver.min_order_value = 2_000;
+
+        let solutions = solver.solve(&auction).await;
+
+        assert_eq!(solutions.len(), 1);
+        assert_eq!(solutions[0].trades[0].order_uid, OrderUid([0x02; 32]));
+        assert_eq!(*solver.quoter.amounts.lock().unwrap(), vec![5_000]);
+    }
+
+    /// A quote carries no prices, so its order cannot be valued and is
+    /// quoted whatever the minimum.
+    #[tokio::test]
+    async fn quotes_an_order_it_cannot_value() {
+        let mut auction = auction(vec![sell(0x01)], Duration::from_secs(60));
+        auction.id = None;
+        auction.tokens = HashMap::new();
+        let mut solver = solver(1, Duration::ZERO);
+        solver.min_order_value = u64::MAX;
+
+        assert_eq!(solver.solve(&auction).await.len(), 1);
+    }
+
+    /// A sell is valued by its sell amount and a buy by its buy amount. When
+    /// that mint has no price the other leg stands in, and with no price at
+    /// all there is no value.
+    #[test]
+    fn native_value_prefers_the_fixed_leg() {
+        let sell = sell_of(0x01, pubkey(0x20), 1_000, 300);
+        let mut buy = order(0x02, dex::Side::Buy, pubkey(0x20));
+        buy.sell_amount = 1_000;
+        buy.buy_amount = 300;
+        let sell_price = (pubkey(0x20), 2_000_000_000);
+        let buy_price = (pubkey(2), 3_000_000_000);
+
+        let both = priced_with(&[sell_price, buy_price]);
+        assert_eq!(native_value(&sell, &both), Some(2_000));
+        assert_eq!(native_value(&buy, &both), Some(900));
+        assert_eq!(native_value(&sell, &priced_with(&[buy_price])), Some(900));
+        assert_eq!(native_value(&buy, &priced_with(&[sell_price])), Some(2_000));
+        assert_eq!(native_value(&sell, &priced_with(&[])), None);
     }
 
     #[tokio::test]
