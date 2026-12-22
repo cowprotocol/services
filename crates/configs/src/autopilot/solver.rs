@@ -56,7 +56,7 @@ pub enum Account {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Arn(pub String);
 
-fn deserialize_arn<'de, D>(deserializer: D) -> Result<Arn, D::Error>
+pub(crate) fn deserialize_arn<'de, D>(deserializer: D) -> Result<Arn, D::Error>
 where
     D: Deserializer<'de>,
 {

@@ -10,6 +10,7 @@ use {
     crate::state_override_stream::SimulationOverrides,
     alloy_eips::BlockId,
     alloy_primitives::Address,
+    alloy_rpc_types::state::StateOverride,
     eth_domain_types::{self as eth, AccessList, Tx},
     http_client::HttpClientFactory,
     observe::future::Measure,
@@ -23,6 +24,8 @@ pub struct Simulator {
     disable_access_lists: bool,
     disable_gas: Option<eth::Gas>,
     simulation_overrides: Option<SimulationOverrides>,
+    /// Applied to every gas simulation, on top of `simulation_overrides`.
+    static_overrides: StateOverride,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +51,7 @@ impl Simulator {
             disable_access_lists: false,
             disable_gas: None,
             simulation_overrides: None,
+            static_overrides: Default::default(),
         }
     }
 
@@ -59,6 +63,7 @@ impl Simulator {
             disable_access_lists: false,
             disable_gas: None,
             simulation_overrides: None,
+            static_overrides: Default::default(),
         }
     }
 
@@ -76,6 +81,13 @@ impl Simulator {
 
     pub fn set_simulation_overrides(&mut self, overrides: SimulationOverrides) {
         self.simulation_overrides = Some(overrides);
+    }
+
+    /// Adds storage overrides (`state_diff`) to every gas simulation, such as
+    /// the `BufferManagerWrapper` signer that simulated authorizations are
+    /// signed with. Other account fields of `overrides` are ignored.
+    pub fn add_static_overrides(&mut self, overrides: StateOverride) {
+        self.static_overrides.extend(overrides);
     }
 
     /// Computes access list for sending native eth to the given receiver.
@@ -138,6 +150,7 @@ impl Simulator {
             Some(_) => BlockId::number(block_number),
             None => BlockId::pending(),
         };
+        let state_overrides = with_static_overrides(&self.static_overrides, state_overrides);
         Ok(match &self.inner {
             Inner::Tenderly(tenderly) => {
                 tenderly
@@ -159,6 +172,28 @@ impl Simulator {
                 .map_err(with(tx, block))?,
         })
     }
+}
+
+/// `overrides` with the storage of `static_overrides` added. An account in
+/// both gets the storage of each, `static_overrides` winning on a shared slot.
+fn with_static_overrides(
+    static_overrides: &StateOverride,
+    overrides: Option<StateOverride>,
+) -> Option<StateOverride> {
+    if static_overrides.is_empty() {
+        return overrides;
+    }
+    let mut overrides = overrides.unwrap_or_default();
+    for (address, account) in static_overrides {
+        let merged = overrides.entry(*address).or_default();
+        if let Some(diff) = &account.state_diff {
+            merged
+                .state_diff
+                .get_or_insert_default()
+                .extend(diff.iter().map(|(slot, value)| (*slot, *value)));
+        }
+    }
+    Some(overrides)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -212,5 +247,47 @@ where
             })),
             None => Error::Other(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, alloy_primitives::B256, alloy_rpc_types::state::AccountOverride};
+
+    fn storage(slots: &[(u8, u8)]) -> AccountOverride {
+        AccountOverride {
+            state_diff: Some(
+                slots
+                    .iter()
+                    .map(|(slot, value)| {
+                        (B256::with_last_byte(*slot), B256::with_last_byte(*value))
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn static_overrides_merge_into_stream_overrides() {
+        let (shared, other) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let static_overrides: StateOverride =
+            [(shared, storage(&[(5, 9), (6, 6)]))].into_iter().collect();
+
+        assert_eq!(with_static_overrides(&Default::default(), None), None);
+        assert_eq!(
+            with_static_overrides(&static_overrides, None),
+            Some(static_overrides.clone())
+        );
+
+        let stream: StateOverride = [
+            (shared, storage(&[(5, 1), (7, 7)])),
+            (other, storage(&[(1, 1)])),
+        ]
+        .into_iter()
+        .collect();
+        let merged = with_static_overrides(&static_overrides, Some(stream)).unwrap();
+        assert_eq!(merged[&shared], storage(&[(5, 9), (6, 6), (7, 7)]));
+        assert_eq!(merged[&other], storage(&[(1, 1)]));
     }
 }

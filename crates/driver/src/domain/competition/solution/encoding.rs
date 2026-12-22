@@ -33,6 +33,23 @@ pub enum Error {
     FlashloanSupportDisabled,
     #[error("both wrappers and flashloans cannot be encoded in the same auction")]
     FlashloanWrappersIncompatible,
+    #[error("could not encode the buffer manager calls: {0}")]
+    BufferManager(#[from] buffer_manager::Error),
+    #[error("the autopilot sent no buffer manager authorization to settle with")]
+    MissingBufferManagerAuthorization,
+    #[error("the autopilot's buffer manager authorization is for another solution or solver")]
+    BufferManagerAuthorizationMismatch,
+}
+
+/// Settling through the ledger `BufferManagerWrapper`.
+#[derive(Debug, Clone, Copy)]
+pub struct BufferManagerCall<'a> {
+    pub contract: &'a infra::blockchain::contracts::BufferManager,
+    /// The authorization the autopilot signed for this settlement, without
+    /// the fee reports, which the driver adds. `None` to simulate: the
+    /// settlement is then authorized with the stand-in key simulations override
+    /// the wrapper's signer to.
+    pub authorization: Option<&'a Bytes>,
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -45,6 +62,7 @@ pub fn tx(
     internalization: settlement::Internalization,
     solver_native_token: ManageNativeToken,
     deadline_to_enforce: Option<eth::BlockNo>,
+    buffer_manager: Option<BufferManagerCall<'_>>,
 ) -> Result<eth::Tx, Error> {
     let mut tokens = Vec::with_capacity(solution.prices.len() + (solution.trades().len() * 2));
     let mut clearing_prices =
@@ -60,6 +78,19 @@ pub fn tx(
         Vec::with_capacity(approvals.size_hint().0 + solution.interactions().len());
     let mut post_interactions = solution.post_interactions.clone();
     let mut native_unwrap = eth::TokenAmount(eth::U256::ZERO);
+    // The protocol fee of each trade, in the token the settlement contract
+    // keeps it in.
+    let mut protocol_fees = Vec::with_capacity(solution.trades().len());
+    // Native ETH bought by users is unwrapped from WETH, so the settlement
+    // contract pays it, and keeps the fees on it, in WETH.
+    let weth = eth::TokenAddress::from(*contracts.weth().address());
+    let settled_token = |token: eth::TokenAddress| {
+        if token == eth::ETH_TOKEN && solver_native_token.insert_unwraps {
+            weth
+        } else {
+            token
+        }
+    };
 
     // Encode uniform clearing price vector
     for (token, amount) in solution
@@ -93,6 +124,11 @@ pub fn tx(
                 }
 
                 let custom_prices = trade.custom_prices(&uniform_prices)?;
+                let surplus_token = match trade.order().side {
+                    order::Side::Sell => trade.order().buy.token,
+                    order::Side::Buy => trade.order().sell.token,
+                };
+                protocol_fees.push((settled_token(surplus_token), trade.protocol_fee().0));
                 (
                     Price {
                         sell_token: trade.order().sell.token.into(),
@@ -213,6 +249,15 @@ pub fn tx(
         interactions.push(unwrap(native_unwrap, contracts.weth()));
     }
 
+    // The solver's fee reports: the protocol fees its trades keep in the
+    // settlement contract.
+    let fees = buffer_manager::reported_fees(
+        &tokens,
+        protocol_fees
+            .iter()
+            .map(|(token, amount)| (**token, *amount)),
+    )?;
+
     // Encode the base settlement calldata
     let mut settle_calldata = contracts
         .settlement()
@@ -232,14 +277,31 @@ pub fn tx(
     // Append auction ID to settlement calldata
     settle_calldata.extend(auction_id.to_be_bytes());
     let has_flashloans = !solution.flashloans.is_empty();
-    let has_wrappers = !solution.wrappers.is_empty();
+    // The buffer manager checks that the solver calls it, so it goes first:
+    // the orders' own wrappers run inside it.
+    let buffer_manager = buffer_manager
+        .map(|buffer_manager| {
+            buffer_manager_wrapper(
+                buffer_manager,
+                &settle_calldata,
+                solution.solver().address(),
+                auction_id,
+                &fees,
+            )
+        })
+        .transpose()?;
+    let wrappers: Vec<_> = buffer_manager
+        .into_iter()
+        .chain(solution.wrappers.iter().cloned())
+        .collect();
+    let has_wrappers = !wrappers.is_empty();
 
     let (to, calldata) = if has_flashloans && has_wrappers {
         return Err(Error::FlashloanWrappersIncompatible);
     } else if has_flashloans {
         encode_flashloan_settlement(solution, contracts, settle_calldata)?
     } else if has_wrappers {
-        simulator::encoding::encode_wrapper_settlement(&solution.wrappers, settle_calldata.into())
+        simulator::encoding::encode_wrapper_settlement(&wrappers, settle_calldata.into())
             .expect("wrappers is not empty")
     } else {
         (*contracts.settlement().address(), settle_calldata.into())
@@ -251,6 +313,49 @@ pub fn tx(
         input: calldata,
         value: Ether::zero(),
         access_list: Default::default(),
+    })
+}
+
+/// The buffer manager wrapper's call for a settlement, reporting `fees`: with
+/// the autopilot's authorization if there is one, which must be for this
+/// settlement's solution and solver, or else with a stand-in for simulations.
+fn buffer_manager_wrapper(
+    buffer_manager: BufferManagerCall<'_>,
+    settle_calldata: &[u8],
+    solver: eth::Address,
+    auction_id: auction::Id,
+    fees: &[buffer_manager::abi::ReportedFee],
+) -> Result<simulator::encoding::WrapperCall, Error> {
+    let solution_hash = buffer_manager::solution_hash(settle_calldata)?;
+    let data = match buffer_manager.authorization {
+        Some(authorization) => {
+            let signed = buffer_manager::decode_signed(authorization)?;
+            if signed.solutionHash != solution_hash || signed.solver != solver {
+                return Err(Error::BufferManagerAuthorizationMismatch);
+            }
+            buffer_manager::with_fees(authorization, fees)?
+        }
+        None => buffer_manager::simulation_wrapper_data(
+            &buffer_manager::authorization(
+                solver,
+                // Auction ids are never negative.
+                u64::try_from(auction_id.0).unwrap_or_default(),
+                // Simulations run in the current block; the autopilot signs
+                // the submission deadline.
+                U256::MAX,
+                solution_hash,
+                // The autopilot signs the sweep thresholds; simulations
+                // sweep nothing, so they underestimate the gas of a
+                // settlement that sweeps.
+                &Default::default(),
+            ),
+            &buffer_manager.contract.domain,
+            fees,
+        ),
+    };
+    Ok(simulator::encoding::WrapperCall {
+        address: buffer_manager.contract.address,
+        data,
     })
 }
 
@@ -495,5 +600,88 @@ mod test {
                 "095ea7b3000000000000000000000000000000000022d473030f116ddee9f6b43ac78ba3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
             )
         );
+    }
+
+    #[test]
+    fn buffer_manager_wrapper_checks_the_autopilot_authorization() {
+        use alloy::{
+            signers::SignerSync,
+            sol_types::{SolStruct, SolValue},
+        };
+        let solver = Address::repeat_byte(0x50);
+        let contract = infra::blockchain::contracts::BufferManager {
+            address: Address::repeat_byte(0x99),
+            domain: buffer_manager::domain(1, Address::repeat_byte(0x99)),
+        };
+        let mut settle = alloy::sol_types::SolCall::abi_encode(&buffer_manager::abi::settleCall {
+            tokens: vec![Address::repeat_byte(1)],
+            clearingPrices: vec![U256::from(1)],
+            trades: vec![],
+            interactions: Default::default(),
+        });
+        settle.extend(7i64.to_be_bytes());
+        let hash = buffer_manager::solution_hash(&settle).unwrap();
+        let fees = vec![buffer_manager::abi::ReportedFee {
+            token: Address::repeat_byte(1),
+            amount: U256::from(3),
+        }];
+        let wrapper = |authorization: Option<&Bytes>| {
+            buffer_manager_wrapper(
+                BufferManagerCall {
+                    contract: &contract,
+                    authorization,
+                },
+                &settle,
+                solver,
+                auction::Id(7),
+                &fees,
+            )
+        };
+
+        // Simulations sign a stand-in for this solution and solver, with the
+        // fees and no sweeps.
+        let simulated = wrapper(None).unwrap();
+        assert_eq!(simulated.address, contract.address);
+        assert_eq!(
+            buffer_manager::decode_wrapper_data(&simulated.data).unwrap(),
+            (
+                buffer_manager::authorization(solver, 7, U256::MAX, hash, &Default::default()),
+                fees.clone()
+            )
+        );
+
+        // The autopilot's authorization goes through with the fees added, if
+        // it is for this solution and solver.
+        let sweeps = [(Address::repeat_byte(1), U256::from(10))].into();
+        let signed = |solver, hash| {
+            let authorization =
+                buffer_manager::authorization(solver, 7, U256::from(100), hash, &sweeps);
+            let signature = buffer_manager::simulation_signer()
+                .sign_hash_sync(&authorization.eip712_signing_hash(&contract.domain))
+                .unwrap();
+            Bytes::from(
+                (authorization, Bytes::from(signature.as_bytes().to_vec())).abi_encode_params(),
+            )
+        };
+        let authorization = signed(solver, hash);
+        assert_eq!(
+            wrapper(Some(&authorization)).unwrap().data,
+            buffer_manager::with_fees(&authorization, &fees).unwrap()
+        );
+        for other in [
+            signed(Address::repeat_byte(0x51), hash),
+            signed(solver, alloy::primitives::B256::ZERO),
+        ] {
+            assert!(matches!(
+                wrapper(Some(&other)),
+                Err(Error::BufferManagerAuthorizationMismatch)
+            ));
+        }
+        assert!(matches!(
+            wrapper(Some(&Bytes::from_static(&[1]))),
+            Err(Error::BufferManager(
+                buffer_manager::Error::InvalidWrapperData
+            ))
+        ));
     }
 }

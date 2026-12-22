@@ -2,7 +2,6 @@ use {
     crate::{
         domain::{
             self,
-            auction::Id,
             competition::{
                 self,
                 Solution,
@@ -12,7 +11,7 @@ use {
         },
         infra::{
             self,
-            solvers::dto::{settle, solve},
+            solvers::dto::{reveal, settle, solve},
         },
         maintenance::{MaintenanceSync, SyncTarget},
         run::Liveness,
@@ -176,6 +175,9 @@ pub struct RunLoop {
     /// Sends `/settle` calls to drivers and waits for the resulting
     /// transaction to be mined.
     settle_coordinator: Arc<SettleCall>,
+    /// Signs the `BufferManagerWrapper` authorization of each winner, if
+    /// settlements go through it.
+    buffer_manager: Option<Arc<infra::BufferManager>>,
 }
 
 impl RunLoop {
@@ -191,6 +193,7 @@ impl RunLoop {
         maintenance: MaintenanceSync,
         wake_runloop: Arc<tokio::sync::Notify>,
         settle_coordinator: Arc<SettleCall>,
+        buffer_manager: Option<Arc<infra::BufferManager>>,
     ) -> Self {
         let max_winners = config.max_winners_per_auction.get();
         let weth = eth.contracts().wrapped_native_token();
@@ -212,6 +215,7 @@ impl RunLoop {
             wake_notify: wake_runloop,
             drivers,
             settle_coordinator,
+            buffer_manager,
         }
     }
 
@@ -563,7 +567,7 @@ impl RunLoop {
             tracing::info!(driver = %driver.name, solution = %solution.id(), "winner");
 
             self.start_settlement_execution(
-                auction.id,
+                auction,
                 start_block,
                 driver,
                 solution,
@@ -579,13 +583,20 @@ impl RunLoop {
     /// only to get access to the locks.
     fn start_settlement_execution(
         self: &Arc<Self>,
-        auction_id: Id,
+        auction: &domain::Auction,
         start_block: BlockInfo,
         driver: &Arc<infra::Driver>,
         solution: &Solution,
         solution_uid: usize,
         block_deadline: u64,
     ) {
+        let auction_id = auction.id;
+        // Checked against the calldata the driver reveals, in the settlement
+        // task, before the authorization is signed.
+        let buffer_manager = self
+            .buffer_manager
+            .clone()
+            .map(|buffer_manager| (buffer_manager, solution.clone()));
         let solved_order_uids: HashSet<_> = solution.orders().keys().cloned().collect();
         let solution_id = solution.id();
         let solver = solution.solver();
@@ -596,10 +607,38 @@ impl RunLoop {
             tracing::info!(driver = %driver_.name, solution = %solution_id, "settling");
             let submission_start = Instant::now();
 
+            let buffer_manager_authorization = match buffer_manager {
+                Some((buffer_manager, solution)) => {
+                    let authorization = async {
+                        let revealed = driver_
+                            .reveal(reveal::Request {
+                                solution_id,
+                                auction_id,
+                            })
+                            .await?;
+                        anyhow::Ok(
+                            buffer_manager
+                                .authorize(auction_id, &solution, block_deadline, &revealed.calldata)
+                                .await?,
+                        )
+                    };
+                    match authorization.await {
+                        Ok(data) => Some(data),
+                        Err(err) => {
+                            tracing::error!(?err, driver = %driver_.name, "could not authorize the settlement through the buffer manager, not settling");
+                            Metrics::single_run_completed(start_block.observed_at.elapsed());
+                            return;
+                        }
+                    }
+                }
+                None => None,
+            };
+
             let request = settle_call::Request::Auction(settle::Request {
                 solution_id,
                 submission_deadline_latest_block: block_deadline,
                 auction_id,
+                buffer_manager_authorization,
             });
 
             match self_

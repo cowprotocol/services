@@ -436,6 +436,7 @@ impl Solver {
                 signatures: Some((*config.blockchain.signatures.address()).into()),
                 flashloan_router: Some((*config.blockchain.flashloan_router.address()).into()),
                 deadline_check: Some((*config.blockchain.deadline_check.address()).into()),
+                buffer_manager: None,
             },
             &shared::current_block::Arguments {
                 block_stream_poll_interval: None,

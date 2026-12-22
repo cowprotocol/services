@@ -68,6 +68,12 @@ signatures = "0x8262d639c38470F38d2eff15926F7071c28057Af"
 flashloan-router = "0x0000000000000000000000000000000000000000"
 deadline-check = "0x8Aa2E182D2a9D5F44a20CF2b3CC1c16468BceC8C"
 
+# Settle through the ledger BufferManagerWrapper, which debits and credits each solver's buffer by
+# the settlement's balance changes, less the protocol fees the driver reports. `/settle` then needs
+# the autopilot's signed authorization.
+# [contracts.buffer-manager]
+# wrapper = "0x0000000000000000000000000000000000000000"
+
 [liquidity]
 base-tokens = [
   "0xDEf1CA1fb7FBcDC777520aa7f396b4E015F497aB",

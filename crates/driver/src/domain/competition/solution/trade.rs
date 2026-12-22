@@ -185,7 +185,6 @@ impl Fulfillment {
     }
 
     /// The protocol fees taken from the user.
-    #[cfg(test)]
     pub(super) fn protocol_fee(&self) -> eth::SurplusTokenAmount {
         self.protocol_fee
     }
