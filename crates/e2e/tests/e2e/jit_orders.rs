@@ -12,6 +12,7 @@ use {
         signature::EcdsaSigningScheme,
     },
     number::units::EthUnit,
+    reqwest::StatusCode,
     shared::web3::Web3,
     solvers_dto::solution::{Asset, Solution},
     std::collections::HashMap,
@@ -239,4 +240,11 @@ async fn single_limit_order_test(web3: Web3) {
         .await
         .unwrap();
     assert!(orders_by_owner.is_empty());
+
+    let (status, body) = services
+        .get_orders_for_owner(&jit_order_uid.parts().1, 20_001, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("OFFSET_OUT_OF_BOUNDS"));
 }
