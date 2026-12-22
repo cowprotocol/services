@@ -63,7 +63,7 @@ impl SwapRequest {
 }
 
 /// Bitget's response wrapper: `status` 0 carries `data`, any other an
-/// [`error_code`](https://web3.bitget.com/en/docs/swap-order#error-code-list).
+/// [`error_code`](https://web3.bitget.com/en/docs/authentication/error-codes/).
 #[derive(Deserialize)]
 pub struct Envelope {
     status: i64,
@@ -78,7 +78,12 @@ impl Envelope {
             let code = self.error_code.unwrap_or_default();
             return Err(match code {
                 // No route, or a Bitget-side failure the next auction retries.
-                80000 | 80001 | 80004 | 80005 | 80008..=80012 | 80014 | 80020 => Error::NotFound,
+                // 80031 isn't in the docs yet as of 2026-12-22; Bitget
+                // confirmed it's a quote failure.
+                80000 | 80001 | 80004 | 80005 | 80008..=80012 | 80014 | 80020 | 80031 => {
+                    tracing::debug!(code, api_message = ?self.msg, "no swap available");
+                    Error::NotFound
+                }
                 _ => Error::Dex {
                     code,
                     message: self.msg.unwrap_or_default(),
@@ -242,6 +247,24 @@ mod tests {
             assert_eq!(transfer.accounts[2].pubkey, taker);
             assert_eq!(transfer.data[1..], 990u64.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn classifies_error_codes() {
+        let error = |code: i64| {
+            serde_json::from_value::<Envelope>(serde_json::json!({
+                "status": 1,
+                "error_code": code,
+                "msg": "",
+                "data": null,
+            }))
+            .unwrap()
+            .into_data()
+            .err()
+            .unwrap()
+        };
+        assert!(matches!(error(80031), Error::NotFound));
+        assert!(matches!(error(89999), Error::Dex { code: 89999, .. }));
     }
 
     #[test]
