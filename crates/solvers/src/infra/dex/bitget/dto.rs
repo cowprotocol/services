@@ -258,7 +258,7 @@ pub struct ReverseSwapTx {
 /// On error `status` is 1, `error_code` identifies the failure, and `data` is
 /// null.
 ///
-/// See <https://web3.bitget.com/en/docs/swap-order#error-code-list>
+/// See <https://web3.bitget.com/en/docs/authentication/error-codes/>
 #[derive(Deserialize, Clone, Debug)]
 pub struct Response<T> {
     /// Response status code (0 = success, 1 = failure).
@@ -269,8 +269,9 @@ pub struct Response<T> {
     #[serde(default)]
     pub error_code: Option<i64>,
 
-    /// Human-readable error description.
-    #[serde(default)]
+    /// Human-readable error description. Bitget's docs call it `message` but
+    /// their examples use `msg`.
+    #[serde(default, alias = "msg")]
     pub message: Option<String>,
 
     /// Response data — `None` when the API returns an error.
