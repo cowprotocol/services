@@ -73,7 +73,6 @@ mod tests {
             symbol: Default::default(),
             reference_price: Some(auction::Price(ether(e))),
             available_balance: Default::default(),
-            trusted: Default::default(),
         };
 
         let tokens = auction::Tokens(

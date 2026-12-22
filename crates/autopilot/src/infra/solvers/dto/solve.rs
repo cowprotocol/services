@@ -22,13 +22,7 @@ use {
     reqwest::{RequestBuilder, header::HeaderValue},
     serde::{Deserialize, Serialize},
     serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as},
-    std::{
-        borrow::Cow,
-        collections::{HashMap, HashSet},
-        convert::Infallible,
-        io::Write,
-        time::Duration,
-    },
+    std::{borrow::Cow, collections::HashMap, convert::Infallible, io::Write, time::Duration},
 };
 
 /// Cheaply clonable handle to an already JSON serialized
@@ -46,15 +40,11 @@ pub struct Request {
 }
 
 impl Request {
-    pub async fn new(
-        auction: &domain::Auction,
-        trusted_tokens: &HashSet<Address>,
-        deadline: chrono::DateTime<chrono::Utc>,
-    ) -> Self {
+    pub async fn new(auction: &domain::Auction, deadline: chrono::DateTime<chrono::Utc>) -> Self {
         let helper = FullRequestHelper {
             id: auction.id,
             orders: auction.orders.iter().map(dto::order::from_domain).collect(),
-            tokens: tokens(auction, trusted_tokens),
+            tokens: tokens(auction),
             deadline,
             surplus_capturing_jit_order_owners: auction.surplus_capturing_jit_order_owners.to_vec(),
         };
@@ -65,12 +55,11 @@ impl Request {
     pub async fn new_delta(
         previous: &domain::Auction,
         current: &domain::Auction,
-        trusted_tokens: &HashSet<Address>,
         deadline: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let helper = DeltaRequestHelper {
             id: current.id,
-            tokens: tokens(current, trusted_tokens),
+            tokens: tokens(current),
             orders: OrderDelta::compute(&previous.orders, &current.orders),
             deadline,
             surplus_capturing_jit_order_owners: current.surplus_capturing_jit_order_owners.to_vec(),
@@ -234,23 +223,15 @@ impl RequestBody {
     }
 }
 
-/// Builds the token list of an auction: all tokens with a known price plus
-/// all trusted tokens.
-fn tokens(auction: &domain::Auction, trusted_tokens: &HashSet<Address>) -> Vec<Token> {
+/// Builds the token list of an auction: all tokens with a known price.
+fn tokens(auction: &domain::Auction) -> Vec<Token> {
     auction
         .prices
         .iter()
         .map(|(address, price)| Token {
             address: *address.to_owned(),
             price: Some(price.get().0),
-            trusted: trusted_tokens.contains(&Address::from(*address)),
         })
-        .chain(trusted_tokens.iter().map(|&address| Token {
-            address,
-            price: None,
-            trusted: true,
-        }))
-        .unique_by(|token| token.address)
         .collect()
 }
 
@@ -383,7 +364,6 @@ pub struct Token {
     pub address: Address,
     #[serde_as(as = "Option<HexOrDecimalU256>")]
     pub price: Option<U256>,
-    pub trusted: bool,
 }
 
 impl Solution {
@@ -509,7 +489,6 @@ mod tests {
                 serde_json::json!({
                     "address": format!("0x{:040x}", i),
                     "price": format!("{}", i * 1000),
-                    "trusted": i % 2 == 0
                 })
             }).collect::<Vec<_>>(),
             "orders": [],
@@ -636,7 +615,7 @@ mod tests {
     #[tokio::test]
     async fn encoding_is_chosen_per_driver() {
         let auction = test_auction(1, vec![test_order(0x11, 0)]);
-        let plain = Request::new(&auction, &HashSet::new(), test_deadline()).await;
+        let plain = Request::new(&auction, test_deadline()).await;
         let requests = EncodedRequests::new(plain.clone(), true);
 
         let request = requests.for_driver(false).await;
@@ -654,7 +633,7 @@ mod tests {
     #[tokio::test]
     async fn compressed_request_is_only_built_when_asked_for() {
         let auction = test_auction(1, vec![test_order(0x11, 0)]);
-        let plain = Request::new(&auction, &HashSet::new(), test_deadline()).await;
+        let plain = Request::new(&auction, test_deadline()).await;
         let requests = EncodedRequests::new(plain, false);
 
         assert_eq!(requests.compressed_body_size().await, None);
@@ -664,7 +643,7 @@ mod tests {
     #[tokio::test]
     async fn plain_request_does_not_wait_for_the_compressed_copy() {
         let auction = test_auction(1, vec![test_order(0x11, 0)]);
-        let plain = Request::new(&auction, &HashSet::new(), test_deadline()).await;
+        let plain = Request::new(&auction, test_deadline()).await;
         let requests = EncodedRequests {
             plain,
             // A compression that never completes.
@@ -678,7 +657,7 @@ mod tests {
     #[tokio::test]
     async fn plain_request_is_sent_if_compression_failed() {
         let auction = test_auction(1, vec![test_order(0x11, 0)]);
-        let plain = Request::new(&auction, &HashSet::new(), test_deadline()).await;
+        let plain = Request::new(&auction, test_deadline()).await;
         let requests = EncodedRequests {
             plain: plain.clone(),
             compressed: Some(futures::future::ready(None).boxed().shared()),
@@ -760,7 +739,7 @@ mod tests {
     #[tokio::test]
     async fn full_request_is_tagged() {
         let auction = test_auction(1, vec![test_order(0x11, 0)]);
-        let request = Request::new(&auction, &HashSet::new(), test_deadline()).await;
+        let request = Request::new(&auction, test_deadline()).await;
         let body: serde_json::Value = serde_json::from_str(&request.body_to_string()).unwrap();
 
         // The `kind` tag is the only addition compared to the body drivers
@@ -782,8 +761,7 @@ mod tests {
     async fn delta_request_wire_format() {
         let previous = test_auction(1, vec![test_order(0x33, 0)]);
         let current = test_auction(2, vec![test_order(0x44, 0)]);
-        let request =
-            Request::new_delta(&previous, &current, &HashSet::new(), test_deadline()).await;
+        let request = Request::new_delta(&previous, &current, test_deadline()).await;
 
         let actual: serde_json::Value = serde_json::from_str(&request.body_to_string()).unwrap();
         let expected = serde_json::json!({

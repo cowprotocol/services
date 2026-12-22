@@ -8,7 +8,6 @@ use {
             run_loop::RunLoopConfig,
             s3::S3Config,
             solver::Solver,
-            trusted_tokens::TrustedTokensConfig,
         },
         balance_cache::BalanceCacheConfig,
         database::DatabasePoolConfig,
@@ -20,7 +19,7 @@ use {
     },
     alloy_primitives::Address,
     anyhow::{anyhow, ensure},
-    serde::Deserialize,
+    serde::{Deserialize, de::IgnoredAny},
     std::{net::SocketAddr, path::Path, time::Duration},
     url::Url,
 };
@@ -33,7 +32,6 @@ pub mod penalty_cap;
 pub mod run_loop;
 pub mod s3;
 pub mod solver;
-pub mod trusted_tokens;
 
 fn default_metrics_address() -> SocketAddr {
     "0.0.0.0:9589".parse().unwrap()
@@ -78,10 +76,11 @@ pub struct Configuration {
     #[serde(default)]
     pub penalty_cap: Option<PenaltyCapConfig>,
 
-    /// Configuration for trusted tokens that the settlement contract is willing
-    /// to internalize.
-    #[serde(default)]
-    pub trusted_tokens: TrustedTokensConfig,
+    /// Ignored: every token may be internalized. The table is still accepted
+    /// so that configs which set it keep loading. Remove it once no
+    /// deployment sets `[trusted-tokens]` anymore.
+    #[serde(default, skip_serializing)]
+    pub trusted_tokens: Option<IgnoredAny>,
 
     /// Configuration for periodic cleanup of order events.
     #[serde(default)]
@@ -416,12 +415,8 @@ mod tests {
         );
         assert_eq!(config.drivers[1].name, "solver2");
 
-        assert!(config.trusted_tokens.url.is_some());
-        assert_eq!(config.trusted_tokens.tokens.len(), 1);
-        assert_eq!(
-            config.trusted_tokens.update_interval,
-            Duration::from_secs(1800)
-        );
+        // The retired `[trusted-tokens]` table still loads, but is ignored.
+        assert!(config.trusted_tokens.is_some());
 
         assert_eq!(
             config.order_events_cleanup.cleanup_interval,
@@ -503,13 +498,6 @@ mod tests {
         assert_eq!(
             config.native_price_estimation.estimators.as_slice().len(),
             1
-        );
-
-        assert!(config.trusted_tokens.url.is_none());
-        assert!(config.trusted_tokens.tokens.is_empty());
-        assert_eq!(
-            config.trusted_tokens.update_interval,
-            Duration::from_secs(3600)
         );
 
         assert_eq!(

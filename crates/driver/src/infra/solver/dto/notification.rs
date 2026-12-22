@@ -28,11 +28,6 @@ pub fn new(
                 }
             }
             notify::Kind::ScoringFailed(scoring) => scoring.into(),
-            notify::Kind::NonBufferableTokensUsed(tokens) => {
-                solvers_dto::notification::Kind::NonBufferableTokensUsed {
-                    tokens: tokens.into_iter().map(|token| *token).collect(),
-                }
-            }
             notify::Kind::SolverAccountInsufficientBalance(required) => {
                 solvers_dto::notification::Kind::SolverAccountInsufficientBalance {
                     required: required.0,

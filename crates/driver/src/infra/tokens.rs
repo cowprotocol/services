@@ -8,8 +8,9 @@ use {
     model::order::BUY_ETH_ADDRESS,
     request_sharing::BoxRequestSharing,
     std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         sync::{Arc, RwLock},
+        time::{Duration, Instant},
     },
     tracing::instrument,
 };
@@ -51,45 +52,53 @@ impl Fetcher {
         self.0.get(addresses).await
     }
 
-    /// Tells the cache to continuously update the settlement contract balance
-    /// of the given tokens if they are already present in the cache. That only
-    /// really makes sense for tokens where internal buffer trading is allowed.
-    pub fn keep_track_of_balances<'a>(&self, tokens: impl IntoIterator<Item = &'a eth::Address>) {
+    /// Tells the cache to keep updating the settlement contract balance of
+    /// exactly the given tokens, as far as they are cached, and to stop
+    /// updating every other token, so the set of refreshed balances never
+    /// outgrows the tokens passed in the latest call.
+    pub fn track_balances_of<'a>(&self, tokens: impl IntoIterator<Item = &'a eth::Address>) {
+        let tracked: HashSet<eth::TokenAddress> =
+            tokens.into_iter().map(|token| (*token).into()).collect();
         // most of the time no updates are needed so we first take a read lock
         // to check if we even have to take a write lock for updating
         // the tokens at all
-        let tokens_to_update: Vec<_> = {
+        let needs_update = {
             let cache = self.0.cache.read().unwrap();
-            tokens
-                .into_iter()
-                .filter(|token| {
-                    cache
-                        .get(&((**token).into()))
-                        .is_some_and(|entry| !entry.monitor_balance)
-                })
-                .collect()
+            cache
+                .iter()
+                .any(|(token, entry)| entry.monitor_balance != tracked.contains(token))
         };
-        if !tokens_to_update.is_empty() {
+        if needs_update {
             let mut cache = self.0.cache.write().unwrap();
-            tokens_to_update.into_iter().for_each(|token| {
-                if let Some(entry) = cache.get_mut(&((*token).into())) {
-                    entry.monitor_balance = true;
-                }
-            })
+            for (token, entry) in cache.iter_mut() {
+                entry.monitor_balance = tracked.contains(token);
+            }
         }
     }
 }
 
-/// Runs a single cache update cycle whenever a new block arrives until the
+/// Minimum time between two balance updates. Every token of an auction may be
+/// internalized, so each update reads hundreds of balances on busy chains;
+/// on chains with sub-second blocks, updating on every block would multiply
+/// that load for little gain.
+const MIN_BALANCE_UPDATE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Runs a single cache update cycle on the first new block at least
+/// [`MIN_BALANCE_UPDATE_INTERVAL`] after the previous one started, until the
 /// fetcher is dropped.
 async fn update_task(blocks: CurrentBlockWatcher, inner: std::sync::Weak<Inner>) {
     let mut stream = block_stream::into_stream(blocks);
+    let mut last_update: Option<Instant> = None;
     while stream.next().await.is_some() {
+        if last_update.is_some_and(|last| last.elapsed() < MIN_BALANCE_UPDATE_INTERVAL) {
+            continue;
+        }
         let inner = match inner.upgrade() {
             Some(inner) => inner,
             // Fetcher was dropped, stop update task.
             None => break,
         };
+        last_update = Some(Instant::now());
         if let Err(err) = update_balances(inner).await {
             tracing::warn!(?err, "error updating token cache");
         }

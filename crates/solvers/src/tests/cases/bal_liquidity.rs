@@ -27,22 +27,19 @@ async fn weighted() {
                     "decimals": 18,
                     "symbol": "GNO",
                     "referencePrice": "59970737022467696",
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
                 "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": {
                     "decimals": 18,
                     "symbol": "WETH",
                     "referencePrice": "1000000000000000000",
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
                 "0xdef1ca1fb7fbcdc777520aa7f396b4e015f497ab": {
                     "decimals": 18,
                     "symbol": "COW",
                     "referencePrice": "35756662383952",
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
             },
             "orders": [
@@ -162,15 +159,13 @@ async fn weighted_v3plus() {
                     "decimals": 18,
                     "symbol": "xCOW",
                     "referencePrice": null,
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
                 "0x9c58bacc331c9aa871afd802db6379a98e80cedb": {
                     "decimals": 18,
                     "symbol": "xGNO",
                     "referencePrice": null,
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
             },
             "orders": [
@@ -306,22 +301,19 @@ async fn stable() {
                     "decimals": 18,
                     "symbol": "DAI",
                     "referencePrice": "597423824203645",
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
                 "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": {
                     "decimals": 6,
                     "symbol": "USDC",
                     "referencePrice": "597647838715990684620292096",
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
                 "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": {
                     "decimals": 18,
                     "symbol": "WETH",
                     "referencePrice": "1000000000000000000",
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
             },
             "orders": [
@@ -499,29 +491,25 @@ async fn composable_stable_v4() {
                     "decimals": 18,
                     "symbol": "agEUR",
                     "referencePrice": "1090118822951692177",
-                    "availableBalance": "0",
-                    "trusted": false
+                    "availableBalance": "0"
                 },
                 "0x5c78d05b8ecf97507d1cf70646082c54faa4da95": {
                     "decimals": 18,
                     "symbol": "bb-agEUR-EURe",
                     "referencePrice": "10915976478387159906",
-                    "availableBalance": "0",
-                    "trusted": false
+                    "availableBalance": "0"
                 },
                 "0xcb444e90d8198415266c6a2724b7900fb12fc56e": {
                     "decimals": 18,
                     "symbol": "EURe",
                     "referencePrice": "10917431192660550458",
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
                 "0xe91d153e0b41518a2ce8dd3d7944fa863463a97d": {
                     "decimals": 18,
                     "symbol": "wxDAI",
                     "referencePrice": "1000000000000000000",
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
             },
             "orders": [

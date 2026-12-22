@@ -1,11 +1,9 @@
 use {
     crate::domain::competition::{auction, solution},
     eth_domain_types::{self as eth, Ether, TokenAddress},
-    std::collections::BTreeSet,
 };
 
 type RequiredEther = Ether;
-type TokensUsed = BTreeSet<TokenAddress>;
 type TransactionHash = eth::TxId;
 type Transaction = eth::Tx;
 pub type SimulationSucceededAtLeastOnce = bool;
@@ -31,9 +29,6 @@ pub enum Kind {
     SimulationFailed(eth::BlockNo, Transaction, SimulationSucceededAtLeastOnce),
     /// No valid score could be computed for the solution.
     ScoringFailed(ScoreKind),
-    /// Solution aimed to internalize tokens that are not considered safe to
-    /// keep in the settlement contract.
-    NonBufferableTokensUsed(TokensUsed),
     /// Solver don't have enough balance to submit the solution onchain.
     SolverAccountInsufficientBalance(RequiredEther),
     /// Solver won, driver is trying to  settle the transaction onchain.

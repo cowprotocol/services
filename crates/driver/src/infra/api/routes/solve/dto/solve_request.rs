@@ -41,13 +41,9 @@ impl SolveRequest {
             .collect();
         let token_infos = tokens.get(&token_addresses).await;
 
-        // register all tokens where internal buffer trading is allowed
-        // for continuous balance monitoring
-        tokens.keep_track_of_balances(
-            self.tokens
-                .iter()
-                .filter_map(|t| t.trusted.then_some(&t.address)),
-        );
+        // Solvers may internalize any token of the auction, so keep the
+        // settlement contract's balance of each of them up to date.
+        tokens.track_balances_of(self.tokens.iter().map(|t| &t.address));
 
         competition::Auction::new(
             auction::Kind::Competition(self.id.try_into()?),
@@ -68,7 +64,6 @@ impl SolveRequest {
                     address: token.address.into(),
                     price: token.price.map(Into::into),
                     available_balance: info.map(|i| i.balance).unwrap_or(0.into()).into(),
-                    trusted: token.trusted,
                 }
             }),
             self.deadline,
@@ -136,7 +131,6 @@ struct Token {
     pub address: eth::Address,
     #[serde_as(as = "Option<serde_ext::U256>")]
     pub price: Option<eth::U256>,
-    pub trusted: bool,
 }
 
 #[serde_as]

@@ -306,7 +306,6 @@ impl Order {
                     address: self.tokens.sell,
                     price: None,
                     available_balance: sell_token_metadata.map(|m| m.balance.0).unwrap_or_default(),
-                    trusted: false,
                 },
                 auction::Token {
                     decimals: buy_token_metadata.and_then(|m| m.decimals),
@@ -314,7 +313,6 @@ impl Order {
                     address: self.tokens.buy,
                     price: None,
                     available_balance: buy_token_metadata.map(|m| m.balance.0).unwrap_or_default(),
-                    trusted: false,
                 },
             ]
             .into_iter(),

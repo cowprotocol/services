@@ -4,7 +4,6 @@ use {
     number::serialization::HexOrDecimalU256,
     serde::{Deserialize, Serialize},
     serde_with::{DisplayFromStr, serde_as},
-    std::collections::BTreeSet,
 };
 
 #[serde_as]
@@ -45,9 +44,6 @@ pub enum Kind {
         token_address: Address,
     },
     InvalidExecutedAmount,
-    NonBufferableTokensUsed {
-        tokens: BTreeSet<Address>,
-    },
     SolverAccountInsufficientBalance {
         #[serde_as(as = "HexOrDecimalU256")]
         required: U256,

@@ -49,11 +49,7 @@ use {
     serde::{Deserialize, de::IntoDeserializer},
     serde_with::serde_as,
     solvers_dto::solution::Flashloan,
-    std::{
-        collections::{HashMap, HashSet},
-        path::PathBuf,
-        str::FromStr,
-    },
+    std::{collections::HashMap, path::PathBuf, str::FromStr},
 };
 
 pub mod blockchain;
@@ -511,7 +507,6 @@ pub struct Setup {
     pools: Vec<blockchain::Pool>,
     orders: Vec<Order>,
     order_priority_strategies: Vec<OrderPriorityStrategy>,
-    trusted: HashSet<&'static str>,
     config_file: Option<PathBuf>,
     solutions: Vec<Solution>,
     /// Is this a test for the /quote endpoint?
@@ -839,13 +834,6 @@ impl Setup {
         self
     }
 
-    /// Set up the protocol to consider the specified token as trusted. The
-    /// token is identified by its symbol.
-    pub fn trust(mut self, token: &'static str) -> Self {
-        self.trusted.insert(token);
-        self
-    }
-
     /// Load the specified config file. Otherwise, a temporary config file will
     /// be created with reasonable values.
     pub fn config(mut self, path: PathBuf) -> Self {
@@ -940,7 +928,6 @@ impl Setup {
         let Self {
             pools,
             orders,
-            trusted,
             config_file,
             jit_orders,
             surplus_capturing_jit_order_owners,
@@ -1009,7 +996,6 @@ impl Setup {
             let instance = SolverInstance::new(solver::Config {
                 blockchain: &blockchain,
                 solutions: &solutions,
-                trusted: &trusted,
                 quoted_orders: &quotes,
                 deadline: time::Deadline::new(
                     deadline,
@@ -1054,7 +1040,6 @@ impl Setup {
             client: Default::default(),
             trader_address: TRADER_ADDRESS,
             trades: solutions.into_iter().flat_map(|s| s.trades).collect(),
-            trusted,
             deadline,
             settle_submission_deadline: self.settle_submission_deadline,
             quoted_orders: quotes,
@@ -1106,7 +1091,6 @@ pub struct Test {
     client: reqwest::Client,
     trader_address: eth::Address,
     trades: Vec<Trade>,
-    trusted: HashSet<&'static str>,
     deadline: chrono::DateTime<chrono::Utc>,
     settle_submission_deadline: u64,
     /// Is this testing the /quote endpoint?
