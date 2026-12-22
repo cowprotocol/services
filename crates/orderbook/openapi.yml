@@ -1904,6 +1904,7 @@ components:
             - InvalidSignature
             - SellAmountOverflow
             - TransferSimulationFailed
+            - OrderSimulationFailed
             - ZeroAmount
             - IncompatibleSigningScheme
             - TooManyLimitOrders

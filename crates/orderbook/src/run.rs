@@ -415,6 +415,7 @@ pub async fn run(config: Configuration, reloaded: Option<watch::Receiver<Arc<Con
             ignore_legacy_checks_for_lenders: config
                 .order_simulation_ignore_legacy_checks_for_lenders
                 .clone(),
+            enforce_for_flashloans: config.order_simulation_enforce_for_flashloans,
         }
     });
     assert!(
@@ -423,6 +424,10 @@ pub async fn run(config: Configuration, reloaded: Option<watch::Receiver<Arc<Con
                 .order_simulation_ignore_legacy_checks_for_lenders
                 .is_empty(),
         "order-simulation-ignore-legacy-checks-for-lenders requires simulation-node-url"
+    );
+    assert!(
+        validator_simulator.is_some() || !config.order_simulation_enforce_for_flashloans,
+        "order-simulation-enforce-for-flashloans requires simulation-node-url"
     );
 
     // Shared between the fast-path limit-price check in `OrderValidator` and

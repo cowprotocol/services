@@ -138,6 +138,11 @@ pub struct Configuration {
     #[serde(default)]
     pub order_simulation_ignore_legacy_checks_for_lenders: HashSet<Address>,
 
+    /// Reject EIP-1271 flashloan orders whose order-creation simulation
+    /// reverts. Simulations that time out or fail to run never reject.
+    #[serde(default)]
+    pub order_simulation_enforce_for_flashloans: bool,
+
     /// When enabled, solver competition endpoints return 404 until the
     /// auction's submission deadline block has been reached.
     #[serde(default)]
@@ -251,6 +256,7 @@ pub mod test_util {
                 price_estimation: PriceEstimation::test_default(),
                 order_simulation_timeout: Duration::from_secs(2),
                 order_simulation_ignore_legacy_checks_for_lenders: Default::default(),
+                order_simulation_enforce_for_flashloans: false,
                 hide_competition_before_deadline: false,
                 dynamic_config: vec![],
             }
@@ -282,6 +288,7 @@ mod tests {
         hide-competition-before-deadline = true
         order-simulation-timeout = "3s"
         order-simulation-ignore-legacy-checks-for-lenders = ["0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"]
+        order-simulation-enforce-for-flashloans = true
 
         [banned-users]
         addresses = ["0xdead000000000000000000000000000000000000"]
@@ -340,6 +347,7 @@ mod tests {
             config.order_simulation_ignore_legacy_checks_for_lenders,
             HashSet::from([address!("87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2")])
         );
+        assert!(config.order_simulation_enforce_for_flashloans);
 
         assert!(matches!(
             config.order_validation.same_tokens_policy,
@@ -398,6 +406,7 @@ mod tests {
                 .order_simulation_ignore_legacy_checks_for_lenders
                 .is_empty()
         );
+        assert!(!config.order_simulation_enforce_for_flashloans);
     }
 
     #[test]
@@ -586,6 +595,7 @@ mod tests {
             order_simulation_ignore_legacy_checks_for_lenders: HashSet::from([address!(
                 "87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
             )]),
+            order_simulation_enforce_for_flashloans: true,
             dynamic_config: vec![],
         };
 
@@ -613,6 +623,10 @@ mod tests {
         assert_eq!(
             config.order_simulation_ignore_legacy_checks_for_lenders,
             deserialized.order_simulation_ignore_legacy_checks_for_lenders
+        );
+        assert_eq!(
+            config.order_simulation_enforce_for_flashloans,
+            deserialized.order_simulation_enforce_for_flashloans
         );
         assert_eq!(config.http_client.timeout, deserialized.http_client.timeout)
     }
