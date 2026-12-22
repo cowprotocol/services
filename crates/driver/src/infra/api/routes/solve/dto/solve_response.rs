@@ -58,6 +58,7 @@ impl Solution {
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
+            buffer_manager_solution: solved.buffer_manager_solution,
         }
     }
 }
@@ -81,6 +82,10 @@ pub struct Solution {
     /// a follow-up once the new autopilot is fully rolled out.
     #[serde_as(as = "HashMap<_, serde_ext::U256>")]
     clearing_prices: HashMap<eth::Address, eth::U256>,
+    /// With the `BufferManagerWrapper`, `abi.encode(tokens, clearingPrices,
+    /// trades)` of the settlement: what the autopilot checks and signs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buffer_manager_solution: Option<alloy::primitives::Bytes>,
 }
 
 #[serde_as]

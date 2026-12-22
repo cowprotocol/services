@@ -4,21 +4,19 @@
 //! The wrapper settles a solution only with an autopilot signature over its
 //! hash: the `settle` call's tokens, clearing prices and trades, everything
 //! but the interactions. The autopilot only knows the solution as the solver
-//! proposed it (the orders and the amounts each user gets), so before signing
-//! it asks the driver for the settlement's calldata (`/reveal`) and checks
-//! that it settles exactly those orders, each at least as well for its user.
+//! proposed it (the orders and the amounts each user gets), so the driver
+//! sends the solution's tokens, clearing prices and trades with its bid
+//! (`/solve`), and before signing the autopilot checks that they settle
+//! exactly those orders, each at least as well for its user.
 //! The authorization also signs the sweep threshold of each settled token
 //! that has one.
 
 use {
-    crate::{
-        domain::{
-            self,
-            auction::order::Side,
-            competition::{Solution, TradedOrder},
-            settlement::transaction::{self, EncodedTrade},
-        },
-        infra::solvers::dto::reveal,
+    crate::domain::{
+        self,
+        auction::order::Side,
+        competition::{Solution, TradedOrder},
+        settlement::transaction::{self, EncodedTrade},
     },
     alloy::{
         primitives::{Bytes, U256},
@@ -67,22 +65,16 @@ impl BufferManager {
     }
 
     /// The signed wrapper data that lets the winner of `solution` settle it
-    /// in auction `auction_id` until block `deadline`, given the calldata its
-    /// driver revealed. Fails if the calldata doesn't settle `solution`.
+    /// in auction `auction_id` until block `deadline`. Fails if the solution
+    /// data its driver sent doesn't settle `solution`.
     pub async fn authorize(
         &self,
         auction_id: domain::auction::Id,
         solution: &Solution,
         deadline: u64,
-        revealed: &reveal::Calldata,
     ) -> Result<Bytes, Error> {
-        let (solution_hash, tokens) = check_calldata(
-            auction_id,
-            solution,
-            revealed,
-            &self.settlement_domain_separator,
-            self.weth,
-        )?;
+        let (solution_hash, tokens) =
+            check_solution(solution, &self.settlement_domain_separator, self.weth)?;
         let authorization = buffer_manager::authorization(
             solution.solver(),
             u64::try_from(auction_id).map_err(|_| Error::NegativeAuctionId)?,
@@ -98,15 +90,13 @@ impl BufferManager {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("the revealed calldata is not a settlement: {0}")]
-    Calldata(#[from] buffer_manager::Error),
-    #[error("the revealed calldata is for another auction")]
-    WrongAuction,
-    #[error("the internalized and uninternalized calldata settle different solutions")]
-    InternalizationMismatch,
-    #[error("the revealed trades don't decode: {0}")]
+    #[error("the driver sent no solution data to sign")]
+    MissingSolution,
+    #[error("the solution data does not decode: {0}")]
+    SolutionData(#[from] buffer_manager::Error),
+    #[error("the solution's trades don't decode: {0}")]
     Trades(#[from] transaction::Error),
-    #[error("the revealed calldata doesn't settle the proposed solution: {0}")]
+    #[error("the solution data doesn't settle the proposed solution: {0}")]
     Mismatch(Box<Mismatch>),
     #[error("auction ids are never negative")]
     NegativeAuctionId,
@@ -114,7 +104,7 @@ pub enum Error {
     Sign(alloy::signers::Error),
 }
 
-/// How revealed calldata differs from the proposed solution.
+/// How the solution data differs from the proposed solution.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Mismatch {
     #[error("trades order {0}, which the solution doesn't")]
@@ -151,34 +141,32 @@ fn sweep_thresholds(
         .collect()
 }
 
-/// The solution hash to sign for `revealed`, and the settlement's tokens,
-/// after checking that it is a
-/// settlement of `solution` in auction `auction_id`. Both revealed calldata
-/// must settle the same solution: they differ in interactions only, which the
-/// hash leaves out, and the driver may submit either.
-fn check_calldata(
-    auction_id: domain::auction::Id,
+/// The solution hash to sign for `solution`, and the settlement's tokens,
+/// after checking that its solution data settles it. Only the hash is
+/// signed: the data is the driver's, but a settlement that doesn't match it
+/// fails the wrapper's check.
+fn check_solution(
     solution: &Solution,
-    revealed: &reveal::Calldata,
     settlement_domain_separator: &eth::DomainSeparator,
     weth: eth::WrappedNativeToken,
 ) -> Result<(alloy::primitives::B256, Vec<alloy::primitives::Address>), Error> {
-    let internalized = buffer_manager::settle_data(&revealed.internalized)?;
-    let uninternalized = buffer_manager::settle_data(&revealed.uninternalized)?;
-    let solution_hash = buffer_manager::solution_hash(&internalized)?;
-    if buffer_manager::solution_hash(&uninternalized)? != solution_hash {
-        return Err(Error::InternalizationMismatch);
-    }
-    // The driver appends the auction id to the settle call.
-    let (settle, appended) = internalized
-        .split_at_checked(internalized.len().saturating_sub(8))
-        .ok_or(Error::WrongAuction)?;
-    if appended != auction_id.to_be_bytes() {
-        return Err(Error::WrongAuction);
-    }
-    let trades = transaction::decode_trades(settle, settlement_domain_separator, weth)?;
+    let settle = settle_call(solution)?;
+    let trades = transaction::decode_trades(&settle, settlement_domain_separator, weth)?;
     check_trades(&trades, solution.orders()).map_err(|err| Error::Mismatch(Box::new(err)))?;
-    Ok((solution_hash, buffer_manager::decode_settle(settle)?.tokens))
+    Ok((
+        buffer_manager::solution_hash(&settle)?,
+        buffer_manager::decode_settle(&settle)?.tokens,
+    ))
+}
+
+/// The `settle` call, without interactions, of `solution`'s solution data.
+fn settle_call(solution: &Solution) -> Result<Vec<u8>, Error> {
+    let data = solution
+        .buffer_manager_solution()
+        .ok_or(Error::MissingSolution)?;
+    Ok(alloy::sol_types::SolCall::abi_encode(
+        &buffer_manager::decode_solution_data(data)?,
+    ))
 }
 
 /// Checks that `trades` are exactly the orders of the solution, `proposed`,
@@ -362,6 +350,33 @@ mod tests {
         assert_eq!(
             sweep_thresholds(&thresholds, &[b, a]),
             [(a, U256::from(10))].into()
+        );
+    }
+
+    #[test]
+    fn needs_decodable_solution_data() {
+        let solution =
+            |data| Solution::new(0, alloy::primitives::Address::ZERO, HashMap::new(), data);
+        assert!(matches!(
+            settle_call(&solution(None)),
+            Err(Error::MissingSolution)
+        ));
+        assert!(matches!(
+            settle_call(&solution(Some(Bytes::from_static(&[1])))),
+            Err(Error::SolutionData(
+                buffer_manager::Error::InvalidSolutionData
+            ))
+        ));
+        let data = (
+            vec![alloy::primitives::Address::repeat_byte(1)],
+            vec![U256::from(1)],
+            Vec::<buffer_manager::abi::Trade>::new(),
+        );
+        let data = Bytes::from(alloy::sol_types::SolValue::abi_encode_params(&data));
+        let settle = settle_call(&solution(Some(data.clone()))).unwrap();
+        assert_eq!(
+            buffer_manager::solution_hash(&settle).unwrap(),
+            alloy::primitives::keccak256(&data)
         );
     }
 }

@@ -1321,7 +1321,7 @@ mod tests {
     ) -> Bid<Unscored> {
         let trade_order_map: HashMap<OrderUid, TradedOrder> = trades.into_iter().collect();
 
-        let solution = Solution::new(solution_id, solver_address, trade_order_map);
+        let solution = Solution::new(solution_id, solver_address, trade_order_map, None);
 
         let driver = Driver::try_new(
             "http://localhost".parse().unwrap(),

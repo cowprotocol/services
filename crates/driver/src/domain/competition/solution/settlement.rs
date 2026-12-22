@@ -55,6 +55,12 @@ pub struct Settlement {
     /// Native prices used to apply slippage constraints on interactions
     #[debug(ignore)]
     native_prices: auction::Prices,
+    /// With the `BufferManagerWrapper`, the solution the autopilot signs
+    /// (see [`buffer_manager::solution_data`]), sent with the bid. The same
+    /// for every encoding of this settlement: they differ in interactions
+    /// only.
+    #[debug(ignore)]
+    buffer_manager_solution: Option<alloy::primitives::Bytes>,
     /// On-chain approvals needed when encoding with
     /// [`Internalization::Enable`]. Fetched once in [`Settlement::new`] so
     /// [`Settlement::encode`] can stay synchronous and off the RPC path.
@@ -129,6 +135,15 @@ impl Settlement {
                     authorization: None,
                 }),
         )?;
+
+        let buffer_manager_solution = match eth.contracts().buffer_manager() {
+            Some(_) => Some(
+                buffer_manager::settle_data(&reference_tx.input)
+                    .and_then(|settle| buffer_manager::solution_data(&settle))
+                    .map_err(encoding::Error::from)?,
+            ),
+            None => None,
+        };
 
         // <address payable>.transfer(ETH) is allowed to use at most 2300 gas
         // units ( see <https://fravoll.github.io/solidity-patterns/secure_ether_transfer.html>).
@@ -208,9 +223,16 @@ impl Settlement {
             access_list: partial_access_list.map(|l| l.0).unwrap_or_default(),
             solution,
             native_prices,
+            buffer_manager_solution,
             approvals_internalized,
             approvals_uninternalized,
         })
+    }
+
+    /// The solution the autopilot signs for the `BufferManagerWrapper`, if
+    /// settlements go through it.
+    pub fn buffer_manager_solution(&self) -> Option<&alloy::primitives::Bytes> {
+        self.buffer_manager_solution.as_ref()
     }
 
     /// Encode the settlement into a submission-ready [`EncodedSettlement`].

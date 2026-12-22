@@ -21,6 +21,9 @@ pub struct Solution {
     id: SolutionId,
     solver: Address,
     orders: HashMap<domain::OrderUid, TradedOrder>,
+    /// With the `BufferManagerWrapper`, the settlement's tokens, clearing
+    /// prices and trades, as the driver encodes them.
+    buffer_manager_solution: Option<alloy::primitives::Bytes>,
 }
 
 impl Solution {
@@ -28,8 +31,14 @@ impl Solution {
         id: SolutionId,
         solver: Address,
         orders: HashMap<domain::OrderUid, TradedOrder>,
+        buffer_manager_solution: Option<alloy::primitives::Bytes>,
     ) -> Self {
-        Self { id, solver, orders }
+        Self {
+            id,
+            solver,
+            orders,
+            buffer_manager_solution,
+        }
     }
 }
 
@@ -48,6 +57,12 @@ impl Solution {
 
     pub fn orders(&self) -> &HashMap<domain::OrderUid, TradedOrder> {
         &self.orders
+    }
+
+    /// The solution to sign for the `BufferManagerWrapper`, as the driver
+    /// sent it: `abi.encode(tokens, clearingPrices, trades)`.
+    pub fn buffer_manager_solution(&self) -> Option<&alloy::primitives::Bytes> {
+        self.buffer_manager_solution.as_ref()
     }
 }
 
