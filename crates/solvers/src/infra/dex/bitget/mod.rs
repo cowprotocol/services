@@ -354,7 +354,7 @@ impl Bitget {
 
     /// Bitget error handling based on `error_code`.
     ///
-    /// See <https://web3.bitget.com/en/docs/swap-order#error-code-list>
+    /// See <https://web3.bitget.com/en/docs/authentication/error-codes/>
     fn handle_api_error(
         status: i64,
         error_code: Option<i64>,
@@ -377,7 +377,11 @@ impl Bitget {
             | 80012 // Quote failed
             | 80014 // Order not found
             | 80020 // Quote deviation too high (output too low): no competitive route
-            => Error::NotFound,
+            | 80031 // Quote failed; not in the docs yet as of 2026-12-22, confirmed by Bitget
+            => {
+                tracing::debug!(?error_code, api_message = %message, "no swap available");
+                Error::NotFound
+            }
             80002 // Amount below minimum
             | 80003 // Amount above maximum
             | 80006 // Illegal request
@@ -468,4 +472,34 @@ pub enum Error {
     Api { code: i64, message: String },
     #[error(transparent)]
     Http(#[from] util::http::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, serde_json::json};
+
+    fn api_error(code: i64) -> Error {
+        let response: dto::Response<dto::SwapResponse> = serde_json::from_value(json!({
+            "status": 1,
+            "error_code": code,
+            "msg": "system err",
+            "data": null,
+        }))
+        .unwrap();
+        Bitget::handle_api_error(
+            response.status,
+            response.error_code,
+            response.message.unwrap_or_default(),
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn classifies_error_codes() {
+        assert!(matches!(api_error(80031), Error::NotFound));
+        assert!(matches!(
+            api_error(89999),
+            Error::Api { code: 89999, message } if message == "system err"
+        ));
+    }
 }
