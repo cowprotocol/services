@@ -56,7 +56,8 @@ use {
 
 /// Order simulation paired with the EIP-1271 signature check. The result is
 /// logged, and for flashloan orders from an allowlisted lender a passing
-/// simulation accepts the order (see [`accept_by_simulation`]).
+/// simulation accepts the order (see [`accept_by_simulation`]). With
+/// `enforce_for_flashloans` a reverting simulation rejects flashloan orders.
 #[derive(Clone)]
 pub struct OrderSimulator {
     pub simulator: Arc<dyn OrderSimulating>,
@@ -64,6 +65,9 @@ pub struct OrderSimulator {
     /// Flashloan lenders whose orders a passing simulation may accept.
     // TODO(jmg-duarte): checks must be fully migrated or the configuration should be reworked
     pub ignore_legacy_checks_for_lenders: HashSet<Address>,
+    /// Reject EIP-1271 flashloan orders whose simulation reverts, regardless
+    /// of the lender.
+    pub enforce_for_flashloans: bool,
 }
 
 #[derive(prometheus_metric_storage::MetricStorage)]
@@ -75,6 +79,10 @@ struct Metrics {
         buckets(0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0)
     )]
     duration_seconds: prometheus::HistogramVec,
+
+    /// Flashloan orders that passed the signature and transfer checks but were
+    /// rejected because their simulation reverted.
+    flashloan_orders_rejected_by_simulation: prometheus::IntCounter,
 }
 
 impl Metrics {
@@ -125,6 +133,11 @@ impl OrderSimulator {
             self.ignore_legacy_checks_for_lenders
                 .contains(&loan.liquidity_provider)
         })
+    }
+
+    /// Whether a reverting simulation rejects this order.
+    fn enforced_for(&self, app_data: &ValidatedAppData) -> bool {
+        self.enforce_for_flashloans && app_data.protocol.flashloan.is_some()
     }
 }
 
@@ -321,6 +334,8 @@ pub enum ValidationError {
     /// If fee and sell amount overflow u256
     SellAmountOverflow,
     TransferSimulationFailed(Vec<u8>),
+    /// The order's simulated settlement reverted with the contained reason.
+    OrderSimulationFailed(String),
     /// The specified on-chain signature requires the from address of the
     /// order signer.
     MissingFrom,
@@ -1079,7 +1094,22 @@ impl OrderValidating for OrderValidator {
                     .order_simulator
                     .as_ref()
                     .is_some_and(|simulator| simulator.ignores_legacy_checks_for(&app_data.inner));
+                let enforce_simulation = self
+                    .order_simulator
+                    .as_ref()
+                    .is_some_and(|simulator| simulator.enforced_for(&app_data.inner));
                 match simulation_opt {
+                    Some(Err(OrderSimulationError::Reverted { reason, .. }))
+                        if enforce_simulation && checks_res.is_ok() =>
+                    {
+                        Metrics::get().flashloan_orders_rejected_by_simulation.inc();
+                        tracing::info!(
+                            order_uid = %preview_order.metadata.uid,
+                            ?reason,
+                            "flashloan order rejected by simulation"
+                        );
+                        return Err(ValidationError::OrderSimulationFailed(reason));
+                    }
                     Some(simulation) if ignore_legacy_checks => {
                         accept_by_simulation(simulation, checks_res, &preview_order.metadata.uid)?
                     }
@@ -3535,6 +3565,7 @@ mod tests {
             simulator: Arc::new(sim),
             timeout: DEFAULT_ORDER_SIM_TIMEOUT,
             ignore_legacy_checks_for_lenders: Default::default(),
+            enforce_for_flashloans: false,
         }
     }
 
@@ -3960,6 +3991,92 @@ mod tests {
             matches!(result, Err(ValidationError::InvalidEip1271Signature(_))),
             "got {result:?}"
         );
+    }
+
+    /// Validates an order with `enforce_for_flashloans` enabled and no
+    /// allowlisted lenders.
+    async fn validate_with_enforced_simulation(
+        order: OrderCreation,
+        signature: Result<u64, SignatureValidationError>,
+        simulation: Result<SimulationSuccess, OrderSimulationError>,
+    ) -> Result<(Order, Option<Quote>), ValidationError> {
+        let mut signature_validator = MockSignatureValidating::new();
+        signature_validator
+            .expect_validate_signature_and_get_additional_gas()
+            .return_once(move |_| signature);
+        let mut sim = MockOrderSimulating::new();
+        sim.expect_simulate()
+            .times(1)
+            .return_once(move |_, _, _| simulation);
+        let simulator = OrderSimulator {
+            enforce_for_flashloans: true,
+            ..order_simulator(sim)
+        };
+        build_1271_validator(signature_validator, Some(simulator), false)
+            .validate_and_construct_order(
+                order,
+                &DomainSeparator::default(),
+                Default::default(),
+                None,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn enforced_simulation_rejects_reverting_flashloan_order() {
+        let result = validate_with_enforced_simulation(
+            make_flashloan_1271_order_creation(),
+            Ok(SIGNATURE_GAS),
+            simulation_reverts(),
+        )
+        .await;
+        assert!(
+            matches!(
+                &result,
+                Err(ValidationError::OrderSimulationFailed(reason)) if reason == "hook reverted"
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforced_simulation_keeps_legacy_check_error() {
+        let result = validate_with_enforced_simulation(
+            make_flashloan_1271_order_creation(),
+            Err(SignatureValidationError::Invalid),
+            simulation_reverts(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ValidationError::InvalidEip1271Signature(_))),
+            "got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforced_simulation_accepts_orders_it_does_not_apply_to() {
+        let cases = [
+            (
+                "simulation passes",
+                make_flashloan_1271_order_creation(),
+                simulation_passes(),
+            ),
+            (
+                "simulation fails to run",
+                make_flashloan_1271_order_creation(),
+                simulation_fails_to_run(),
+            ),
+            (
+                "no flashloan",
+                make_1271_order_creation(),
+                simulation_reverts(),
+            ),
+        ];
+        for (label, order, simulation) in cases {
+            let result =
+                validate_with_enforced_simulation(order, Ok(SIGNATURE_GAS), simulation).await;
+            assert!(result.is_ok(), "{label}: got {result:?}");
+        }
     }
 
     /// The simulation only overrules the legacy checks for orders that carry
