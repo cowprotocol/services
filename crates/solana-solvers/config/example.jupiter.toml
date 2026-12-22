@@ -25,8 +25,9 @@ api-version = "v1"
 # heavily rate-limited, set it for production.
 api-key = "your-jupiter-api-key"
 # Slippage tolerance in basis points, sent to Jupiter as slippageBps. Bids use
-# Jupiter's otherAmountThreshold, so this is how far below its expected output
-# (sells) or above its expected input (buys) they land. 50 = 0.5%.
+# Jupiter's expected amounts, so this is how far the swap may land below its
+# expected output (sells) or above its expected input (buys) before it
+# reverts. 50 = 0.5%.
 slippage-bps = 50
 # Serve buy orders via ExactOut swaps. Off by default. v1 only: enabling it
 # with api-version "v2" fails at startup.
