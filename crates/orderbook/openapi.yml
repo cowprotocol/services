@@ -275,6 +275,9 @@ paths:
         To enumerate all trades start with `offset` 0 and keep increasing the
         `offset` by the total number of returned results. When a response
         contains less than `limit` the last page has been reached.
+
+        `offset` can be at most 20000. Older results are not available through
+        this endpoint.
       parameters:
         - name: owner
           in: query
@@ -289,9 +292,11 @@ paths:
         - name: offset
           in: query
           description: |
-            The pagination offset. Defaults to 0.
+            The pagination offset. Defaults to 0. Maximum 20000.
           schema:
             type: integer
+            minimum: 0
+            maximum: 20000
           required: false
         - name: limit
           in: query
@@ -320,6 +325,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/Trade"
+        "400":
+          description: Problem with parameters like limit or offset being too large.
   /api/v1/auction:
     get:
       operationId: getCurrentBatchAuction
@@ -352,6 +359,9 @@ paths:
         To enumerate all orders start with `offset` 0 and keep increasing the
         `offset` by the total number of returned results. When a response
         contains less than `limit` the last page has been reached.
+
+        `offset` can be at most 20000. Older results are not available through
+        this endpoint.
       parameters:
         - name: owner
           in: path
@@ -361,9 +371,11 @@ paths:
         - name: offset
           in: query
           description: |
-            The pagination offset. Defaults to 0.
+            The pagination offset. Defaults to 0. Maximum 20000.
           schema:
             type: integer
+            minimum: 0
+            maximum: 20000
           required: false
         - name: limit
           in: query
@@ -382,7 +394,7 @@ paths:
                 items:
                   $ref: "#/components/schemas/Order"
         "400":
-          description: Problem with parameters like limit being too large.
+          description: Problem with parameters like limit or offset being too large.
   "/api/v1/token/{token}/native_price":
     get:
       operationId: getTokenNativePrice
