@@ -377,7 +377,7 @@ impl Bitget {
             | 80012 // Quote failed
             | 80014 // Order not found
             | 80020 // Quote deviation too high (output too low): no competitive route
-            | 80031 // Quote failed; not in the docs yet8 as of 2026-12-22, confirmed by Bitget
+            | 80031 // Quote failed; not in the docs yet as of 2026-12-22, confirmed by Bitget
             => {
                 tracing::debug!(?error_code, api_message = %message, "no swap available");
                 Error::NotFound
