@@ -28,7 +28,6 @@ pub fn into_domain(auction: Auction) -> Result<auction::Auction, Error> {
                                 .map(eth::Ether)
                                 .map(auction::Price),
                             available_balance: token.available_balance,
-                            trusted: token.trusted,
                         },
                     )
                 })

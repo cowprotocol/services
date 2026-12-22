@@ -26,7 +26,7 @@ use {
     simulator::{self, Simulator, encoding::WrapperCall},
     solvers_dto::solution::Flashloan,
     std::{
-        collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
+        collections::{HashMap, HashSet, hash_map::Entry},
         sync::atomic::{AtomicU64, Ordering},
     },
     thiserror::Error,
@@ -800,11 +800,6 @@ pub mod error {
         Boundary(#[from] boundary::Error),
         #[error("simulation error: {0:?}")]
         Simulation(Box<simulator::Error>),
-        #[error(
-            "non bufferable tokens used: solution attempts to internalize tokens which are not \
-             trusted"
-        )]
-        NonBufferableTokensUsed(BTreeSet<TokenAddress>),
         #[error("invalid internalization: uninternalized solution fails to simulate")]
         FailingInternalization,
         #[error("expected exactly one user trade in the fast-path quote solution, found {0}")]

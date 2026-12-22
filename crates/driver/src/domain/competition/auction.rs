@@ -216,8 +216,6 @@ pub struct Token {
     pub price: Option<Price>,
     /// The balance of this token available in our settlement contract.
     pub available_balance: eth::U256,
-    /// Is this token well-known and trusted by the protocol?
-    pub trusted: bool,
 }
 
 /// The price of a token in wei. This represents how much wei is needed to buy
@@ -354,7 +352,6 @@ mod tests {
             address: addr(b),
             price: None,
             available_balance: Default::default(),
-            trusted: false,
         };
         let tokens = Tokens(
             [token(1), token(2)]

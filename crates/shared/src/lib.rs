@@ -16,7 +16,6 @@ pub mod order_validation;
 pub mod quote_storage;
 pub mod remaining_amounts;
 pub mod retry;
-pub mod token_list;
 pub mod url;
 pub mod web3;
 

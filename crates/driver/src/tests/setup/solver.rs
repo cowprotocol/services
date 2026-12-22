@@ -27,7 +27,7 @@ use {
     serde_with::{DisplayFromStr, serde_as},
     solvers_dto::auction::FlashloanHint,
     std::{
-        collections::{HashMap, HashSet},
+        collections::HashMap,
         net::SocketAddr,
         sync::{Arc, Mutex},
         time::Duration,
@@ -44,7 +44,6 @@ pub struct Solver {
 pub struct Config<'a> {
     pub blockchain: &'a Blockchain,
     pub solutions: &'a [blockchain::Solution],
-    pub trusted: &'a HashSet<&'static str>,
     pub quoted_orders: &'a [super::blockchain::QuotedOrder],
     pub deadline: time::Deadline,
     /// Is this a test for the /quote endpoint?
@@ -399,7 +398,6 @@ impl Solver {
                             // available balance might break if one test settles 2 auctions after
                             // another
                             "availableBalance": contract.balanceOf(*settlement).call().await.unwrap().to_string(),
-                            "trusted": config.trusted.contains(token_name.as_str()),
                         }),
                     )
                 };

@@ -27,14 +27,12 @@ use {
     chrono::{DateTime, Utc},
     configs::canonical_batch::CanonicalBatchInterval,
     database::order_events::OrderEventLabel,
-    eth_domain_types::Address,
     ethrpc::block_stream::{BlockInfo, CurrentBlockWatcher},
     futures::{StreamExt, TryFutureExt},
     itertools::Itertools,
     leader_lock::LeaderLockTracker,
     num::ToPrimitive,
     rand::seq::SliceRandom,
-    shared::token_list::AutoUpdatingTokenList,
     std::{
         collections::{HashMap, HashSet},
         num::NonZeroUsize,
@@ -158,7 +156,6 @@ pub struct RunLoop {
     eth: infra::Ethereum,
     persistence: infra::Persistence,
     solvable_orders_cache: Arc<SolvableOrdersCache>,
-    trusted_tokens: AutoUpdatingTokenList,
     probes: Probes,
     /// Maintenance tasks that should run before every runloop to have
     /// the most recent data available.
@@ -186,7 +183,6 @@ impl RunLoop {
         persistence: infra::Persistence,
         drivers: Vec<Arc<infra::Driver>>,
         solvable_orders_cache: Arc<SolvableOrdersCache>,
-        trusted_tokens: AutoUpdatingTokenList,
         probes: Probes,
         maintenance: MaintenanceSync,
         wake_runloop: Arc<tokio::sync::Notify>,
@@ -205,7 +201,6 @@ impl RunLoop {
             eth,
             persistence,
             solvable_orders_cache,
-            trusted_tokens,
             probes,
             maintenance,
             winner_selection: winner_selection::Arbitrator::new(max_winners, weth),
@@ -689,18 +684,13 @@ impl RunLoop {
         auction: &Arc<domain::Auction>,
         deadline: DateTime<Utc>,
     ) -> (solve::EncodedRequests, solve::EncodedRequests) {
-        let trusted_tokens = self.trusted_tokens.all();
-
         let (request, delta_request) = tokio::join!(
             async {
-                let request = solve::Request::new(auction, &trusted_tokens, deadline).await;
+                let request = solve::Request::new(auction, deadline).await;
                 let compress = full_body_needs_compression(self.extensions());
                 solve::EncodedRequests::new(request, compress)
             },
-            async {
-                self.build_delta_request(auction, &trusted_tokens, deadline)
-                    .await
-            },
+            self.build_delta_request(auction, deadline),
         );
         Metrics::solve_request_body_sizes("full", &request);
 
@@ -771,7 +761,6 @@ impl RunLoop {
     async fn build_delta_request(
         &self,
         auction: &Arc<domain::Auction>,
-        trusted_tokens: &HashSet<Address>,
         deadline: chrono::DateTime<chrono::Utc>,
     ) -> Option<solve::EncodedRequests> {
         if !self
@@ -786,7 +775,7 @@ impl RunLoop {
             .lock()
             .unwrap()
             .advance(Instant::now(), auction)?;
-        let request = solve::Request::new_delta(&previous, auction, trusted_tokens, deadline).await;
+        let request = solve::Request::new_delta(&previous, auction, deadline).await;
         let compress = delta_body_needs_compression(self.extensions());
         Some(solve::EncodedRequests::new(request, compress))
     }
