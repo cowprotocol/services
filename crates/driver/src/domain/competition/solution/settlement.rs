@@ -122,6 +122,12 @@ impl Settlement {
             Internalization::Enable,
             solution.solver().solver_native_token(),
             None,
+            eth.contracts()
+                .buffer_manager()
+                .map(|contract| encoding::BufferManagerCall {
+                    contract,
+                    authorization: None,
+                }),
         )?;
 
         // <address payable>.transfer(ETH) is allowed to use at most 2300 gas
@@ -211,12 +217,28 @@ impl Settlement {
     ///
     /// If `deadline` is `Some`, an interaction will be inserted which will
     /// cause a revert when the tx gets mined after the deadline.
+    ///
+    /// With the `BufferManagerWrapper` enabled, the settlement goes through
+    /// it with `authorization`, the wrapper data the autopilot signed. A
+    /// submission (`deadline` is `Some`) needs it; otherwise a stand-in that
+    /// only simulations accept is used.
     #[instrument(name = "encode_settlement", skip_all)]
     pub fn encode(
         &self,
         eth: &Ethereum,
         deadline: Option<eth::BlockNo>,
+        authorization: Option<&alloy::primitives::Bytes>,
     ) -> Result<EncodedSettlement, Error> {
+        let buffer_manager =
+            eth.contracts()
+                .buffer_manager()
+                .map(|contract| encoding::BufferManagerCall {
+                    contract,
+                    authorization,
+                });
+        if buffer_manager.is_some() && authorization.is_none() && deadline.is_some() {
+            return Err(encoding::Error::MissingBufferManagerAuthorization.into());
+        }
         let encode_one = |internalization| -> Result<eth::Tx, Error> {
             let approvals = match internalization {
                 Internalization::Enable => &self.approvals_internalized,
@@ -232,6 +254,7 @@ impl Settlement {
                 internalization,
                 self.solution.solver().solver_native_token(),
                 deadline,
+                buffer_manager,
             )?;
             tx.set_access_list(self.access_list.clone());
             Ok(tx)

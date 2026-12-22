@@ -1,6 +1,7 @@
 use {
     crate::{
         autopilot::{
+            buffer_manager::BufferManagerConfig,
             ethflow::EthflowConfig,
             native_price::NativePriceConfig,
             order_events_cleanup::OrderEventsCleanupConfig,
@@ -25,6 +26,7 @@ use {
     url::Url,
 };
 
+pub mod buffer_manager;
 pub mod ethflow;
 pub mod fee_policy;
 pub mod native_price;
@@ -77,6 +79,12 @@ pub struct Configuration {
     /// If absent, orders don't get a penalty cap assigned.
     #[serde(default)]
     pub penalty_cap: Option<PenaltyCapConfig>,
+
+    /// Settle every auction through the `BufferManagerWrapper`, with
+    /// authorizations signed by this key. If absent, settlements aren't
+    /// wrapped.
+    #[serde(default)]
+    pub buffer_manager: Option<BufferManagerConfig>,
 
     /// Configuration for trusted tokens that the settlement contract is willing
     /// to internalize.
@@ -236,6 +244,7 @@ impl Configuration {
             drivers: vec![],
             fee_engine: FeeEngineConfig::test_default(),
             penalty_cap: Default::default(),
+            buffer_manager: None,
             trusted_tokens: Default::default(),
             order_events_cleanup: Default::default(),
             banned_users: Default::default(),
@@ -271,6 +280,7 @@ impl Configuration {
             drivers: vec![Solver::test(name, solver_address)],
             fee_engine: FeeEngineConfig::test_default(),
             penalty_cap: Default::default(),
+            buffer_manager: None,
             trusted_tokens: Default::default(),
             order_events_cleanup: Default::default(),
             banned_users: Default::default(),

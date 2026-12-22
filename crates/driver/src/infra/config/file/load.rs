@@ -351,6 +351,12 @@ pub async fn load(chain: Chain, path: &Path) -> infra::Config {
             signatures: config.contracts.signatures.map(Into::into),
             flashloan_router: config.contracts.flashloan_router.map(Into::into),
             deadline_check: config.contracts.deadline_check.map(Into::into),
+            buffer_manager: config.contracts.buffer_manager.map(|buffer_manager| {
+                blockchain::contracts::BufferManagerAddresses {
+                    wrapper: buffer_manager.wrapper,
+                    fee_recipient: buffer_manager.fee_recipient,
+                }
+            }),
         },
         disable_access_list_simulation: config.disable_access_list_simulation,
         disable_gas_simulation: config.disable_gas_simulation.map(Into::into),

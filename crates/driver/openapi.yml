@@ -653,6 +653,13 @@ components:
           description: Auction ID in which the specified solution ID is competing.
           type: integer
           example: 123
+        bufferManagerAuthorization:
+          description: >
+            The autopilot-signed wrapper data for the `BufferManagerWrapper`,
+            `abi.encode(authorization, signature)`. Required when the driver
+            wraps settlements in it (`contracts.buffer-manager-wrapper`).
+          type: string
+          example: "0x..."
     SettleFastPathRequest:
       description: >
         Request to the `/settle_fast_path` endpoint: settle the quote solution

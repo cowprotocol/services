@@ -11,4 +11,9 @@ pub struct SettleRequest {
     /// Auction ID in which this solution is competing.
     #[serde_as(as = "serde_with::DisplayFromStr")]
     pub auction_id: i64,
+    /// The autopilot-signed wrapper data for the `BufferManagerWrapper`:
+    /// `abi.encode(authorization, signature)`. Required when the driver
+    /// wraps settlements in it.
+    #[serde(default)]
+    pub buffer_manager_authorization: Option<alloy::primitives::Bytes>,
 }

@@ -1,0 +1,18 @@
+[package]
+name = "buffer-manager"
+version = "0.1.0"
+edition = "2024"
+description = "Settlement authorizations and solver trampoline calls for the BufferManagerWrapper"
+
+[dependencies]
+alloy-primitives = { workspace = true }
+alloy-signer = { workspace = true }
+alloy-signer-local = { workspace = true }
+alloy-sol-types = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

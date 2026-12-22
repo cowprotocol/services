@@ -558,6 +558,23 @@ struct ContractsConfig {
     /// `/settle` time so that the settlement reverts on-chain if it is
     /// mined past its submission deadline.
     deadline_check: Option<eth::Address>,
+
+    /// The solver-trampoline `BufferManagerWrapper`. When set, every
+    /// settlement is wrapped in it: simulated with a stand-in signature, and
+    /// submitted with the authorization the autopilot sends in `/settle`.
+    /// Each settlement then pulls what it needs from its solver's trampoline,
+    /// and sends the protocol fees to `fee-recipient` and what is left back
+    /// to the trampoline.
+    buffer_manager: Option<BufferManagerConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct BufferManagerConfig {
+    /// The wrapper's address.
+    wrapper: eth::Address,
+    /// Where settlements send the protocol fees.
+    fee_recipient: eth::Address,
 }
 
 #[derive(Clone, Debug, Deserialize)]
