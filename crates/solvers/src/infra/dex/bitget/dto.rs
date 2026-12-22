@@ -271,7 +271,7 @@ pub struct Response<T> {
 
     /// Human-readable error description. Bitget's docs call it `message` but
     /// their examples use `msg`.
-    #[serde(default, alias = "msg")]
+    #[serde(default, rename = "msg")]
     pub message: Option<String>,
 
     /// Response data — `None` when the API returns an error.
