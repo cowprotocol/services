@@ -50,6 +50,9 @@ const MAX_TRANSACTION_ACCOUNTS: usize = 64;
 /// The most transactions one bundle can hold. Block engines take five, but a
 /// relay in front of one adds its own payment transaction.
 const MAX_BUNDLE_TRANSACTIONS: usize = 4;
+/// The vote program, the owner of every vote account. Block engines drop a
+/// bundle that locks a vote account, even read-only.
+const VOTE_PROGRAM: Pubkey = solana_sdk::pubkey!("Vote111111111111111111111111111111111111111");
 /// Reserved for the `/solve` response to reach the autopilot, which discards
 /// a late one. The EVM driver's `http-time-buffer` default.
 const HTTP_TIME_BUFFER: chrono::Duration = chrono::Duration::milliseconds(500);
@@ -818,7 +821,7 @@ impl Competition {
             .with_tip(self.tip());
 
         let compute_unit_limit = resolved.compute_unit_limit()?;
-        let (estimate, blockhash) = tokio::try_join!(
+        let (estimate, blockhash, locks_vote_account) = tokio::try_join!(
             self.estimate_priority_fee(&resolved, compute_unit_limit),
             async {
                 self.blockchain
@@ -826,7 +829,24 @@ impl Competition {
                     .await
                     .map_err(Error::Rpc)
             },
+            async {
+                Ok(match &self.bundles {
+                    Some(_) => self.locks_vote_account(&resolved.unsigned()?).await,
+                    None => false,
+                })
+            },
         )?;
+        // A bundle that locks a vote account would never land, so such a
+        // settlement is sent as with bundles off: its creations land first,
+        // and it goes through the RPC endpoint alone, without the tip.
+        let (resolved, creations) = if locks_vote_account {
+            tracing::info!("settlement locks a vote account, sending it without a bundle");
+            self.land_creations(&creations, submission_deadline_slot)
+                .await?;
+            (resolved.with_tip(None), Vec::new())
+        } else {
+            (resolved, creations)
+        };
         let transaction = resolved
             .encode(self.solver.signer(), blockhash, estimate)
             .await?;
@@ -862,7 +882,7 @@ impl Competition {
         }
 
         let signature = match &self.bundles {
-            Some(bundles) => {
+            Some(bundles) if !locks_vote_account => {
                 let landing_slot = slot
                     .saturating_add(bundles.landing_slots)
                     .min(submission_deadline_slot);
@@ -874,7 +894,7 @@ impl Competition {
                 )
                 .await?
             }
-            None => self.submit(&transaction, submission_deadline_slot).await?,
+            _ => self.submit(&transaction, submission_deadline_slot).await?,
         };
 
         Ok(signature)
@@ -1131,6 +1151,21 @@ impl Competition {
             "priority fee estimated"
         );
         Ok(estimate)
+    }
+
+    /// Whether the settlement locks a vote account. A failed lookup reads as
+    /// no, so the settlement still goes out as a bundle.
+    async fn locks_vote_account(&self, settlement: &VersionedTransaction) -> bool {
+        // The settlement is a v1 transaction, which has no lookup tables, so
+        // its static keys are all of its accounts.
+        let accounts = settlement.message.static_account_keys().iter().copied();
+        match self.blockchain.account_owners(accounts).await {
+            Ok(owners) => owners.values().any(|owner| *owner == VOTE_PROGRAM),
+            Err(err) => {
+                tracing::warn!(?err, "account owner lookup failed, keeping the bundle");
+                false
+            }
+        }
     }
 
     /// Simulate a settlement transaction before sending it. With `creations`,
@@ -1800,6 +1835,42 @@ mod tests {
                 .await,
             Err(Error::FailedToSubmit { .. })
         ));
+    }
+
+    /// A settlement locks a vote account if the vote program owns one of its
+    /// accounts. A failed lookup reads as no, which keeps the bundle.
+    #[tokio::test]
+    async fn spots_a_vote_account_among_the_settlement_accounts() {
+        let settlement = VersionedTransaction {
+            signatures: vec![Signature::from([1; 64])],
+            message: VersionedMessage::Legacy(solana_sdk::message::Message {
+                account_keys: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+                ..Default::default()
+            }),
+        };
+        let owned_by = |owners: [Pubkey; 2]| {
+            json!({
+                "context": { "slot": 1 },
+                "value": owners.map(|owner| json!({
+                    "lamports": 1,
+                    "data": ["", "base64"],
+                    "owner": owner.to_string(),
+                    "executable": false,
+                    "rentEpoch": 0,
+                    "space": 0,
+                })),
+            })
+        };
+        let locks = async |answer: serde_json::Value| {
+            let rpc = MocksMap::from_iter([(RpcRequest::GetMultipleAccounts, answer)]);
+            competition(rpc, vec![])
+                .await
+                .locks_vote_account(&settlement)
+                .await
+        };
+        assert!(locks(owned_by([Pubkey::new_unique(), VOTE_PROGRAM])).await);
+        assert!(!locks(owned_by([Pubkey::new_unique(), Pubkey::new_unique()])).await);
+        assert!(!locks(json!("not an account list")).await);
     }
 
     /// A creation that already landed stays out of the bundle, since a bundle
