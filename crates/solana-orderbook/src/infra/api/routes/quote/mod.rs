@@ -221,6 +221,7 @@ fn emit_quote_requested_event(request: &dto::Request, app_code: Option<String>) 
         query: query_fields(request.sell_token, request.buy_token, kind, amount),
         from: request.from.to_string(),
         app_code,
+        integrator: observe::tracing::distributed::request_id::integrator_from_current_span(),
         sell_token_symbol: None,
         buy_token_symbol: None,
         price_quality: match request.price_quality {

@@ -382,6 +382,7 @@ fn emit_quote_requested_event(
         // the already-parsed `ProtocolAppData`. Cheap given the 8KB app-data
         // cap.
         app_code: ::app_data::app_code(document.as_bytes()),
+        integrator: observe::tracing::distributed::request_id::integrator_from_current_span(),
         sell_token_symbol,
         buy_token_symbol,
         price_quality: match request.price_quality {
