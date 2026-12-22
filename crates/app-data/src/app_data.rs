@@ -484,12 +484,18 @@ impl Root {
     }
 }
 
-/// Caches whether a given app data document contains wrappers, keyed by
+#[derive(Clone, Copy, Default)]
+struct FundingHints {
+    has_wrappers: bool,
+    has_flashloan: bool,
+}
+
+/// Caches whether app data contains wrappers or a flashloan hint, keyed by
 /// hash. This avoids re-parsing the same JSON across orders and auction
 /// cycles. We're using the default TinyLFU eviction policy, but the capacity is
 /// large enough that we don't expect eviction to be a problem in practice, but
 /// we limit the size to prevent potential memory exhaustion attacks.
-pub struct WrapperCache(Cache<AppDataHash, bool>);
+pub struct WrapperCache(Cache<AppDataHash, FundingHints>);
 
 impl WrapperCache {
     pub fn new(capacity: u64) -> Self {
@@ -498,18 +504,30 @@ impl WrapperCache {
 
     /// Returns `true` if order appData contains non-empty wrappers
     pub fn has_wrappers(&self, hash: &AppDataHash, document: Option<&str>) -> bool {
+        self.get(hash, document).has_wrappers
+    }
+
+    pub fn has_flashloan(&self, hash: &AppDataHash, document: Option<&str>) -> bool {
+        self.get(hash, document).has_flashloan
+    }
+
+    fn get(&self, hash: &AppDataHash, document: Option<&str>) -> FundingHints {
         if let Some(cached) = self.0.get(hash) {
             return cached;
         }
         // Without the document nothing is known about the hash yet, so don't
         // cache: the document may be uploaded later.
         let Some(doc) = document else {
-            return false;
+            return FundingHints::default();
         };
         let result = serde_json::from_str::<Root>(doc)
             .ok()
             .and_then(|root| root.metadata)
-            .is_some_and(|m| !m.wrappers.is_empty());
+            .map(|m| FundingHints {
+                has_wrappers: !m.wrappers.is_empty(),
+                has_flashloan: m.flashloan.is_some(),
+            })
+            .unwrap_or_default();
         self.0.insert(*hash, result);
         result
     }
@@ -1049,6 +1067,22 @@ mod tests {
 
         // Second call hits the cache
         assert!(cache.has_wrappers(&h(5), None));
+        assert!(!cache.has_flashloan(&h(5), None));
+    }
+
+    #[test]
+    fn wrapper_lookup_also_caches_the_flashloan_hint() {
+        let cache = WrapperCache::new(100);
+        let metadata = ProtocolAppData {
+            flashloan: Some(Flashloan::default()),
+            ..Default::default()
+        };
+        let document = serde_json::to_string(&Root::new(Some(metadata))).unwrap();
+        let hash = AppDataHash(hash_full_app_data(document.as_bytes()));
+
+        assert!(!cache.has_flashloan(&hash, None));
+        assert!(!cache.has_wrappers(&hash, Some(&document)));
+        assert!(cache.has_flashloan(&hash, None));
     }
 
     #[test]
