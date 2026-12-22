@@ -616,6 +616,15 @@ components:
                     executedBuy:
                       type: string
                       description: The effective amount the user received after all fees.
+              bufferManagerSolution:
+                description: >
+                  Only when settlements go through the `BufferManagerWrapper`:
+                  `abi.encode(tokens, clearingPrices, trades)` of the
+                  settlement, everything but its interactions. The autopilot
+                  checks it against `orders` and signs its hash for the
+                  winner.
+                type: string
+                example: "0x..."
               clearingPrices:
                 deprecated: true
                 description: >

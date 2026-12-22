@@ -11,7 +11,7 @@ use {
         },
         infra::{
             self,
-            solvers::dto::{reveal, settle, solve},
+            solvers::dto::{settle, solve},
         },
         maintenance::{MaintenanceSync, SyncTarget},
         run::Liveness,
@@ -591,8 +591,8 @@ impl RunLoop {
         block_deadline: u64,
     ) {
         let auction_id = auction.id;
-        // Checked against the calldata the driver reveals, in the settlement
-        // task, before the authorization is signed.
+        // Its solution data is checked, and its hash signed, in the
+        // settlement task.
         let buffer_manager = self
             .buffer_manager
             .clone()
@@ -609,20 +609,10 @@ impl RunLoop {
 
             let buffer_manager_authorization = match buffer_manager {
                 Some((buffer_manager, solution)) => {
-                    let authorization = async {
-                        let revealed = driver_
-                            .reveal(reveal::Request {
-                                solution_id,
-                                auction_id,
-                            })
-                            .await?;
-                        anyhow::Ok(
-                            buffer_manager
-                                .authorize(auction_id, &solution, block_deadline, &revealed.calldata)
-                                .await?,
-                        )
-                    };
-                    match authorization.await {
+                    match buffer_manager
+                        .authorize(auction_id, &solution, block_deadline)
+                        .await
+                    {
                         Ok(data) => Some(data),
                         Err(err) => {
                             tracing::error!(?err, driver = %driver_.name, "could not authorize the settlement through the buffer manager, not settling");

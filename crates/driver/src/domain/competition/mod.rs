@@ -513,6 +513,7 @@ impl Competition {
                     trades: settlement.orders(),
                     prices: settlement.prices(),
                     gas: Some(settlement.gas.estimate),
+                    buffer_manager_solution: settlement.buffer_manager_solution().cloned(),
                 };
                 (solved, settlement)
             })
@@ -1184,6 +1185,9 @@ pub struct Solved {
     /// fully rolled out.
     pub prices: HashMap<eth::TokenAddress, eth::TokenAmount>,
     pub gas: Option<eth::Gas>,
+    /// The solution the autopilot signs for the `BufferManagerWrapper`, if
+    /// settlements go through it.
+    pub buffer_manager_solution: Option<Bytes>,
 }
 
 #[derive(Debug)]

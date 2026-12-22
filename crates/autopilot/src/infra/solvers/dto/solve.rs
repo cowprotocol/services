@@ -395,6 +395,7 @@ impl Solution {
                 .into_iter()
                 .map(|(o, amounts)| (o.into(), amounts.into_domain()))
                 .collect(),
+            self.buffer_manager_solution,
         )
     }
 }
@@ -474,6 +475,10 @@ pub struct Solution {
     #[serde_as(as = "HashMap<_, HexOrDecimalU256>")]
     pub clearing_prices: HashMap<Address, U256>,
     pub gas: Option<u64>,
+    /// With the `BufferManagerWrapper`, `abi.encode(tokens, clearingPrices,
+    /// trades)` of the settlement, which the autopilot checks and signs.
+    #[serde(default)]
+    pub buffer_manager_solution: Option<alloy::primitives::Bytes>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

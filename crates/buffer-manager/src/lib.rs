@@ -116,6 +116,8 @@ pub enum Error {
     InvalidSettleData,
     #[error("the wrapper data does not decode")]
     InvalidWrapperData,
+    #[error("the solution data does not decode")]
+    InvalidSolutionData,
     #[error("an amount overflowed")]
     Overflow,
     #[error("a clearing price or limit amount is zero")]
@@ -137,10 +139,32 @@ pub fn domain(chain_id: u64, wrapper: Address) -> Eip712Domain {
 /// trades))` of a `settle` call. Bytes after the call, such as the auction id
 /// the driver appends, are ignored.
 pub fn solution_hash(settle_data: &[u8]) -> Result<B256, Error> {
+    Ok(keccak256(solution_data(settle_data)?))
+}
+
+/// The solution a `settle` call commits to, which [`solution_hash`] hashes:
+/// `abi.encode(tokens, clearingPrices, trades)`. The driver sends it with
+/// each solution it proposes, so the autopilot can check and sign the winner
+/// without asking for its calldata.
+pub fn solution_data(settle_data: &[u8]) -> Result<Bytes, Error> {
     let call = decode_settle(settle_data)?;
-    Ok(keccak256(
-        (call.tokens, call.clearingPrices, call.trades).abi_encode_params(),
-    ))
+    Ok((call.tokens, call.clearingPrices, call.trades)
+        .abi_encode_params()
+        .into())
+}
+
+/// The `settle` call, without interactions, of solution data from
+/// [`solution_data`].
+pub fn decode_solution_data(data: &[u8]) -> Result<abi::settleCall, Error> {
+    let (tokens, clearing_prices, trades) =
+        <(Vec<Address>, Vec<U256>, Vec<abi::Trade>)>::abi_decode_params(data)
+            .map_err(|_| Error::InvalidSolutionData)?;
+    Ok(abi::settleCall {
+        tokens,
+        clearingPrices: clearing_prices,
+        trades,
+        interactions: Default::default(),
+    })
 }
 
 /// Decodes a `settle` call. Bytes after the call are ignored.
@@ -485,6 +509,19 @@ mod tests {
         assert_eq!(solution_hash(&call.abi_encode()), Ok(SOLUTION_HASH));
         call.clearingPrices[0] += U256::from(1);
         assert_ne!(solution_hash(&call.abi_encode()), Ok(SOLUTION_HASH));
+    }
+
+    #[test]
+    fn solution_data_decodes_to_the_same_solution() {
+        let data = solution_data(&settle_data()).unwrap();
+        assert_eq!(keccak256(&data), SOLUTION_HASH);
+        let call = decode_solution_data(&data).unwrap();
+        assert!(call.interactions.iter().all(Vec::is_empty));
+        assert_eq!(solution_hash(&call.abi_encode()), Ok(SOLUTION_HASH));
+        assert_eq!(
+            decode_solution_data(&[1, 2, 3]).err(),
+            Some(Error::InvalidSolutionData)
+        );
     }
 
     #[test]
