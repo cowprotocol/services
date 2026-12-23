@@ -46,6 +46,7 @@ use {
     bigdecimal::BigDecimal,
     chrono::{DateTime, Utc},
     database::byte_array::ByteArray,
+    eth_domain_types as eth,
     fee_engine::NativePrices,
     futures::{StreamExt, channel::mpsc},
     model::order::OrderKind,
@@ -482,12 +483,15 @@ impl FastPathHandler {
                 solutions: solution_rows,
                 fee_policies: volume_fee_policies.clone(),
                 reference_score,
-                penalty_cap_native,
+                penalty_cap_native: penalty_cap_native
+                    .map(|cap| u256_to_big_decimal(&cap.0))
+                    .unwrap_or_default(),
             })
             .await
             .map_err(PreflightError::PersistFailed)?;
 
-        let order = boundary::order::to_domain(&order, volume_fee_policies, None, None);
+        let order =
+            boundary::order::to_domain(&order, volume_fee_policies, None, penalty_cap_native);
         Ok(FinalOrderExecution {
             order,
             limit_sell,
@@ -496,15 +500,13 @@ impl FastPathHandler {
     }
 
     /// The CIP-87 penalty cap for a fast-path order: the same cap a regular
-    /// auction would assign, or 0 when the calculator is disabled.
+    /// auction would assign, or `None` when the calculator is disabled.
     fn penalty_cap_native(
         &self,
         order: &model::order::Order,
         native_prices: &HashMap<Address, U256>,
-    ) -> BigDecimal {
-        let Some(calculator) = self.penalty_cap_calculator.as_ref() else {
-            return 0.into();
-        };
+    ) -> Option<eth::Ether> {
+        let calculator = self.penalty_cap_calculator.as_ref()?;
         let mut prices: BTreeMap<Address, U256> = native_prices
             .iter()
             .map(|(token, price)| (*token, *price))
@@ -515,7 +517,7 @@ impl FastPathHandler {
         prices
             .entry(*self.eth.contracts().weth().address())
             .or_insert_with(|| to_normalized_price(1.0).expect("1.0 is a valid native price"));
-        u256_to_big_decimal(&calculator.calculate(order, &prices).0)
+        Some(calculator.calculate(order, &prices))
     }
 
     /// Computes timestamp and number of the last block the order may be
