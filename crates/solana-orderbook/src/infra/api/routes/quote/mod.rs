@@ -10,6 +10,7 @@ use {
         db,
         prices,
         quoter,
+        symbols::Symbols,
         verifier::Verifier,
     },
     app_data::OrderCreationAppData,
@@ -139,7 +140,7 @@ pub async fn quote(
         state.app_data_size_limit(),
     )?;
     let app_code = ::app_data::app_code(document.as_bytes());
-    emit_quote_requested_event(&request, app_code.clone());
+    emit_quote_requested_event(state.symbols(), &request, app_code.clone());
     let quoted = compute(&state, &request, now).await?;
     // An order placed on the quote buys the quoted amount, so a native payout
     // its wallet cannot take is refused. The competition is worth having for
@@ -214,15 +215,24 @@ pub async fn quote(
     Ok(Json(response))
 }
 
-/// Emit the `quoteRequested` event of a quote request about to compete.
-fn emit_quote_requested_event(request: &dto::Request, app_code: Option<String>) {
+/// Emit the `quoteRequested` event of a quote request about to compete, with
+/// the cached token symbols. It goes out at once, so its time is the request's.
+fn emit_quote_requested_event(
+    symbols: Option<&Symbols>,
+    request: &dto::Request,
+    app_code: Option<String>,
+) {
     let (kind, amount) = request.side.kind_and_amount();
+    let [sell_token_symbol, buy_token_symbol] = match symbols {
+        Some(symbols) => symbols.of([request.sell_token, request.buy_token]),
+        None => [None, None],
+    };
     observe::event_bus::publish_event(QuoteRequestedEvent {
         query: query_fields(request.sell_token, request.buy_token, kind, amount),
         from: request.from.to_string(),
         app_code,
-        sell_token_symbol: None,
-        buy_token_symbol: None,
+        sell_token_symbol,
+        buy_token_symbol,
         price_quality: match request.price_quality {
             dto::PriceQuality::Fast => EventPriceQuality::Fast,
             dto::PriceQuality::Optimal => EventPriceQuality::Optimal,
