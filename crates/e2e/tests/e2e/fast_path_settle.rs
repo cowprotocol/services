@@ -40,7 +40,10 @@ use {
     number::{nonzero::NonZeroU256, u256_ext::U256Ext, units::EthUnit},
     serde_json::json,
     shared::web3::Web3,
-    std::time::Duration,
+    std::{
+        sync::{Arc, OnceLock},
+        time::Duration,
+    },
 };
 
 /// Enables the fast path on the autopilot and sets
@@ -703,9 +706,8 @@ async fn fast_path_executed_amounts_match_quote(web3: Web3, side: OrderKind) {
     );
 }
 
-/// A fast-path order settled out of competition gets its CIP-87 penalty cap
-/// persisted on the promoted `competition_auctions` row, like a regular
-/// auction.
+/// The driver receives the same CIP-87 penalty cap that the fast-path
+/// competition records for accounting.
 async fn fast_path_penalty_cap(web3: Web3) {
     let mut onchain = OnchainComponents::deploy(web3.clone()).await;
 
@@ -750,7 +752,21 @@ async fn fast_path_penalty_cap(web3: Web3) {
         fast_path_penalty_cap_enabled: true,
         ..AutopilotConfiguration::test("test_solver", solver.address())
     };
-    let autopilot_config = with_fast_path_exclusivity(base, exclusivity);
+    let mut autopilot_config = with_fast_path_exclusivity(base, exclusivity);
+    let settle_request = Arc::new(OnceLock::<serde_json::Value>::new());
+    let _proxy = proxy::ReverseProxy::start_with_callback(
+        "127.0.0.1:11089".parse().unwrap(),
+        &["http://127.0.0.1:11088".parse().unwrap()],
+        Arc::new({
+            let settle_request = Arc::clone(&settle_request);
+            move |parts, body| {
+                if parts.uri.path().ends_with("/settle_fast_path") {
+                    settle_request.get_or_init(|| serde_json::from_slice(body).unwrap());
+                }
+            }
+        }),
+    );
+    autopilot_config.drivers[0].url = "http://127.0.0.1:11089/test_solver".parse().unwrap();
     let orderbook_config = configs::orderbook::Configuration::test_default();
     services
         .start_protocol_with_args(autopilot_config, orderbook_config, solver)
@@ -819,10 +835,14 @@ async fn fast_path_penalty_cap(web3: Web3) {
     );
 
     let caps = crate::database::penalty_caps_of_order(services.db(), &uid).await;
-    assert!(
-        caps.iter().any(bigdecimal::Signed::is_positive),
-        "fast-path competition row should carry a positive penalty cap, got {caps:?}",
-    );
+    let cap = caps
+        .into_iter()
+        .find(bigdecimal::Signed::is_positive)
+        .expect("fast-path competition should carry a positive penalty cap");
+    let request = settle_request
+        .get()
+        .expect("driver received /settle_fast_path");
+    assert_eq!(request["order"]["penaltyCapNative"], cap.to_string());
 
     // The settled trade exposes that same cap for accounting. The autopilot
     // links the trade to its auction after the order is already marked
