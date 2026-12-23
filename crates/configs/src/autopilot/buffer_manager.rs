@@ -15,4 +15,7 @@ pub struct BufferManagerConfig {
     /// must be the wrapper's `autopilotSigner`.
     #[serde(deserialize_with = "deserialize_arn")]
     pub signer: Arn,
+    /// Where the wrapper sends the protocol fees each settlement leaves in
+    /// the settlement contract.
+    pub fee_recipient: Address,
 }

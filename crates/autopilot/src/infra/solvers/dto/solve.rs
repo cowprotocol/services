@@ -395,7 +395,15 @@ impl Solution {
                 .into_iter()
                 .map(|(o, amounts)| (o.into(), amounts.into_domain()))
                 .collect(),
-            self.buffer_manager_solution,
+            self.buffer_manager_solution
+                .map(|solution| domain::competition::BufferManagerBid {
+                    solution,
+                    fees: self
+                        .buffer_manager_fees
+                        .into_iter()
+                        .map(|fee| (fee.token, fee.amount))
+                        .collect(),
+                }),
         )
     }
 }
@@ -479,6 +487,20 @@ pub struct Solution {
     /// trades)` of the settlement, which the autopilot checks and signs.
     #[serde(default)]
     pub buffer_manager_solution: Option<alloy::primitives::Bytes>,
+    /// With the `BufferManagerWrapper`, the protocol fees the settlement
+    /// leaves in the settlement contract, one per token, which the autopilot
+    /// signs transfers of to its fee recipient.
+    #[serde(default)]
+    pub buffer_manager_fees: Vec<BufferManagerFee>,
+}
+
+#[serde_as]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BufferManagerFee {
+    pub token: Address,
+    #[serde_as(as = "HexOrDecimalU256")]
+    pub amount: U256,
 }
 
 #[derive(Clone, Debug, Deserialize)]

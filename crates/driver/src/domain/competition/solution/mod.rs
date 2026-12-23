@@ -363,19 +363,13 @@ impl Solution {
         eth: &Ethereum,
         internalization: settlement::Internalization,
     ) -> Result<impl Iterator<Item = eth::allowance::Approval> + use<>, blockchain::Error> {
-        // The approving account: the solver's trampoline, if the swaps run
-        // there (see `encoding::buffer_manager_flows`).
-        let owner = eth
-            .contracts()
-            .buffer_manager()
-            .map(|buffer_manager| buffer_manager.trampoline_of(self.solver().address()))
-            .unwrap_or(*eth.contracts().settlement().address());
+        let settlement_contract = *eth.contracts().settlement().address();
         let allowances =
             try_join_all(self.allowances(internalization).map(|required| async move {
                 let erc20_token = ERC20::new(required.0.token.into(), &eth.web3().provider);
 
                 let current_allowance = erc20_token
-                    .allowance(owner, required.0.spender)
+                    .allowance(settlement_contract, required.0.spender)
                     .call()
                     .await?;
 
@@ -387,7 +381,7 @@ impl Solution {
 
                 let regular_approval_succeeds = erc20_token
                     .approve(required.0.spender, required.0.amount)
-                    .from(owner)
+                    .from(settlement_contract)
                     .call()
                     .await
                     .is_ok();

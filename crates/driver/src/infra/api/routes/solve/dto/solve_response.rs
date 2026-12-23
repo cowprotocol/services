@@ -59,6 +59,11 @@ impl Solution {
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
             buffer_manager_solution: solved.buffer_manager_solution,
+            buffer_manager_fees: solved.buffer_manager_fees.map(|fees| {
+                fees.into_iter()
+                    .map(|(token, amount)| BufferManagerFee { token, amount })
+                    .collect()
+            }),
         }
     }
 }
@@ -86,6 +91,20 @@ pub struct Solution {
     /// trades)` of the settlement: what the autopilot checks and signs.
     #[serde(skip_serializing_if = "Option::is_none")]
     buffer_manager_solution: Option<alloy::primitives::Bytes>,
+    /// With the `BufferManagerWrapper`, the protocol fees the settlement
+    /// leaves in the settlement contract, one per token. The autopilot signs
+    /// transfers of them to its fee recipient.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buffer_manager_fees: Option<Vec<BufferManagerFee>>,
+}
+
+#[serde_as]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BufferManagerFee {
+    token: eth::Address,
+    #[serde_as(as = "serde_ext::U256")]
+    amount: eth::U256,
 }
 
 #[serde_as]

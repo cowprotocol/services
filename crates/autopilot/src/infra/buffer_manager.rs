@@ -1,4 +1,4 @@
-//! Authorizes each winning solution to settle through the solver-trampoline
+//! Authorizes each winning solution to settle through the signed-transfers
 //! `BufferManagerWrapper`.
 //!
 //! The wrapper settles a solution only with an autopilot signature over its
@@ -8,6 +8,13 @@
 //! sends the solution's tokens, clearing prices and trades with its bid
 //! (`/solve`), and before signing the autopilot checks that they settle
 //! exactly those orders, each at least as well for its user.
+//!
+//! The authorization also lists the transfers the wrapper makes out of the
+//! settlement contract after the settlement: the protocol fees the driver
+//! reported with its bid, sent to the fee recipient. The solver picks the
+//! tokens it leaves its fees in, so the autopilot takes them from the driver.
+//! A driver that reports more than its settlement leaves makes it revert; one
+//! that reports less leaves the rest in the settlement contract.
 
 use {
     crate::domain::{
@@ -31,6 +38,7 @@ pub struct BufferManager {
     signer: AwsSigner,
     settlement_domain_separator: eth::DomainSeparator,
     weth: eth::WrappedNativeToken,
+    fee_recipient: alloy::primitives::Address,
 }
 
 impl BufferManager {
@@ -57,12 +65,14 @@ impl BufferManager {
             signer,
             settlement_domain_separator,
             weth,
+            fee_recipient: config.fee_recipient,
         }
     }
 
     /// The signed wrapper data that lets the winner of `solution` settle it
-    /// in auction `auction_id` until block `deadline`. Fails if the solution
-    /// data its driver sent doesn't settle `solution`.
+    /// in auction `auction_id` until block `deadline`, and then send the
+    /// protocol fees its driver reported to the fee recipient. Fails if the
+    /// solution data its driver sent doesn't settle `solution`.
     pub async fn authorize(
         &self,
         auction_id: domain::auction::Id,
@@ -75,6 +85,7 @@ impl BufferManager {
             u64::try_from(auction_id).map_err(|_| Error::NegativeAuctionId)?,
             U256::from(deadline),
             solution_hash,
+            fee_transfers(solution, self.fee_recipient)?,
         );
         buffer_manager::sign(&authorization, &self.domain, &self.signer)
             .await
@@ -140,12 +151,21 @@ fn check_solution(
 
 /// The `settle` call, without interactions, of `solution`'s solution data.
 fn settle_call(solution: &Solution) -> Result<Vec<u8>, Error> {
-    let data = solution
-        .buffer_manager_solution()
-        .ok_or(Error::MissingSolution)?;
+    let bid = solution.buffer_manager().ok_or(Error::MissingSolution)?;
     Ok(alloy::sol_types::SolCall::abi_encode(
-        &buffer_manager::decode_solution_data(data)?,
+        &buffer_manager::decode_solution_data(&bid.solution)?,
     ))
+}
+
+/// The transfers of the protocol fees `solution`'s driver reported to
+/// `fee_recipient`, one per token.
+fn fee_transfers(
+    solution: &Solution,
+    fee_recipient: alloy::primitives::Address,
+) -> Result<Vec<buffer_manager::abi::Transfer>, Error> {
+    let bid = solution.buffer_manager().ok_or(Error::MissingSolution)?;
+    let fees = buffer_manager::fee_totals(bid.fees.iter().copied())?;
+    Ok(buffer_manager::fee_transfers(&fees, fee_recipient))
 }
 
 /// Checks that `trades` are exactly the orders of the solution, `proposed`,
@@ -209,6 +229,7 @@ mod tests {
                 Signature,
                 TargetAmount,
             },
+            competition::BufferManagerBid,
             settlement::transaction::ClearingPrices,
         },
         alloy::primitives::Address,
@@ -323,9 +344,72 @@ mod tests {
     }
 
     #[test]
+    fn transfers_the_reported_fees_to_the_fee_recipient() {
+        let [a, b, recipient] = [1, 2, 0xfe].map(alloy::primitives::Address::repeat_byte);
+        let solution = |fees| {
+            Solution::new(
+                0,
+                alloy::primitives::Address::ZERO,
+                HashMap::new(),
+                Some(BufferManagerBid {
+                    solution: Bytes::new(),
+                    fees,
+                }),
+            )
+        };
+        let transfer = |token, amount: u64| buffer_manager::abi::Transfer {
+            token,
+            receiver: recipient,
+            amount: U256::from(amount),
+        };
+        // One per token, in token order, without zero fees.
+        assert_eq!(
+            fee_transfers(
+                &solution(vec![
+                    (b, U256::from(2)),
+                    (a, U256::from(3)),
+                    (b, U256::from(4)),
+                    (a, U256::ZERO)
+                ]),
+                recipient
+            )
+            .unwrap(),
+            [transfer(a, 3), transfer(b, 6)]
+        );
+        assert!(
+            fee_transfers(&solution(vec![]), recipient)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            fee_transfers(
+                &solution(vec![(a, U256::MAX), (a, U256::from(1))]),
+                recipient
+            ),
+            Err(Error::SolutionData(buffer_manager::Error::Overflow))
+        ));
+        assert!(matches!(
+            fee_transfers(
+                &Solution::new(0, alloy::primitives::Address::ZERO, HashMap::new(), None),
+                recipient
+            ),
+            Err(Error::MissingSolution)
+        ));
+    }
+
+    #[test]
     fn needs_decodable_solution_data() {
-        let solution =
-            |data| Solution::new(0, alloy::primitives::Address::ZERO, HashMap::new(), data);
+        let solution = |data: Option<Bytes>| {
+            Solution::new(
+                0,
+                alloy::primitives::Address::ZERO,
+                HashMap::new(),
+                data.map(|solution| BufferManagerBid {
+                    solution,
+                    fees: vec![],
+                }),
+            )
+        };
         assert!(matches!(
             settle_call(&solution(None)),
             Err(Error::MissingSolution)

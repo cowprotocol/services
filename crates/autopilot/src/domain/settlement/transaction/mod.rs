@@ -76,12 +76,15 @@ impl Transaction {
         buffer_manager_wrapper: Option<eth::Address>,
     ) -> Result<Self, Error> {
         // Find trace call to settlement contract
-        let (calldata, callers) =
-            find_settlement_trace_and_callers(&transaction.trace_calls, settlement_contract)
-                .map(|(trace, path)| (trace.input.clone(), path.clone()))
-                // All transactions emitting settlement events should have a /settle call,
-                // otherwise it's an execution client bug
-                .ok_or(Error::MissingCalldata)?;
+        let (calldata, callers) = find_settlement_trace_and_callers(
+            &transaction.trace_calls,
+            settlement_contract,
+            buffer_manager_wrapper,
+        )
+        .map(|(trace, path)| (trace.input.clone(), path.clone()))
+        // All transactions emitting settlement events should have a /settle call,
+        // otherwise it's an execution client bug
+        .ok_or(Error::MissingCalldata)?;
 
         // Find solver (submission address)
         // In cases of solvers using EOA to submit solutions, the address is the
@@ -257,6 +260,7 @@ fn uniform_buy_token_index(
 fn find_settlement_trace_and_callers(
     call_frame: &blockchain::CallFrame,
     settlement_contract: eth::Address,
+    buffer_manager_wrapper: Option<eth::Address>,
 ) -> Option<(&blockchain::CallFrame, Vec<eth::Address>)> {
     // Use a queue (VecDeque) to keep track of frames to process
     let mut queue = std::collections::VecDeque::new();
@@ -269,7 +273,9 @@ fn find_settlement_trace_and_callers(
         if call_frame.error.is_some() {
             continue;
         }
-        if is_settlement_trace(call_frame, settlement_contract) {
+        if is_settlement_trace(call_frame, settlement_contract)
+            && !is_buffer_manager_transfers(call_frame, buffer_manager_wrapper)
+        {
             return Some((call_frame, callers_so_far));
         }
         // Add all nested calls to the queue with the updated caller
@@ -287,6 +293,18 @@ fn is_settlement_trace(trace: &blockchain::CallFrame, settlement_contract: eth::
     let settle_selector = &GPv2Settlement::GPv2Settlement::settleCall::SELECTOR;
     trace.to.unwrap_or_default() == settlement_contract
         && trace.input.0.starts_with(settle_selector)
+}
+
+/// Whether `trace` is the `settle` call the `BufferManagerWrapper` makes the
+/// transfers its authorization requires with, after the settlement: one with
+/// no tokens and no trades, made by the wrapper itself.
+fn is_buffer_manager_transfers(
+    trace: &blockchain::CallFrame,
+    wrapper: Option<eth::Address>,
+) -> bool {
+    Some(trace.from) == wrapper
+        && GPv2Settlement::GPv2Settlement::settleCall::abi_decode(&trace.input.0)
+            .is_ok_and(|call| call.tokens.is_empty() && call.trades.is_empty())
 }
 
 /// The account that called `wrapper` on the path to the settlement call, if
@@ -440,6 +458,13 @@ mod tests {
     }
 
     async fn decode(trace: serde_json::Value) -> Result<Transaction, Error> {
+        decode_wrapped(trace, None).await
+    }
+
+    async fn decode_wrapped(
+        trace: serde_json::Value,
+        wrapper: Option<eth::Address>,
+    ) -> Result<Transaction, Error> {
         let tx = blockchain::Transaction {
             trace_calls: serde_json::from_value(trace).unwrap(),
             ..Default::default()
@@ -450,9 +475,49 @@ mod tests {
             SETTLEMENT,
             eth::Address::repeat_byte(0x44).into(),
             &AllowAll,
-            None,
+            wrapper,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn skips_the_buffer_managers_transfers() {
+        let [solver, wrapper, next] = [0x22, 0x33, 0x66].map(eth::Address::repeat_byte);
+        let transfers = alloy::hex::encode_prefixed(
+            GPv2Settlement::GPv2Settlement::settleCall {
+                tokens: vec![],
+                clearingPrices: vec![],
+                trades: vec![],
+                interactions: Default::default(),
+            }
+            .abi_encode(),
+        );
+        // The wrapper settles through a chained wrapper, then calls `settle`
+        // itself for the transfers, which breadth-first comes first.
+        let trace = serde_json::json!({
+            "from": solver,
+            "to": wrapper,
+            "input": "0x",
+            "calls": [
+                {
+                    "from": wrapper,
+                    "to": next,
+                    "input": "0x",
+                    "calls": [{
+                        "from": next,
+                        "to": SETTLEMENT,
+                        "input": settle_calldata(vec![], 3),
+                    }],
+                },
+                { "from": wrapper, "to": SETTLEMENT, "input": transfers },
+            ],
+        });
+        let transaction = decode_wrapped(trace.clone(), Some(wrapper)).await.unwrap();
+        assert_eq!(transaction.auction_id, 3);
+        assert_eq!(transaction.solver, solver);
+        // Without the wrapper configured, the transfers call is taken for
+        // the settlement.
+        assert!(decode(trace).await.is_err());
     }
 
     #[test]

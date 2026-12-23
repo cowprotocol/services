@@ -141,8 +141,13 @@ impl Ethereum {
             .await?
             .ok_or(Error::TransactionNotFound)?;
 
-        into_domain(receipt, traces, block.header.timestamp)
-            .map_err(Error::IncompleteTransactionData)
+        into_domain(
+            receipt,
+            traces,
+            block.header.timestamp,
+            *self.contracts.settlement().address(),
+        )
+        .map_err(Error::IncompleteTransactionData)
     }
 }
 
@@ -174,7 +179,19 @@ fn into_domain(
     receipt: TransactionReceipt,
     trace: CallFrame,
     timestamp: u64,
+    settlement_contract: eth::Address,
 ) -> anyhow::Result<domain::blockchain::Transaction> {
+    let settlement_events = receipt
+        .inner
+        .logs()
+        .iter()
+        .filter(|log| {
+            log.address() == settlement_contract
+                && log.topic0()
+                    == Some(&<::contracts::GPv2Settlement::GPv2Settlement::Settlement as alloy::sol_types::SolEvent>::SIGNATURE_HASH)
+        })
+        .map(|log| log.log_index.ok_or(anyhow::anyhow!("missing log_index")))
+        .collect::<anyhow::Result<_>>()?;
     Ok(domain::blockchain::Transaction {
         hash: receipt.transaction_hash.into(),
         from: receipt.from,
@@ -186,6 +203,7 @@ fn into_domain(
         gas_price: receipt.effective_gas_price.into(),
         timestamp: u32::try_from(timestamp)?,
         trace_calls: trace,
+        settlement_events,
     })
 }
 

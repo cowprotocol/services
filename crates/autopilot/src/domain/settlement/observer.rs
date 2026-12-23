@@ -94,9 +94,7 @@ impl Observer {
     }
 
     async fn post_process_settlement(&self, settlement: super::SettlementEvent) -> Result<()> {
-        let settlement_data = self
-            .fetch_auction_data_for_transaction(settlement.transaction)
-            .await?;
+        let settlement_data = self.fetch_auction_data_for_transaction(settlement).await?;
         self.persistence
             .save_settlement(settlement, settlement_data.as_ref())
             .await
@@ -108,9 +106,20 @@ impl Observer {
     /// bytes.
     async fn fetch_auction_data_for_transaction(
         &self,
-        tx: eth::TxId,
+        event: super::SettlementEvent,
     ) -> Result<Option<Settlement>> {
+        let tx = event.transaction;
         let transaction = match self.eth.transaction(tx).await {
+            Ok(transaction)
+                if !is_settled_by_event(&transaction, event, self.buffer_manager_wrapper) =>
+            {
+                tracing::debug!(
+                    ?tx,
+                    log_index = event.log_index,
+                    "buffer manager transfers, not a settlement of their own"
+                );
+                return Ok(None);
+            }
             Ok(transaction) => {
                 let separator = self.eth.contracts().settlement_domain_separator();
                 let settlement_contract = *self.eth.contracts().settlement().address();
@@ -175,5 +184,47 @@ impl Observer {
                 }
             }
         }
+    }
+}
+
+/// Whether `event` is the event of `transaction`'s settlement. A settlement
+/// through the `BufferManagerWrapper` that requires transfers makes them with
+/// a second `settle` call after it, which emits a second `Settlement` event.
+/// The wrapper settles first, so only a transaction's first event is its
+/// settlement.
+fn is_settled_by_event(
+    transaction: &crate::domain::blockchain::Transaction,
+    event: super::SettlementEvent,
+    buffer_manager_wrapper: Option<eth::Address>,
+) -> bool {
+    buffer_manager_wrapper.is_none()
+        || transaction
+            .settlement_events
+            .first()
+            .is_none_or(|first| *first == event.log_index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_event_of_a_wrapped_transaction_is_its_settlement() {
+        let transaction = crate::domain::blockchain::Transaction {
+            settlement_events: vec![4, 9],
+            ..Default::default()
+        };
+        let event = |log_index| super::super::SettlementEvent {
+            block: Default::default(),
+            log_index,
+            transaction: Default::default(),
+        };
+        let wrapper = Some(eth::Address::repeat_byte(1));
+        assert!(is_settled_by_event(&transaction, event(4), wrapper));
+        assert!(!is_settled_by_event(&transaction, event(9), wrapper));
+        // Without the wrapper, nothing changes.
+        assert!(is_settled_by_event(&transaction, event(9), None));
+        // A transaction without the logs (in tests) isn't filtered.
+        assert!(is_settled_by_event(&Default::default(), event(9), wrapper));
     }
 }

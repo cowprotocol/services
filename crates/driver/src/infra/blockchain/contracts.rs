@@ -32,27 +32,19 @@ pub struct Contracts {
     web3: Web3,
 }
 
-/// The solver-trampoline `BufferManagerWrapper`.
+/// The signed-transfers `BufferManagerWrapper`.
 #[derive(Debug, Clone)]
 pub struct BufferManager {
     pub address: eth::Address,
     /// The wrapper's EIP-712 domain, for settlement authorizations.
     pub domain: buffer_manager::Eip712Domain,
-    /// The wrapper's `TRAMPOLINE_IMPLEMENTATION`.
-    pub trampoline_implementation: eth::Address,
-    /// Where settlements send the protocol fees.
+    /// Where the autopilot sends the protocol fees. Simulations send them
+    /// there too, so they estimate the gas of the transfers.
     pub fee_recipient: eth::Address,
 }
 
-impl BufferManager {
-    /// The trampoline that holds `solver`'s buffer.
-    pub fn trampoline_of(&self, solver: eth::Address) -> eth::Address {
-        buffer_manager::trampoline_of(self.address, self.trampoline_implementation, solver)
-    }
-}
-
-/// Where to find the `BufferManagerWrapper`, and where settlements send the
-/// protocol fees.
+/// Where to find the `BufferManagerWrapper`, and where the autopilot sends
+/// the protocol fees.
 #[derive(Debug, Clone, Copy)]
 pub struct BufferManagerAddresses {
     pub wrapper: eth::Address,
@@ -137,29 +129,11 @@ impl Contracts {
             web3.provider.clone(),
         );
 
-        let buffer_manager = match addresses.buffer_manager {
-            Some(addresses) => {
-                let call = buffer_manager::abi::TRAMPOLINE_IMPLEMENTATIONCall {};
-                let output = alloy::providers::Provider::call(
-                    &web3.provider,
-                    alloy::rpc::types::TransactionRequest::default()
-                        .to(addresses.wrapper)
-                        .input(alloy::sol_types::SolCall::abi_encode(&call).into()),
-                )
-                .await
-                .expect("buffer manager trampoline implementation");
-                let trampoline_implementation =
-                    <buffer_manager::abi::TRAMPOLINE_IMPLEMENTATIONCall as alloy::sol_types::SolCall>::abi_decode_returns(&output)
-                        .expect("buffer manager trampoline implementation");
-                Some(BufferManager {
-                    address: addresses.wrapper,
-                    domain: buffer_manager::domain(chain.id(), addresses.wrapper),
-                    trampoline_implementation,
-                    fee_recipient: addresses.fee_recipient,
-                })
-            }
-            None => None,
-        };
+        let buffer_manager = addresses.buffer_manager.map(|addresses| BufferManager {
+            address: addresses.wrapper,
+            domain: buffer_manager::domain(chain.id(), addresses.wrapper),
+            fee_recipient: addresses.fee_recipient,
+        });
 
         Ok(Self {
             settlement,

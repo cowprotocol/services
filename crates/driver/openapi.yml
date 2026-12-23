@@ -625,6 +625,21 @@ components:
                   winner.
                 type: string
                 example: "0x..."
+              bufferManagerFees:
+                description: >
+                  Only when settlements go through the `BufferManagerWrapper`:
+                  the protocol fees the settlement leaves in the settlement
+                  contract, one per token. The autopilot signs transfers of
+                  them out of the settlement contract to its fee recipient,
+                  which the wrapper makes after the settlement.
+                type: array
+                items:
+                  type: object
+                  properties:
+                    token:
+                      $ref: "#/components/schemas/Address"
+                    amount:
+                      $ref: "#/components/schemas/TokenAmount"
               clearingPrices:
                 deprecated: true
                 description: >
@@ -666,7 +681,8 @@ components:
           description: >
             The autopilot-signed wrapper data for the `BufferManagerWrapper`,
             `abi.encode(authorization, signature)`. Required when the driver
-            wraps settlements in it (`contracts.buffer-manager-wrapper`).
+            wraps settlements in it (`contracts.buffer-manager`). Its
+            transfers must be the fees the driver reported.
           type: string
           example: "0x..."
     SettleFastPathRequest:

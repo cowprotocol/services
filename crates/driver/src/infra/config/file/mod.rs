@@ -559,12 +559,11 @@ struct ContractsConfig {
     /// mined past its submission deadline.
     deadline_check: Option<eth::Address>,
 
-    /// The solver-trampoline `BufferManagerWrapper`. When set, every
+    /// The signed-transfers `BufferManagerWrapper`. When set, every
     /// settlement is wrapped in it: simulated with a stand-in signature, and
     /// submitted with the authorization the autopilot sends in `/settle`.
-    /// Each settlement then pulls what it needs from its solver's trampoline,
-    /// and sends the protocol fees to `fee-recipient` and what is left back
-    /// to the trampoline.
+    /// The driver reports each solution's protocol fees with its bid, and the
+    /// wrapper sends them out of the settlement contract after it settles.
     buffer_manager: Option<BufferManagerConfig>,
 }
 
@@ -573,7 +572,8 @@ struct ContractsConfig {
 struct BufferManagerConfig {
     /// The wrapper's address.
     wrapper: eth::Address,
-    /// Where settlements send the protocol fees.
+    /// Where the autopilot sends the protocol fees: simulations send them
+    /// there too, so they estimate the gas of the transfers.
     fee_recipient: eth::Address,
 }
 

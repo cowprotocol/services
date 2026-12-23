@@ -55,4 +55,7 @@ pub struct Transaction {
     pub gas_price: eth::EffectiveGasPrice,
     /// Traces of all Calls contained in the transaction.
     pub trace_calls: CallFrame,
+    /// The log indices of the settlement contract's `Settlement` events in
+    /// the transaction, in order.
+    pub settlement_events: Vec<u64>,
 }

@@ -2,7 +2,7 @@
 name = "buffer-manager"
 version = "0.1.0"
 edition = "2024"
-description = "Settlement authorizations and solver trampoline calls for the BufferManagerWrapper"
+description = "Settlement authorizations and fee transfers for the BufferManagerWrapper"
 
 [dependencies]
 alloy-primitives = { workspace = true }

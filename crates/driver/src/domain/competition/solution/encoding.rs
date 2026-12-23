@@ -41,13 +41,14 @@ pub enum Error {
     BufferManagerAuthorizationMismatch,
 }
 
-/// Settling through the solver-trampoline `BufferManagerWrapper`.
+/// Settling through the signed-transfers `BufferManagerWrapper`.
 #[derive(Debug, Clone, Copy)]
 pub struct BufferManagerCall<'a> {
     pub contract: &'a infra::blockchain::contracts::BufferManager,
     /// The wrapper data the autopilot signed for this settlement. `None` to
-    /// simulate: the settlement is then authorized with the stand-in key
-    /// simulations override the wrapper's signer to.
+    /// simulate: the settlement is then authorized, with transfers of its
+    /// protocol fees to the fee recipient, with the stand-in key simulations
+    /// override the wrapper's signer to.
     pub authorization: Option<&'a Bytes>,
 }
 
@@ -77,19 +78,6 @@ pub fn tx(
         Vec::with_capacity(approvals.size_hint().0 + solution.interactions().len());
     let mut post_interactions = solution.post_interactions.clone();
     let mut native_unwrap = eth::TokenAmount(eth::U256::ZERO);
-    // The protocol fee of each trade, in the token the settlement contract
-    // keeps it in.
-    let mut protocol_fees = Vec::with_capacity(solution.trades().len());
-    // Native ETH bought by users is unwrapped from WETH, so the settlement
-    // contract pays it, and keeps the fees on it, in WETH.
-    let weth = eth::TokenAddress::from(*contracts.weth().address());
-    let settled_token = |token: eth::TokenAddress| {
-        if token == eth::ETH_TOKEN && solver_native_token.insert_unwraps {
-            weth
-        } else {
-            token
-        }
-    };
 
     // Encode uniform clearing price vector
     for (token, amount) in solution
@@ -123,11 +111,6 @@ pub fn tx(
                 }
 
                 let custom_prices = trade.custom_prices(&uniform_prices)?;
-                let surplus_token = match trade.order().side {
-                    order::Side::Sell => trade.order().buy.token,
-                    order::Side::Buy => trade.order().sell.token,
-                };
-                protocol_fees.push((settled_token(surplus_token), trade.protocol_fee().0));
                 (
                     Price {
                         sell_token: trade.order().sell.token.into(),
@@ -224,14 +207,6 @@ pub fn tx(
         prices: native_prices.clone(),
     };
 
-    // With the buffer manager, the swaps run in the solver's trampoline and
-    // pay and receive there.
-    let trampoline = buffer_manager.map(|buffer_manager| {
-        buffer_manager
-            .contract
-            .trampoline_of(solution.solver().address())
-    });
-    let swapper = trampoline.unwrap_or(*contracts.settlement().address());
     for interaction in solution.interactions() {
         if matches!(internalization, settlement::Internalization::Enable)
             && interaction.internalize()
@@ -246,47 +221,12 @@ pub fn tx(
                 call_data: interaction.call_data.clone(),
             },
             competition::solution::Interaction::Liquidity(liquidity) => {
-                liquidity_interaction(liquidity, &slippage, &swapper)?
+                liquidity_interaction(liquidity, &slippage, contracts.settlement().address())?
             }
         })
     }
 
-    // Move the solver's swaps (and their approvals) into its trampoline, and
-    // move only the amounts the trades fix between it and the settlement
-    // contract, see `buffer_manager_flows`.
-    if let (Some(buffer_manager), Some(trampoline)) = (buffer_manager, trampoline) {
-        let calls = buffer_manager_flows(
-            &tokens,
-            &clearing_prices,
-            &trades,
-            &protocol_fees,
-            settled_token,
-        )?
-        .calls(trampoline, buffer_manager.contract.fee_recipient)?;
-        let interaction = |call: buffer_manager::Call| domain::Interaction {
-            target: call.target,
-            value: call.value.into(),
-            call_data: call.call_data,
-        };
-        let swaps = std::mem::take(&mut interactions);
-        interactions.extend(calls.to_trampoline.into_iter().map(interaction));
-        if !swaps.is_empty() {
-            interactions.push(interaction(buffer_manager::execute(
-                trampoline,
-                swaps.into_iter().map(|swap| buffer_manager::Call {
-                    target: swap.target,
-                    value: swap.value.0,
-                    call_data: swap.call_data,
-                }),
-            )));
-        }
-        interactions.extend(calls.from_trampoline.into_iter().map(interaction));
-        post_interactions.extend(calls.fees.into_iter().map(interaction));
-    }
-
-    // Encode WETH unwrap. With the buffer manager, the settlement contract
-    // unwraps the WETH it pulled from the trampoline for the native ETH
-    // buyers.
+    // Encode WETH unwrap
     if !native_unwrap.0.is_zero() && solver_native_token.insert_unwraps {
         interactions.push(unwrap(native_unwrap, contracts.weth()));
     }
@@ -319,6 +259,7 @@ pub fn tx(
                 &settle_calldata,
                 solution.solver().address(),
                 auction_id,
+                &buffer_manager_fees(solution, contracts, solver_native_token)?,
             )
         })
         .transpose()?;
@@ -348,61 +289,61 @@ pub fn tx(
     })
 }
 
-/// What a settlement's trades move in and out of the settlement contract,
-/// exactly as the settlement contract executes them, and the protocol fees it
-/// keeps. The clearing prices fix all of it, so these are the only amounts
-/// that cross between the settlement contract and the trampoline: the swaps
-/// run in the trampoline, so whatever they actually return stays there.
-/// Native ETH buyers are paid in WETH that the settlement contract unwraps
-/// (`settled_token`).
-fn buffer_manager_flows(
-    tokens: &[eth::Address],
-    clearing_prices: &[eth::U256],
-    trades: &[Trade],
-    protocol_fees: &[(eth::TokenAddress, eth::U256)],
-    settled_token: impl Fn(eth::TokenAddress) -> eth::TokenAddress,
-) -> Result<buffer_manager::Flows, Error> {
-    let mut flows = buffer_manager::Flows::default();
-    let index = |index: eth::U256| usize::try_from(index).unwrap_or(usize::MAX);
-    for trade in trades {
-        let (sell, buy) = (index(trade.sell_token_index), index(trade.buy_token_index));
-        let (sold, bought) = buffer_manager::TradeExecution {
-            sell_order: trade.flags.side == order::Side::Sell,
-            partially_fillable: trade.flags.partially_fillable,
-            sell_amount: trade.sell_amount,
-            buy_amount: trade.buy_amount,
-            fee_amount: trade.fee_amount,
-            executed_amount: trade.executed_amount,
-            // Indices point into the vectors built alongside the trades.
-            sell_price: clearing_prices[sell],
-            buy_price: clearing_prices[buy],
+/// The protocol fees `solution` leaves in the settlement contract, one per
+/// token, as (token, amount): what the autopilot signs transfers of, out of
+/// it, to the fee recipient. Each trade's fee stays in its surplus token: the
+/// buy token of a sell order, the sell token of a buy order. Native ETH bought
+/// by users is unwrapped from WETH, so the settlement contract pays it, and
+/// keeps the fees on it, in WETH.
+pub fn buffer_manager_fees(
+    solution: &super::Solution,
+    contracts: &infra::blockchain::Contracts,
+    solver_native_token: ManageNativeToken,
+) -> Result<Vec<(eth::Address, eth::U256)>, Error> {
+    let weth = *contracts.weth().address();
+    let fees = solution.trades().iter().filter_map(|trade| match trade {
+        super::Trade::Fulfillment(trade) => {
+            let order = trade.order();
+            let token = match order.side {
+                order::Side::Sell => order.buy.token,
+                order::Side::Buy => order.sell.token,
+            };
+            let token = if token == eth::ETH_TOKEN && solver_native_token.insert_unwraps {
+                weth
+            } else {
+                *token
+            };
+            Some((token, trade.protocol_fee().0))
         }
-        .transfers()?;
-        flows.add_in(tokens[sell], sold)?;
-        flows.add_out(*settled_token(tokens[buy].into()), bought)?;
-    }
-    for (token, fee) in protocol_fees {
-        if !fee.is_zero() {
-            flows.add_protocol_fee(**token, *fee)?;
-        }
-    }
-    Ok(flows)
+        super::Trade::Jit(_) => None,
+    });
+    Ok(buffer_manager::fee_totals(fees)?)
 }
 
 /// The buffer manager wrapper's call for a settlement: with the autopilot's
 /// authorization if there is one, which must be for this settlement's
-/// solution and solver, or else with a stand-in for simulations.
+/// solution and solver and transfer exactly its `fees`, or else with a
+/// stand-in for simulations that transfers them to the fee recipient.
 fn buffer_manager_wrapper(
     buffer_manager: BufferManagerCall<'_>,
     settle_calldata: &[u8],
     solver: eth::Address,
     auction_id: auction::Id,
+    fees: &[(eth::Address, eth::U256)],
 ) -> Result<simulator::encoding::WrapperCall, Error> {
     let solution_hash = buffer_manager::solution_hash(settle_calldata)?;
     let data = match buffer_manager.authorization {
         Some(authorization) => {
             let signed = buffer_manager::decode_wrapper_data(authorization)?;
-            if signed.solutionHash != solution_hash || signed.solver != solver {
+            let transferred: Vec<_> = signed
+                .transfers
+                .iter()
+                .map(|transfer| (transfer.token, transfer.amount))
+                .collect();
+            if signed.solutionHash != solution_hash
+                || signed.solver != solver
+                || transferred != fees
+            {
                 return Err(Error::BufferManagerAuthorizationMismatch);
             }
             authorization.clone()
@@ -416,6 +357,7 @@ fn buffer_manager_wrapper(
                 // the submission deadline.
                 U256::MAX,
                 solution_hash,
+                buffer_manager::fee_transfers(fees, buffer_manager.contract.fee_recipient),
             ),
             &buffer_manager.contract.domain,
         ),
@@ -669,91 +611,14 @@ mod test {
         );
     }
 
-    /// A fill-or-kill trade of `sell_amount` for `buy_amount`, pointing at
-    /// the prices at `sell` and `buy`.
-    fn trade(side: order::Side, sell: u64, buy: u64, sell_amount: u64, buy_amount: u64) -> Trade {
-        Trade {
-            sell_token_index: U256::from(sell),
-            buy_token_index: U256::from(buy),
-            receiver: Address::ZERO,
-            sell_amount: U256::from(sell_amount),
-            buy_amount: U256::from(buy_amount),
-            valid_to: 0,
-            app_data: Default::default(),
-            fee_amount: U256::ZERO,
-            flags: Flags {
-                side,
-                partially_fillable: false,
-                signing_scheme: order::signature::Scheme::PreSign,
-                sell_token_balance: order::SellTokenBalance::Erc20,
-                buy_token_balance: order::BuyTokenBalance::Erc20,
-            },
-            executed_amount: U256::ZERO,
-            signature: Default::default(),
-        }
-    }
-
-    #[test]
-    fn buffer_manager_flows_are_fixed_by_the_trades() {
-        let [a, b, weth, trampoline, recipient] =
-            [0xaa, 0xbb, 0xcc, 0x71, 0xfe].map(Address::repeat_byte);
-        // Custom prices, as the driver encodes them: a sell of 1000 A for 455
-        // B, and a buy of 10 ETH for 20 A.
-        let tokens = [a, b, a, *eth::ETH_TOKEN];
-        let prices = [455, 1000, 10, 20].map(U256::from);
-        let trades = [
-            trade(order::Side::Sell, 0, 1, 1000, 400),
-            trade(order::Side::Buy, 2, 3, 30, 10),
-        ];
-        // 3 B of fee on the sell order.
-        let fees = [(b.into(), U256::from(3))];
-        let settled_token = |token: eth::TokenAddress| {
-            if token == eth::ETH_TOKEN {
-                weth.into()
-            } else {
-                token
-            }
-        };
-
-        let calls = buffer_manager_flows(&tokens, &prices, &trades, &fees, settled_token)
-            .unwrap()
-            .calls(trampoline, recipient)
-            .unwrap();
-
-        let pay = |token, amount: u64| buffer_manager::Call {
-            target: trampoline,
-            value: U256::ZERO,
-            call_data: alloy::sol_types::SolCall::abi_encode(&buffer_manager::abi::payCall {
-                token,
-                amount: U256::from(amount),
-            })
-            .into(),
-        };
-        let transfer = |token, to, amount: u64| buffer_manager::Call {
-            target: token,
-            value: U256::ZERO,
-            call_data: alloy::sol_types::SolCall::abi_encode(&buffer_manager::abi::transferCall {
-                to,
-                amount: U256::from(amount),
-            })
-            .into(),
-        };
-        // All 1020 A the users sell go to the trampoline, to swap there.
-        assert_eq!(calls.to_trampoline, [transfer(a, trampoline, 1020)]);
-        // The users' 455 B and the 3 B fee, and the WETH the settlement
-        // contract unwraps for the ETH buyer, come from the trampoline.
-        assert_eq!(calls.from_trampoline, [pay(b, 458), pay(weth, 10)]);
-        assert_eq!(calls.fees, [transfer(b, recipient, 3)]);
-    }
-
     #[test]
     fn buffer_manager_wrapper_checks_the_autopilot_authorization() {
         let solver = Address::repeat_byte(0x50);
+        let recipient = Address::repeat_byte(0xfe);
         let contract = infra::blockchain::contracts::BufferManager {
             address: Address::repeat_byte(0x99),
             domain: buffer_manager::domain(1, Address::repeat_byte(0x99)),
-            trampoline_implementation: Address::repeat_byte(0x98),
-            fee_recipient: Address::repeat_byte(0xfe),
+            fee_recipient: recipient,
         };
         let mut settle = alloy::sol_types::SolCall::abi_encode(&buffer_manager::abi::settleCall {
             tokens: vec![Address::repeat_byte(1)],
@@ -763,6 +628,7 @@ mod test {
         });
         settle.extend(7i64.to_be_bytes());
         let hash = buffer_manager::solution_hash(&settle).unwrap();
+        let fees = [(Address::repeat_byte(1), U256::from(3))];
         let wrapper = |authorization: Option<&Bytes>| {
             buffer_manager_wrapper(
                 BufferManagerCall {
@@ -772,30 +638,47 @@ mod test {
                 &settle,
                 solver,
                 auction::Id(7),
+                &fees,
             )
         };
 
-        // Simulations sign a stand-in for this solution and solver.
+        // Simulations sign a stand-in for this solution and solver, that
+        // sends the fees to the fee recipient.
         let simulated = wrapper(None).unwrap();
         assert_eq!(simulated.address, contract.address);
         assert_eq!(
             buffer_manager::decode_wrapper_data(&simulated.data).unwrap(),
-            buffer_manager::authorization(solver, 7, U256::MAX, hash)
+            buffer_manager::authorization(
+                solver,
+                7,
+                U256::MAX,
+                hash,
+                buffer_manager::fee_transfers(&fees, recipient)
+            )
         );
 
         // The autopilot's authorization goes through as it is, if it is for
-        // this solution and solver.
-        let signed = |solver, hash| {
+        // this solution and solver and transfers exactly its fees, to any
+        // receiver the autopilot picked.
+        let signed = |solver, hash, fees: &[(Address, U256)]| {
             buffer_manager::simulation_wrapper_data(
-                &buffer_manager::authorization(solver, 7, U256::from(100), hash),
+                &buffer_manager::authorization(
+                    solver,
+                    7,
+                    U256::from(100),
+                    hash,
+                    buffer_manager::fee_transfers(fees, Address::repeat_byte(0xfd)),
+                ),
                 &contract.domain,
             )
         };
-        let authorization = signed(solver, hash);
+        let authorization = signed(solver, hash, &fees);
         assert_eq!(wrapper(Some(&authorization)).unwrap().data, authorization);
         for other in [
-            signed(Address::repeat_byte(0x51), hash),
-            signed(solver, alloy::primitives::B256::ZERO),
+            signed(Address::repeat_byte(0x51), hash, &fees),
+            signed(solver, alloy::primitives::B256::ZERO, &fees),
+            signed(solver, hash, &[]),
+            signed(solver, hash, &[(Address::repeat_byte(1), U256::from(2))]),
         ] {
             assert!(matches!(
                 wrapper(Some(&other)),

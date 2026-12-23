@@ -514,6 +514,7 @@ impl Competition {
                     prices: settlement.prices(),
                     gas: Some(settlement.gas.estimate),
                     buffer_manager_solution: settlement.buffer_manager_solution().cloned(),
+                    buffer_manager_fees: settlement.buffer_manager_fees().map(<[_]>::to_vec),
                 };
                 (solved, settlement)
             })
@@ -1188,6 +1189,10 @@ pub struct Solved {
     /// The solution the autopilot signs for the `BufferManagerWrapper`, if
     /// settlements go through it.
     pub buffer_manager_solution: Option<Bytes>,
+    /// The protocol fees the settlement leaves in the settlement contract,
+    /// one per token, which the autopilot signs transfers of, if settlements
+    /// go through the `BufferManagerWrapper`.
+    pub buffer_manager_fees: Option<Vec<(eth::Address, eth::U256)>>,
 }
 
 #[derive(Debug)]

@@ -61,6 +61,10 @@ pub struct Settlement {
     /// only.
     #[debug(ignore)]
     buffer_manager_solution: Option<alloy::primitives::Bytes>,
+    /// With the `BufferManagerWrapper`, the protocol fees the settlement
+    /// leaves in the settlement contract, one per token, sent with the bid:
+    /// the autopilot signs transfers of them to its fee recipient.
+    buffer_manager_fees: Option<Vec<(eth::Address, eth::U256)>>,
     /// On-chain approvals needed when encoding with
     /// [`Internalization::Enable`]. Fetched once in [`Settlement::new`] so
     /// [`Settlement::encode`] can stay synchronous and off the RPC path.
@@ -136,13 +140,21 @@ impl Settlement {
                 }),
         )?;
 
-        let buffer_manager_solution = match eth.contracts().buffer_manager() {
-            Some(_) => Some(
-                buffer_manager::settle_data(&reference_tx.input)
-                    .and_then(|settle| buffer_manager::solution_data(&settle))
-                    .map_err(encoding::Error::from)?,
+        let (buffer_manager_solution, buffer_manager_fees) = match eth.contracts().buffer_manager()
+        {
+            Some(_) => (
+                Some(
+                    buffer_manager::settle_data(&reference_tx.input)
+                        .and_then(|settle| buffer_manager::solution_data(&settle))
+                        .map_err(encoding::Error::from)?,
+                ),
+                Some(encoding::buffer_manager_fees(
+                    &solution,
+                    eth.contracts(),
+                    solution.solver().solver_native_token(),
+                )?),
             ),
-            None => None,
+            None => (None, None),
         };
 
         // <address payable>.transfer(ETH) is allowed to use at most 2300 gas
@@ -224,6 +236,7 @@ impl Settlement {
             solution,
             native_prices,
             buffer_manager_solution,
+            buffer_manager_fees,
             approvals_internalized,
             approvals_uninternalized,
         })
@@ -233,6 +246,12 @@ impl Settlement {
     /// settlements go through it.
     pub fn buffer_manager_solution(&self) -> Option<&alloy::primitives::Bytes> {
         self.buffer_manager_solution.as_ref()
+    }
+
+    /// The protocol fees the settlement leaves in the settlement contract,
+    /// one per token, if settlements go through the `BufferManagerWrapper`.
+    pub fn buffer_manager_fees(&self) -> Option<&[(eth::Address, eth::U256)]> {
+        self.buffer_manager_fees.as_deref()
     }
 
     /// Encode the settlement into a submission-ready [`EncodedSettlement`].

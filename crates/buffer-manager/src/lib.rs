@@ -1,19 +1,18 @@
-//! The backend side of the solver-trampoline `BufferManagerWrapper`.
+//! The backend side of the signed-transfers `BufferManagerWrapper`.
 //!
-//! Every settlement goes through the wrapper, which only checks an
+//! Every settlement goes through the wrapper, which checks an
 //! autopilot-signed [`abi::SettlementAuthorization`]: the solver, the auction,
-//! a deadline, and the hash of the solution (the `settle` call's tokens,
-//! clearing prices and trades, everything but the interactions, see
-//! [`solution_hash`]).
+//! a deadline, the hash of the solution (the `settle` call's tokens, clearing
+//! prices and trades, everything but the interactions, see
+//! [`solution_hash`]), and the transfers out of the settlement contract the
+//! wrapper must make after the settlement.
 //!
-//! The wrapper doesn't look at balances. Whatever the settlement contract
-//! holds is open to any authorized settlement, so each solver keeps its buffer
-//! in its own `SolverTrampoline` ([`trampoline_of`]). A settlement runs its
-//! swaps there ([`execute`]), with the trampoline's funds and their output
-//! sent there, and only moves the amounts its trades fix between the
-//! settlement contract and the trampoline ([`Flows::calls`]): what users sell
-//! in, what they buy and the protocol fees out. Whatever the swaps return
-//! beyond that stays the solver's.
+//! The transfers send the settlement's protocol fees to CoW's fee recipient,
+//! so fees leave the settlement contract as they are earned. The solver picks
+//! the tokens it leaves its fees in, so the driver reports them with its bid
+//! ([`fee_totals`]), and the autopilot signs them as transfers
+//! ([`fee_transfers`]). The swaps run in the settlement contract as they do
+//! without the wrapper.
 //!
 //! The autopilot signs authorizations with [`sign`]. The driver simulates
 //! with [`simulation_wrapper_data`], signed by [`simulation_signer`], with the
@@ -28,15 +27,26 @@ use {
     std::collections::BTreeMap,
 };
 
-/// The wrapper's types, and the calls a settlement makes to move funds.
+/// The wrapper's types, and the calls it is reached through.
 pub mod abi {
     alloy_sol_types::sol! {
+        /// A transfer out of the settlement contract: `amount` of `token`
+        /// (or native ETH, [`NATIVE_TOKEN`](super::NATIVE_TOKEN)) to
+        /// `receiver`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Transfer {
+            address token;
+            address receiver;
+            uint256 amount;
+        }
+
         #[derive(Debug, PartialEq, Eq)]
         struct SettlementAuthorization {
             address solver;
             uint256 auctionId;
             uint256 deadline;
             bytes32 solutionHash;
+            Transfer[] transfers;
         }
 
         #[derive(Debug, PartialEq, Eq)]
@@ -71,35 +81,10 @@ pub mod abi {
 
         /// The wrapper's entry point.
         function wrappedSettle(bytes settleData, bytes chainedWrapperData) returns (bytes4);
-
-        /// The implementation every trampoline the wrapper deploys is a
-        /// clone of.
-        function TRAMPOLINE_IMPLEMENTATION() returns (address);
-
-        /// `SolverTrampoline.pay`: sends `amount` of `token` from the
-        /// trampoline to the settlement contract, during its solver's
-        /// settlement only.
-        function pay(address token, uint256 amount);
-
-        /// ERC-20 `transfer`.
-        function transfer(address to, uint256 amount) returns (bool);
-
-        /// A call `SolverTrampoline.execute` makes.
-        #[derive(Debug, PartialEq, Eq)]
-        struct TrampolineCall {
-            address target;
-            uint256 value;
-            bytes callData;
-        }
-
-        /// `SolverTrampoline.execute`: makes `calls` from the trampoline,
-        /// callable by the settlement contract during its solver's
-        /// settlement only.
-        function execute(TrampolineCall[] calls) payable returns (bytes[] results);
     }
 }
 
-/// The address GPv2 and the trampoline use for native ETH.
+/// The address the wrapper uses for native ETH.
 pub const NATIVE_TOKEN: Address =
     alloy_primitives::address!("EeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
 
@@ -190,19 +175,49 @@ pub fn settle_data(input: &[u8]) -> Result<Bytes, Error> {
 }
 
 /// The authorization for `solver` to settle the solution with
-/// `solution_hash` in auction `auction_id`, up to block `deadline`.
+/// `solution_hash` in auction `auction_id`, up to block `deadline`, and then
+/// make `transfers` out of the settlement contract.
 pub fn authorization(
     solver: Address,
     auction_id: u64,
     deadline: U256,
     solution_hash: B256,
+    transfers: Vec<abi::Transfer>,
 ) -> abi::SettlementAuthorization {
     abi::SettlementAuthorization {
         solver,
         auctionId: U256::from(auction_id),
         deadline,
         solutionHash: solution_hash,
+        transfers,
     }
+}
+
+/// The protocol fees a settlement leaves in the settlement contract, as
+/// (token, amount): one per token, in token order, without zero amounts.
+pub fn fee_totals(
+    fees: impl IntoIterator<Item = (Address, U256)>,
+) -> Result<Vec<(Address, U256)>, Error> {
+    let mut totals = BTreeMap::<Address, U256>::new();
+    for (token, amount) in fees {
+        let total = totals.entry(token).or_default();
+        *total = total.checked_add(amount).ok_or(Error::Overflow)?;
+    }
+    Ok(totals
+        .into_iter()
+        .filter(|(_, amount)| !amount.is_zero())
+        .collect())
+}
+
+/// The transfers that send `fees` (from [`fee_totals`]) to `receiver`.
+pub fn fee_transfers(fees: &[(Address, U256)], receiver: Address) -> Vec<abi::Transfer> {
+    fees.iter()
+        .map(|(token, amount)| abi::Transfer {
+            token: *token,
+            receiver,
+            amount: *amount,
+        })
+        .collect()
 }
 
 /// Signs `authorization` with `signer` and encodes it as the wrapper's data:
@@ -259,24 +274,6 @@ fn wrapper_data(authorization: &abi::SettlementAuthorization, signature: &Signat
         .into()
 }
 
-/// The address of `solver`'s trampoline, deployed or not: the wrapper's
-/// `trampolineOf`. Trampolines are OpenZeppelin `Clones` of `implementation`
-/// (the wrapper's `TRAMPOLINE_IMPLEMENTATION`) with the solver as immutable
-/// argument, deployed by the wrapper with `CREATE2` and a zero salt.
-pub fn trampoline_of(wrapper: Address, implementation: Address, solver: Address) -> Address {
-    // `Clones._cloneCodeWithImmutableArgs`, with 20 bytes of arguments.
-    let mut code = Vec::with_capacity(100);
-    code.push(0x61);
-    code.extend_from_slice(&(20u16 + 0x2d).to_be_bytes());
-    code.extend_from_slice(&alloy_primitives::hex!(
-        "3d81600a3d39f3363d3d373d3d3d363d73"
-    ));
-    code.extend_from_slice(implementation.as_slice());
-    code.extend_from_slice(&alloy_primitives::hex!("5af43d82803e903d91602b57fd5bf3"));
-    code.extend_from_slice(solver.as_slice());
-    wrapper.create2(B256::ZERO, keccak256(&code))
-}
-
 /// A trade as the settlement contract executes it.
 #[derive(Debug, Clone, Copy)]
 pub struct TradeExecution {
@@ -323,140 +320,6 @@ impl TradeExecution {
     }
 }
 
-/// The funds a settlement moves in and out of the settlement contract, per
-/// token, and the protocol fees it owes.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Flows(BTreeMap<Address, Flow>);
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct Flow {
-    into_settlement: U256,
-    out_of_settlement: U256,
-    protocol_fee: U256,
-}
-
-/// A call the settlement contract makes, as an interaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Call {
-    pub target: Address,
-    pub value: U256,
-    pub call_data: Bytes,
-}
-
-/// The calls that move a settlement's fixed amounts between the settlement
-/// contract and the solver's trampoline, and pay the protocol fees.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct BufferCalls {
-    /// Send what users sell beyond what the settlement pays out in the same
-    /// token to the trampoline. Run before the swaps (`execute`).
-    pub to_trampoline: Vec<Call>,
-    /// Pull what users buy beyond what they sell in the same token, fees
-    /// included, from the trampoline. Run after the swaps.
-    pub from_trampoline: Vec<Call>,
-    /// Pay the protocol fees. Run after the users are paid.
-    pub fees: Vec<Call>,
-}
-
-impl Flows {
-    /// `amount` of `token` comes into the settlement contract.
-    pub fn add_in(&mut self, token: Address, amount: U256) -> Result<(), Error> {
-        let flow = self.0.entry(token).or_default();
-        flow.into_settlement = checked_add(flow.into_settlement, amount)?;
-        Ok(())
-    }
-
-    /// `amount` of `token` leaves the settlement contract.
-    pub fn add_out(&mut self, token: Address, amount: U256) -> Result<(), Error> {
-        let flow = self.0.entry(token).or_default();
-        flow.out_of_settlement = checked_add(flow.out_of_settlement, amount)?;
-        Ok(())
-    }
-
-    /// The settlement owes `amount` of `token` as protocol fee.
-    pub fn add_protocol_fee(&mut self, token: Address, amount: U256) -> Result<(), Error> {
-        let flow = self.0.entry(token).or_default();
-        flow.protocol_fee = checked_add(flow.protocol_fee, amount)?;
-        Ok(())
-    }
-
-    /// The calls that settle these flows with `trampoline`'s funds and send
-    /// the protocol fees to `fee_recipient`, in token order. For each token
-    /// the settlement contract must end up with what leaves it plus the fee:
-    /// whatever comes in beyond that goes to the trampoline, whatever it is
-    /// short of comes from the trampoline.
-    pub fn calls(&self, trampoline: Address, fee_recipient: Address) -> Result<BufferCalls, Error> {
-        let mut calls = BufferCalls::default();
-        for (token, flow) in &self.0 {
-            let needed = checked_add(flow.out_of_settlement, flow.protocol_fee)?;
-            if flow.into_settlement > needed {
-                calls
-                    .to_trampoline
-                    .push(send(*token, trampoline, flow.into_settlement - needed));
-            }
-            if needed > flow.into_settlement {
-                calls.from_trampoline.push(Call {
-                    target: trampoline,
-                    value: U256::ZERO,
-                    call_data: abi::payCall {
-                        token: *token,
-                        amount: needed - flow.into_settlement,
-                    }
-                    .abi_encode()
-                    .into(),
-                });
-            }
-            if !flow.protocol_fee.is_zero() {
-                calls
-                    .fees
-                    .push(send(*token, fee_recipient, flow.protocol_fee));
-            }
-        }
-        Ok(calls)
-    }
-}
-
-/// The call that has `trampoline` make `calls`, such as a settlement's swaps
-/// and the approvals they need.
-pub fn execute(trampoline: Address, calls: impl IntoIterator<Item = Call>) -> Call {
-    Call {
-        target: trampoline,
-        value: U256::ZERO,
-        call_data: abi::executeCall {
-            calls: calls
-                .into_iter()
-                .map(|call| abi::TrampolineCall {
-                    target: call.target,
-                    value: call.value,
-                    callData: call.call_data,
-                })
-                .collect(),
-        }
-        .abi_encode()
-        .into(),
-    }
-}
-
-fn checked_add(a: U256, b: U256) -> Result<U256, Error> {
-    a.checked_add(b).ok_or(Error::Overflow)
-}
-
-/// A call that sends `amount` of `token` from the settlement contract to `to`.
-fn send(token: Address, to: Address, amount: U256) -> Call {
-    if token == NATIVE_TOKEN {
-        Call {
-            target: to,
-            value: amount,
-            call_data: Bytes::new(),
-        }
-    } else {
-        Call {
-            target: token,
-            value: U256::ZERO,
-            call_data: abi::transferCall { to, amount }.abi_encode().into(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use {
@@ -464,10 +327,10 @@ mod tests {
         alloy_primitives::{address, b256, hex},
     };
 
-    // From a forge script against the wrapper in the solver-trampoline branch
-    // of the buffer-manager-bundle repository, on chain 1.
-    const WRAPPER: Address = address!("5aAdFB43eF8dAF45DD80F4676345b7676f1D70e3");
-    const IMPLEMENTATION: Address = address!("d9003177dC465aAA89e20678675dca7FA5f5CAD5");
+    // From a forge test against the wrapper in the signed-transfers branch of
+    // the buffer-manager-bundle repository, on chain 1.
+    const WRAPPER: Address = address!("5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f");
+    const FEE_RECIPIENT: Address = address!("0000000000000000000000000000000000000fee");
     const SOLVER: Address = address!("000000000000000000000000000000000000abcd");
     /// `abi.encodeCall(settle, ...)` of one trade and one interaction.
     const SETTLE_DATA: &str = "13d79a0b000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000e0000000000000000000000000000000000000000000000000000000000000014000000000000000000000000000000000000000000000000000000000000003200000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000111100000000000000000000000000000000000000000000000000000000000022220000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000000000000000000070000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000333300000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000019000000000000000000000000000000000000000000000000000000000ffffffff00000000000000000000000000000000000000000000000000000000000000aa0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000016000000000000000000000000000000000000000000000000000000000000000140000000000000000000000000000000000004444000000000000000000000000000000000000000000000000000000000000000000000000000000000000006000000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000160000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000555500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000000000000000000000000000000000000000000000000000000401020304000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
@@ -482,7 +345,8 @@ mod tests {
     fn type_hash_matches_the_wrapper() {
         // `SETTLEMENT_AUTHORIZATION_TYPE_HASH` in BufferManagerWrapper.sol.
         let wrapper_type = "SettlementAuthorization(address solver,uint256 auctionId,uint256 \
-                            deadline,bytes32 solutionHash)";
+                            deadline,bytes32 solutionHash,Transfer[] transfers)Transfer(address \
+                            token,address receiver,uint256 amount)";
         assert_eq!(
             abi::SettlementAuthorization::eip712_encode_type(),
             wrapper_type
@@ -545,26 +409,68 @@ mod tests {
         assert_eq!(super::settle_data(&[0; 4]), Err(Error::NotASettlement));
     }
 
+    fn fees() -> Vec<(Address, U256)> {
+        vec![
+            (
+                address!("0000000000000000000000000000000000001111"),
+                U256::from(1000),
+            ),
+            (
+                address!("0000000000000000000000000000000000002222"),
+                U256::from(2000),
+            ),
+        ]
+    }
+
     #[test]
     fn digest_matches_the_wrapper() {
-        let authorization = authorization(SOLVER, 7, U256::from(100), SOLUTION_HASH);
+        let domain = domain(1, WRAPPER);
+        let digest = |transfers| {
+            authorization(SOLVER, 7, U256::from(100), SOLUTION_HASH, transfers)
+                .eip712_signing_hash(&domain)
+        };
         assert_eq!(
-            authorization.eip712_signing_hash(&domain(1, WRAPPER)),
-            b256!("cb69ad7903e3af08fcf44fd6e08b9d32f46d6d0757c161dee83222fdead65b9a")
+            digest(fee_transfers(&fees(), FEE_RECIPIENT)),
+            b256!("99f07712e8c1b4e1fe60ffe3c5732f1c1f592a9b980600e8050060c2401fd2db")
+        );
+        assert_eq!(
+            digest(vec![]),
+            b256!("d243fd3ab140a4763811ce54d57ade2e0fa78da61e0214c7c4c0e3e2a6881a75")
         );
     }
 
     #[test]
-    fn trampoline_address_matches_the_wrapper() {
+    fn fees_are_totalled_per_token() {
+        let [a, b, c] = [0xa1, 0xb2, 0xc3].map(Address::repeat_byte);
+        let u = U256::from;
         assert_eq!(
-            trampoline_of(WRAPPER, IMPLEMENTATION, SOLVER),
-            address!("47Dd53cd37C3AbC24681D9D75C0BE641D402064A")
+            fee_totals([(b, u(3)), (a, u(5)), (b, u(4)), (c, u(0))]),
+            Ok(vec![(a, u(5)), (b, u(7))])
+        );
+        assert_eq!(fee_totals([]), Ok(vec![]));
+        assert_eq!(
+            fee_totals([(a, U256::MAX), (a, u(1))]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            fee_transfers(&[(a, u(5))], FEE_RECIPIENT),
+            [abi::Transfer {
+                token: a,
+                receiver: FEE_RECIPIENT,
+                amount: u(5),
+            }]
         );
     }
 
     #[tokio::test]
     async fn wrapper_data_decodes_and_recovers_the_signer() {
-        let authorization = authorization(SOLVER, 7, U256::from(100), SOLUTION_HASH);
+        let authorization = authorization(
+            SOLVER,
+            7,
+            U256::from(100),
+            SOLUTION_HASH,
+            fee_transfers(&fees(), FEE_RECIPIENT),
+        );
         let domain = domain(1, WRAPPER);
         let signer = PrivateKeySigner::random();
         let data = sign(&authorization, &domain, &signer).await.unwrap();
@@ -585,7 +491,7 @@ mod tests {
 
     #[test]
     fn simulation_data_is_signed_by_the_simulation_signer() {
-        let authorization = authorization(Address::ZERO, 0, U256::MAX, B256::ZERO);
+        let authorization = authorization(Address::ZERO, 0, U256::MAX, B256::ZERO, vec![]);
         let domain = domain(1, WRAPPER);
         let data = simulation_wrapper_data(&authorization, &domain);
         let (_, signature) =
@@ -627,108 +533,5 @@ mod tests {
             ..execution(true, false)
         };
         assert_eq!(free.transfers(), Err(Error::DivisionByZero));
-    }
-
-    #[test]
-    fn flows_move_only_the_fixed_amounts() {
-        let [a, b, c, trampoline, recipient] =
-            [0xa1, 0xb2, 0xc3, 0x71, 0xfe].map(Address::repeat_byte);
-        let u = U256::from;
-        let mut flows = Flows::default();
-        // A: users sell 100, buy 60, 10 fee: 30 to the trampoline.
-        flows.add_in(a, u(100)).unwrap();
-        flows.add_out(a, u(60)).unwrap();
-        flows.add_protocol_fee(a, u(10)).unwrap();
-        // B: users buy 50, sell 20: 30 from the trampoline.
-        flows.add_out(b, u(50)).unwrap();
-        flows.add_in(b, u(20)).unwrap();
-        // ETH: a fee and nothing in: the fee comes from the trampoline.
-        flows.add_protocol_fee(NATIVE_TOKEN, u(5)).unwrap();
-        // C: balanced, a CoW between users: no calls.
-        flows.add_in(c, u(7)).unwrap();
-        flows.add_out(c, u(7)).unwrap();
-
-        let calls = flows.calls(trampoline, recipient).unwrap();
-        let pay = |token, amount: u64| Call {
-            target: trampoline,
-            value: U256::ZERO,
-            call_data: abi::payCall {
-                token,
-                amount: u(amount),
-            }
-            .abi_encode()
-            .into(),
-        };
-        let transfer = |token, to, amount: u64| Call {
-            target: token,
-            value: U256::ZERO,
-            call_data: abi::transferCall {
-                to,
-                amount: u(amount),
-            }
-            .abi_encode()
-            .into(),
-        };
-        assert_eq!(calls.to_trampoline, [transfer(a, trampoline, 30)]);
-        assert_eq!(calls.from_trampoline, [pay(b, 30), pay(NATIVE_TOKEN, 5)]);
-        assert_eq!(
-            calls.fees,
-            [
-                transfer(a, recipient, 10),
-                Call {
-                    target: recipient,
-                    value: u(5),
-                    call_data: Bytes::new(),
-                },
-            ]
-        );
-        assert_eq!(
-            calls.from_trampoline[0].call_data[..4],
-            keccak256("pay(address,uint256)")[..4]
-        );
-    }
-
-    #[test]
-    fn execute_encodes_the_trampolines_calls() {
-        let trampoline = Address::repeat_byte(0x71);
-        let swap = Call {
-            target: Address::repeat_byte(0x99),
-            value: U256::from(3),
-            call_data: Bytes::from_static(&[1, 2]),
-        };
-        let call = execute(trampoline, [swap.clone()]);
-        assert_eq!(call.target, trampoline);
-        assert_eq!(call.value, U256::ZERO);
-        assert_eq!(
-            call.call_data[..4],
-            keccak256("execute((address,uint256,bytes)[])")[..4]
-        );
-        let decoded = abi::executeCall::abi_decode(&call.call_data).unwrap();
-        assert_eq!(
-            decoded.calls,
-            [abi::TrampolineCall {
-                target: swap.target,
-                value: swap.value,
-                callData: swap.call_data,
-            }]
-        );
-    }
-
-    #[test]
-    fn flows_reject_overflow() {
-        let mut flows = Flows::default();
-        flows.add_in(Address::ZERO, U256::MAX).unwrap();
-        assert_eq!(
-            flows.add_in(Address::ZERO, U256::from(1)),
-            Err(Error::Overflow)
-        );
-        flows.add_out(Address::ZERO, U256::MAX).unwrap();
-        flows
-            .add_protocol_fee(Address::ZERO, U256::from(1))
-            .unwrap();
-        assert_eq!(
-            flows.calls(Address::ZERO, Address::ZERO),
-            Err(Error::Overflow)
-        );
     }
 }

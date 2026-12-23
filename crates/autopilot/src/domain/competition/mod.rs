@@ -21,9 +21,20 @@ pub struct Solution {
     id: SolutionId,
     solver: Address,
     orders: HashMap<domain::OrderUid, TradedOrder>,
-    /// With the `BufferManagerWrapper`, the settlement's tokens, clearing
-    /// prices and trades, as the driver encodes them.
-    buffer_manager_solution: Option<alloy::primitives::Bytes>,
+    /// With the `BufferManagerWrapper`, what the driver sent to sign.
+    buffer_manager: Option<BufferManagerBid>,
+}
+
+/// What a driver sends with its bid for the autopilot to sign, when
+/// settlements go through the `BufferManagerWrapper`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BufferManagerBid {
+    /// The settlement's tokens, clearing prices and trades, as the driver
+    /// encodes them: `abi.encode(tokens, clearingPrices, trades)`.
+    pub solution: alloy::primitives::Bytes,
+    /// The protocol fees the settlement leaves in the settlement contract, as
+    /// (token, amount), which the autopilot signs transfers of.
+    pub fees: Vec<(Address, alloy::primitives::U256)>,
 }
 
 impl Solution {
@@ -31,13 +42,13 @@ impl Solution {
         id: SolutionId,
         solver: Address,
         orders: HashMap<domain::OrderUid, TradedOrder>,
-        buffer_manager_solution: Option<alloy::primitives::Bytes>,
+        buffer_manager: Option<BufferManagerBid>,
     ) -> Self {
         Self {
             id,
             solver,
             orders,
-            buffer_manager_solution,
+            buffer_manager,
         }
     }
 }
@@ -59,10 +70,9 @@ impl Solution {
         &self.orders
     }
 
-    /// The solution to sign for the `BufferManagerWrapper`, as the driver
-    /// sent it: `abi.encode(tokens, clearingPrices, trades)`.
-    pub fn buffer_manager_solution(&self) -> Option<&alloy::primitives::Bytes> {
-        self.buffer_manager_solution.as_ref()
+    /// What the driver sent to sign for the `BufferManagerWrapper`.
+    pub fn buffer_manager(&self) -> Option<&BufferManagerBid> {
+        self.buffer_manager.as_ref()
     }
 }
 
