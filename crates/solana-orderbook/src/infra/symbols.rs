@@ -15,8 +15,12 @@ use {
 };
 
 /// The Metaplex token metadata program, which keeps the metadata of most SPL
-/// Token mints.
+/// Token mints: <https://www.metaplex.com/docs/smart-contracts/token-metadata>
 const METAPLEX: Pubkey = Pubkey::from_str_const("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
+
+/// The most characters kept of a symbol. Metaplex allows 10 bytes, but the
+/// Token-2022 metadata extension sets no limit.
+const MAX_SYMBOL_CHARS: usize = 32;
 
 /// How long a mint's symbol is kept. Symbols almost never change.
 const SYMBOL_TTL: Duration = Duration::from_hours(24);
@@ -88,7 +92,8 @@ impl Symbols {
 }
 
 /// The symbol of `mint` in the read `accounts`: the Token-2022 metadata
-/// extension of the mint, else its Metaplex metadata.
+/// extension of the mint, else its Metaplex metadata. A longer symbol is cut to
+/// [`MAX_SYMBOL_CHARS`].
 fn symbol(mint: &Pubkey, accounts: &HashMap<Pubkey, Account>) -> Option<String> {
     let extension = accounts.get(mint).and_then(|account| {
         let state = StateWithExtensions::<Mint>::unpack(&account.data).ok()?;
@@ -103,7 +108,10 @@ fn symbol(mint: &Pubkey, accounts: &HashMap<Pubkey, Account>) -> Option<String> 
     };
     extension
         .or_else(on_missing_extension)
-        .map(|symbol| symbol.trim_matches(char::from(0)).trim().to_owned())
+        .map(|symbol| {
+            let symbol = symbol.trim_matches(char::from(0)).trim();
+            symbol.chars().take(MAX_SYMBOL_CHARS).collect::<String>()
+        })
         .filter(|symbol| !symbol.is_empty())
 }
 
@@ -154,5 +162,23 @@ mod tests {
             },
         )]);
         assert_eq!(symbol(&mint, &accounts).as_deref(), Some("USDC"));
+    }
+
+    #[test]
+    fn cuts_a_long_symbol_at_a_character() {
+        let mint = Pubkey::new_unique();
+        let mut data = vec![4];
+        data.extend_from_slice(&[0; 64]);
+        data.extend(borsh("name"));
+        data.extend(borsh(&"é".repeat(MAX_SYMBOL_CHARS + 8)));
+        let accounts = HashMap::from([(
+            metaplex_address(&mint),
+            Account {
+                owner: METAPLEX,
+                data,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(symbol(&mint, &accounts), Some("é".repeat(MAX_SYMBOL_CHARS)));
     }
 }
