@@ -5,6 +5,7 @@ use {
     alloy_provider::{DynProvider, Provider, ext::DebugApi},
     alloy_rpc_types::{
         AccessListResult,
+        BlockOverrides,
         TransactionRequest,
         state::{AccountOverride, StateOverride},
         trace::geth::{CallConfig, GethDebugTracingCallOptions, GethDebugTracingOptions},
@@ -152,6 +153,9 @@ pub enum Block {
     /// Use the current head block from the block stream, pinning the
     /// simulation to a concrete number at build time.
     Latest,
+    /// Read state at head but execute in the block described by the pAMM
+    /// stream when a usable snapshot is available.
+    Quote,
     Number(u64),
 }
 
@@ -472,7 +476,9 @@ pub struct EthCallInputs {
     /// [`SimulationBuilder::with_access_lists`].
     pub access_list: eth_domain_types::AccessList,
     pub simulator: SettlementSimulator,
+    /// State block, independent of any overrides to the EVM block context.
     pub block: u64,
+    pub block_overrides: Option<BlockOverrides>,
     pub failed_state_overrides: Vec<AccountOverrideRequest>,
 }
 
@@ -538,6 +544,7 @@ impl EthCallInputs {
             .clone()
             .call(self.as_transaction_request())
             .overrides(self.state_overrides.clone())
+            .with_block_overrides_opt(self.block_overrides.clone())
             .block(self.block.into())
             .await
     }
@@ -549,9 +556,10 @@ impl EthCallInputs {
     pub async fn simulation_report(
         &self,
     ) -> Result<report::SimulationReport, RpcError<alloy_transport::TransportErrorKind>> {
-        let trace_options = GethDebugTracingCallOptions::default()
+        let mut trace_options = GethDebugTracingCallOptions::default()
             .with_tracing_options(GethDebugTracingOptions::call_tracer(CallConfig::default()))
             .with_state_overrides(self.state_overrides.clone());
+        trace_options.block_overrides = self.block_overrides.clone();
         let trace = self
             .simulator
             .0
@@ -600,6 +608,9 @@ impl EthCallInputs {
     /// Converts the simulation into a request that can be simulated with
     /// tenderly.
     pub fn to_tenderly_request(&self) -> Result<tenderly::dto::Request, ConversionError> {
+        if self.block_overrides.is_some() {
+            return Err(ConversionError::BlockOverrides);
+        }
         Ok(tenderly::dto::Request {
             // By default, tenderly simulates the given transaction as if it
             // happened somewhere in the given block number, while nodes
@@ -798,6 +809,8 @@ pub enum AccountOverrideRequest {
 /// into a tenderly simulation request.
 #[derive(Debug, thiserror::Error)]
 pub enum ConversionError {
+    #[error("Tenderly request cannot reproduce block overrides")]
+    BlockOverrides,
     #[error("could not convert state overrides")]
     StateOverrides,
 }

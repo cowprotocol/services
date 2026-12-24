@@ -25,8 +25,11 @@
 //! this module.
 
 use {
-    alloy_primitives::{Address, B256, map::B256Map},
-    alloy_rpc_types::state::{AccountOverride, StateOverride},
+    alloy_primitives::{Address, B256, U256, map::B256Map},
+    alloy_rpc_types::{
+        BlockOverrides,
+        state::{AccountOverride, StateOverride},
+    },
     configs::simulator::StateOverrideStream as Config,
     ethrpc::block_stream::{BlockInfo, CurrentBlockWatcher},
     futures::{SinkExt, StreamExt},
@@ -157,11 +160,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 struct Snapshot {
     overrides: StateOverride,
-    /// Block the frames describe. This is the block the builder is about to
-    /// build (chain head + 1), not the block a simulation runs against.
+    /// Block the builder is about to build, typically head + 1.
     block_number: u64,
-    /// Newest stamp any venue quoted for. Only words carrying it belong to a
-    /// lane a maker is quoting for `block_number`.
+    /// Projected timestamp of that block. The newest stamp found in storage
+    /// can belong to an older block if no venue has requoted a lane yet.
+    block_timestamp: Option<u32>,
+    /// Newest stamp found in the venue words, used for restamping at head.
     stamp: Option<u32>,
     received_at: Option<Instant>,
 }
@@ -194,10 +198,25 @@ impl SimulationOverrides {
     /// withheld instead, because the maker has already moved on from the price
     /// it carries.
     pub fn overrides_for(&self, block: u64, timestamp: u64) -> Option<StateOverride> {
+        let snapshot = self.snapshot(block, false)?;
+        Some(restamp(snapshot.overrides, snapshot.stamp, timestamp))
+    }
+
+    /// Returns the unmodified state and the EVM block it was quoted for.
+    /// Both overrides must be applied together on top of state at `head`.
+    pub fn quote_overrides(&self, head: u64) -> Option<(StateOverride, BlockOverrides)> {
+        let snapshot = self.snapshot(head, true)?;
+        let block = BlockOverrides::default()
+            .with_number(U256::from(snapshot.block_number))
+            .with_time(snapshot.block_timestamp?.into());
+        Some((snapshot.overrides, block))
+    }
+
+    fn snapshot(&self, block: u64, require_timestamp: bool) -> Option<Snapshot> {
         let metrics = Metrics::get();
         // Holding this borrow blocks the stream task from publishing, so it is
         // released before the copy is restamped.
-        let (overrides, stamp) = {
+        let snapshot = {
             let snapshot = self.0.snapshots.borrow();
             let Some(received_at) = snapshot.received_at else {
                 metrics.record_override_result(OverrideResult::Empty);
@@ -211,15 +230,16 @@ impl SimulationOverrides {
                 metrics.record_override_result(OverrideResult::WrongBlock);
                 return None;
             }
-            if snapshot.overrides.is_empty() {
+            if snapshot.overrides.is_empty()
+                || (require_timestamp && snapshot.block_timestamp.is_none())
+            {
                 metrics.record_override_result(OverrideResult::Empty);
                 return None;
             }
-            (snapshot.overrides.clone(), snapshot.stamp)
+            snapshot.clone()
         };
         metrics.record_override_result(OverrideResult::Fresh);
-        let overrides = restamp(overrides, stamp, timestamp);
-        Some(overrides)
+        Some(snapshot)
     }
 }
 
@@ -334,6 +354,7 @@ pub fn spawn_pamm_stream(cfg: &Config, blocks: CurrentBlockWatcher) -> Simulatio
     let (sender, receiver) = watch::channel(Snapshot {
         overrides: StateOverride::default(),
         block_number: 0,
+        block_timestamp: None,
         stamp: None,
         received_at: None,
     });
@@ -393,15 +414,19 @@ async fn run_stream(
                             // reports without a stream of its own to poll.
                             let head = *blocks.borrow();
                             spacing.observe(&head);
+                            let timestamp =
+                                |block| spacing.get().and_then(|gap| quoted_at(&head, block, gap));
                             for venue in frame.venues {
                                 let block = venue.block_number.unwrap_or(last_block_number);
                                 last_block_number = last_block_number.max(block);
-                                let quoted_at = spacing
-                                    .get()
-                                    .and_then(|spacing| quoted_at(&head, block, spacing));
-                                venues.update(venue, quoted_at);
+                                venues.update(venue, timestamp(block));
                             }
-                            publish(&venues, last_block_number, &sender);
+                            publish(
+                                &venues,
+                                last_block_number,
+                                timestamp(last_block_number),
+                                &sender,
+                            );
                         }
                         Err(err) => {
                             Metrics::get().parse_failures.inc();
@@ -510,7 +535,12 @@ fn merge_words(target: &mut Option<B256Map<B256>>, update: Option<B256Map<B256>>
     target.get_or_insert_default().extend(update);
 }
 
-fn publish(venues: &Venues, block_number: u64, sender: &watch::Sender<Snapshot>) {
+fn publish(
+    venues: &Venues,
+    block_number: u64,
+    block_timestamp: Option<u32>,
+    sender: &watch::Sender<Snapshot>,
+) {
     let (overrides, stamp) = venues.fold();
     Metrics::get()
         .venue_count
@@ -518,6 +548,7 @@ fn publish(venues: &Venues, block_number: u64, sender: &watch::Sender<Snapshot>)
     let snapshot = Snapshot {
         overrides,
         block_number,
+        block_timestamp,
         stamp,
         received_at: Some(Instant::now()),
     };
@@ -582,9 +613,9 @@ impl OverrideResult {
 mod tests {
     use {
         super::*,
-        alloy_primitives::{U256, address},
+        alloy_primitives::address,
         alloy_provider::{Provider, network::TransactionBuilder},
-        alloy_sol_types::SolValue,
+        alloy_sol_types::{SolCall, SolValue, sol},
         futures::StreamExt,
         std::time::Duration,
         tokio::time::timeout,
@@ -796,6 +827,7 @@ mod tests {
         let (_sender, receiver) = watch::channel(Snapshot {
             overrides,
             block_number,
+            block_timestamp: Some(QUOTED_AT),
             stamp,
             received_at: Some(Instant::now()),
         });
@@ -811,8 +843,65 @@ mod tests {
         Snapshot {
             overrides,
             block_number,
+            block_timestamp: Some(QUOTED_AT),
             stamp: None,
             received_at: Some(received_at),
+        }
+    }
+
+    #[test]
+    fn quote_overrides_preserve_the_snapshot_and_its_block() {
+        let head = head();
+        let target = block_after_head(2);
+        let timestamp = quoted_at(&head, target.number, SPACING.into()).unwrap();
+        let venue = registry_venue(
+            Address::ZERO,
+            &[
+                (lane(1), word(timestamp, 0xaa)),
+                (lane(2), word(QUOTED_AT, 0xbb)),
+            ],
+        );
+        let expected = venue.state_override.clone();
+        let mut venues = Venues::default();
+        venues.update(venue, Some(timestamp));
+        let (sender, receiver) = watch::channel(non_empty_snapshot(0, Instant::now()));
+        publish(&venues, target.number, Some(timestamp), &sender);
+        let stream = handle(receiver, Duration::from_secs(30));
+
+        for block in head.number..=target.number {
+            let (state, context) = stream.quote_overrides(block).unwrap();
+            assert_eq!(state, expected);
+            assert_eq!(context.number, Some(U256::from(target.number)));
+            assert_eq!(context.time, Some(target.timestamp));
+        }
+    }
+
+    #[test]
+    fn quote_overrides_require_a_usable_snapshot() {
+        let now = Instant::now();
+        let snapshot = non_empty_snapshot(100, now);
+        for invalid in [
+            Snapshot {
+                received_at: None,
+                ..snapshot.clone()
+            },
+            non_empty_snapshot(100, now - Duration::from_secs(60)),
+            Snapshot {
+                overrides: StateOverride::default(),
+                ..snapshot.clone()
+            },
+            non_empty_snapshot(98, now),
+            Snapshot {
+                block_timestamp: None,
+                ..snapshot
+            },
+        ] {
+            let (_, receiver) = watch::channel(invalid);
+            assert!(
+                handle(receiver, Duration::from_secs(30))
+                    .quote_overrides(99)
+                    .is_none()
+            );
         }
     }
 
@@ -845,6 +934,7 @@ mod tests {
         let (_sender, receiver) = watch::channel(Snapshot {
             overrides: StateOverride::default(),
             block_number: 100,
+            block_timestamp: Some(QUOTED_AT),
             stamp: None,
             received_at: Some(Instant::now()),
         });
@@ -1015,7 +1105,7 @@ mod tests {
             Some(quoted_at),
         );
         let (sender, receiver) = watch::channel(non_empty_snapshot(0, Instant::now()));
-        publish(&venues, 25_925_280, &sender);
+        publish(&venues, 25_925_280, Some(quoted_at), &sender);
         let handle = handle(receiver, Duration::from_secs(30));
 
         let overrides = handle.overrides_for(25_925_279, simulated_at).unwrap();
@@ -1405,6 +1495,59 @@ mod tests {
             .await?;
         let (_amount_in, amount_out) = <(U256, U256)>::abi_decode_params(&output).unwrap();
         Ok(amount_out)
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn pamm_stelaxis_quotes_in_the_stream_block() {
+        sol! {
+            function quote(address tokenIn, address tokenOut, uint256 amountIn) external view returns (uint256);
+        }
+        let provider = ethrpc::Web3::new_from_env().provider;
+        let blocks = live_block_watcher(provider.clone()).await;
+        let stream = spawn_pamm_stream(&live_stream_config(), blocks.clone());
+        wait_for_warm_up(&blocks).await;
+
+        let request = alloy_rpc_types::TransactionRequest::default()
+            .with_to(address!("77047af6cd8f7f84d96a020a2833d24916b75fde"))
+            .with_input(
+                quoteCall {
+                    tokenIn: address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
+                    tokenOut: WETH,
+                    amountIn: U256::from(1_000_000_000u64),
+                }
+                .abi_encode(),
+            );
+
+        // Stelaxis does not quote every block. Freeze each sample so both
+        // calls see the same maker update even if another frame arrives.
+        timeout(Duration::from_secs(90), async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let head = *blocks.borrow();
+                let (_, receiver) = watch::channel(stream.0.snapshots.borrow().clone());
+                let sample = handle(receiver, stream.0.max_age);
+                let Some((state, context)) = sample.quote_overrides(head.number) else {
+                    continue;
+                };
+                let call = provider.call(request.clone()).block(head.number.into());
+                let old = sample.overrides_for(head.number, head.timestamp).unwrap();
+                let Err(err) = call.clone().overrides(old).await else {
+                    continue;
+                };
+                let revert = err.as_error_resp().and_then(|e| e.as_revert_data());
+                if revert != Some(hex_literal::hex!("9c3d724b").into()) {
+                    continue;
+                }
+                if let Ok(output) = call.overrides(state).with_block_overrides(context).await
+                    && quoteCall::abi_decode_returns(&output).unwrap() > U256::ZERO
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("no Stelaxis quote succeeded after StaleBook at head");
     }
 
     /// Exercises the gas path end to end: `Simulator::gas` must estimate a pAMM

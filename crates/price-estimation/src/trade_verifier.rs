@@ -9,8 +9,8 @@ use {
     ::alloy::sol_types::SolCall,
     alloy::{
         primitives::{Address, Bytes, U256, address, aliases::I512},
-        providers::Provider,
-        rpc::types::{TransactionRequest, state::StateOverride},
+        providers::{EthCall, Provider, network::Ethereum},
+        rpc::types::{BlockOverrides, TransactionRequest, state::StateOverride},
     },
     anyhow::{Context, Result},
     bigdecimal::BigDecimal,
@@ -231,6 +231,7 @@ impl TradeVerifier {
             tx_request: call.into_transaction_request(),
             state_overrides: settle_call.state_overrides,
             block: settle_call.block,
+            block_overrides: settle_call.block_overrides,
             tokens,
             settle_calldata: settle_call.calldata,
         })
@@ -244,12 +245,8 @@ impl TradeVerifier {
         query: &PriceQuery,
         verification: &Verification,
     ) -> Result<SettleOutput, Error> {
-        let output_bytes = self
-            .simulator
-            .provider()
-            .call(swap.tx_request.clone())
-            .overrides(swap.state_overrides.clone())
-            .block(swap.block.into())
+        let output_bytes = swap
+            .call(&self.simulator.provider())
             .await
             .context("failed to simulate quote")
             .map_err(Error::SimulationFailed)?;
@@ -300,6 +297,7 @@ impl TradeVerifier {
 
         self.simulator
             .new_simulation_builder()
+            .at_block(sim_builder::Block::Quote)
             .with_orders(std::iter::once(fake_order).chain(jit_orders))
             .from_solver(SimulationSolver::OriginUnaltered(
                 trade.simulation_solver_address(),
@@ -657,6 +655,8 @@ impl TradeVerifying for TradeVerifier {
         // command if the trade had some interactions and it didn't pass
         // verification
         if trade.has_execution_plan()
+            // The Tenderly command cannot replay an overridden block context.
+            && swap_call.block_overrides.is_none()
             && let Some(tenderly) = &self.tenderly
             && let Err(log_err) = tenderly.log_simulation_command(
                 swap_call.tx_request,
@@ -698,7 +698,8 @@ impl TradeVerifying for TradeVerifier {
 struct SwapCall {
     tx_request: TransactionRequest,
     state_overrides: StateOverride,
-    /// Block number used for both execution and Tenderly logging.
+    block_overrides: Option<BlockOverrides>,
+    /// State block pinned at the start of verification.
     block: u64,
     /// Token list passed to `Solver::swap` for balance-change tracking.
     tokens: Vec<Address>,
@@ -707,6 +708,16 @@ struct SwapCall {
     /// additionaly machinery needed for the analysis.
     /// This calldata gets used to finalize the gas used of the simulation.
     settle_calldata: Bytes,
+}
+
+impl SwapCall {
+    fn call(&self, provider: &ethrpc::AlloyProvider) -> EthCall<Ethereum, Bytes> {
+        provider
+            .call(self.tx_request.clone())
+            .overrides(self.state_overrides.clone())
+            .with_block_overrides_opt(self.block_overrides.clone())
+            .block(self.block.into())
+    }
 }
 
 /// Analyzed output of `Solver::settle` smart contract call.
@@ -980,6 +991,61 @@ fn give_slightly_more(needed: U256) -> U256 {
 #[cfg(test)]
 mod tests {
     use {super::*, U256, maplit::hashmap, std::str::FromStr};
+
+    #[tokio::test]
+    async fn verification_call_pairs_stream_state_with_block_overrides() {
+        use {
+            axum::{Json, Router, routing::post},
+            serde_json::{Value, json},
+        };
+
+        let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                send.send(request.clone()).unwrap();
+                async move { Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": "0x"})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (provider, _) =
+            ethrpc::alloy::unbuffered_provider(&url, std::time::Duration::from_secs(5), None);
+
+        let mut swap = SwapCall {
+            tx_request: TransactionRequest::default().from(TradeVerifier::SPARDOSE),
+            state_overrides: StateOverride::default(),
+            block: 100,
+            block_overrides: None,
+            tokens: vec![],
+            settle_calldata: Bytes::new(),
+        };
+        swap.state_overrides
+            .insert(TradeVerifier::SPARDOSE, Default::default());
+        swap.call(&provider).await.unwrap();
+        let plain = requests.recv().await.unwrap();
+        assert_eq!(plain["method"], "eth_call");
+        assert_eq!(
+            plain["params"],
+            json!([swap.tx_request, "0x64", swap.state_overrides])
+        );
+
+        swap.state_overrides
+            .insert(Address::ZERO, Default::default());
+        swap.block_overrides = Some(
+            BlockOverrides::default()
+                .with_number(U256::from(102))
+                .with_time(1024),
+        );
+        swap.call(&provider).await.unwrap();
+        let quoted = requests.recv().await.unwrap();
+        assert_eq!(quoted["method"], "eth_call");
+        assert_eq!(
+            quoted["params"],
+            json!([swap.tx_request, "0x64", swap.state_overrides, {"number":"0x66", "time":"0x400"}])
+        );
+    }
 
     #[test]
     fn spardose_amount_applies_1pct_overshoot() {
