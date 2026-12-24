@@ -358,7 +358,7 @@ pub(crate) async fn finish_simulation_builder(
     }
 
     let (block, block_timestamp) = match builder.block {
-        Block::Latest | Block::Quote => {
+        Block::Latest => {
             let block = builder.simulator.0.current_block.borrow();
             (block.number, Some(block.timestamp))
         }
@@ -512,8 +512,7 @@ pub(crate) async fn finish_simulation_builder(
     // on that block but we can't do anything about it and most likely the
     // price is close enough to not affect the simulation. Only the tip has a
     // known timestamp, which is what gates the overrides to it here.
-    if matches!(builder.block, Block::Latest)
-        && let Some(block_timestamp) = block_timestamp
+    if let Some(block_timestamp) = block_timestamp
         && let Some(stream) = builder.simulator.0.simulation_overrides.as_ref()
         && let Some(state_overrides) = stream.overrides_for(block, block_timestamp)
     {
@@ -539,7 +538,7 @@ pub(crate) async fn finish_simulation_builder(
         state_overrides,
         access_list: AccessList::default(),
         block,
-        block_overrides: None,
+        quote_overrides: None,
         simulator: builder.simulator,
         failed_state_overrides: state_override_errors,
     };
@@ -568,26 +567,6 @@ pub(crate) async fn finish_simulation_builder(
                 }
             }
         }
-    }
-
-    // eth_createAccessList can ignore block overrides, so only add the
-    // matching state and block after access list creation.
-    if matches!(builder.block, Block::Quote)
-        && let Some(stream) = &inputs.simulator.0.simulation_overrides
-        && let Some((state, context)) = stream.quote_overrides(block)
-    {
-        // A conflict must discard the entire snapshot, including any accounts
-        // already merged, or we would execute a partial quote at a future
-        // block.
-        let mut merged = inputs.state_overrides.clone();
-        for (account, state) in state {
-            if let Err(err) = apply_account_override(&mut merged, account, state) {
-                tracing::warn!(?err, %account, "conflicting pAMM overrides, skipping snapshot");
-                return Ok(inputs);
-            }
-        }
-        inputs.state_overrides = merged;
-        inputs.block_overrides = Some(context);
     }
     Ok(inputs)
 }
@@ -870,7 +849,7 @@ fn merge_account_override(
 ///
 /// If `address` already has an entry, the overrides are merged via
 /// [`merge_account_override`]. Returns an error on conflict.
-fn apply_account_override(
+pub(crate) fn apply_account_override(
     overrides: &mut StateOverride,
     address: Address,
     new: AccountOverride,

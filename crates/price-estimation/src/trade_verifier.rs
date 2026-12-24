@@ -230,8 +230,8 @@ impl TradeVerifier {
         Ok(SwapCall {
             tx_request: call.into_transaction_request(),
             state_overrides: settle_call.state_overrides,
+            quote_overrides: settle_call.quote_overrides,
             block: settle_call.block,
-            block_overrides: settle_call.block_overrides,
             tokens,
             settle_calldata: settle_call.calldata,
         })
@@ -297,7 +297,6 @@ impl TradeVerifier {
 
         self.simulator
             .new_simulation_builder()
-            .at_block(sim_builder::Block::Quote)
             .with_orders(std::iter::once(fake_order).chain(jit_orders))
             .from_solver(SimulationSolver::OriginUnaltered(
                 trade.simulation_solver_address(),
@@ -315,7 +314,7 @@ impl TradeVerifier {
             .append_pre_interactions(map_interactions_data(trade.pre_interactions()))
             .append_pre_interactions([store_balance])
             .append_main_interactions(map_interactions_data(trade.interactions()))
-            .build()
+            .build_for_quote()
             .await
             .map_err(Error::FailedToBuildSimulation)
     }
@@ -656,7 +655,7 @@ impl TradeVerifying for TradeVerifier {
         // verification
         if trade.has_execution_plan()
             // The Tenderly command cannot replay an overridden block context.
-            && swap_call.block_overrides.is_none()
+            && swap_call.quote_overrides.is_none()
             && let Some(tenderly) = &self.tenderly
             && let Err(log_err) = tenderly.log_simulation_command(
                 swap_call.tx_request,
@@ -698,8 +697,8 @@ impl TradeVerifying for TradeVerifier {
 struct SwapCall {
     tx_request: TransactionRequest,
     state_overrides: StateOverride,
-    block_overrides: Option<BlockOverrides>,
-    /// State block pinned at the start of verification.
+    quote_overrides: Option<(StateOverride, BlockOverrides)>,
+    /// Block to read state from, even when overriding the EVM block.
     block: u64,
     /// Token list passed to `Solver::swap` for balance-change tracking.
     tokens: Vec<Address>,
@@ -712,11 +711,13 @@ struct SwapCall {
 
 impl SwapCall {
     fn call(&self, provider: &ethrpc::AlloyProvider) -> EthCall<Ethereum, Bytes> {
-        provider
-            .call(self.tx_request.clone())
-            .overrides(self.state_overrides.clone())
-            .with_block_overrides_opt(self.block_overrides.clone())
-            .block(self.block.into())
+        let call = provider.call(self.tx_request.clone()).number(self.block);
+        match &self.quote_overrides {
+            Some((state, block)) => call
+                .overrides(state.clone())
+                .with_block_overrides(block.clone()),
+            None => call.overrides(self.state_overrides.clone()),
+        }
     }
 }
 
@@ -1017,7 +1018,7 @@ mod tests {
             tx_request: TransactionRequest::default().from(TradeVerifier::SPARDOSE),
             state_overrides: StateOverride::default(),
             block: 100,
-            block_overrides: None,
+            quote_overrides: None,
             tokens: vec![],
             settle_calldata: Bytes::new(),
         };
@@ -1031,19 +1032,18 @@ mod tests {
             json!([swap.tx_request, "0x64", swap.state_overrides])
         );
 
-        swap.state_overrides
-            .insert(Address::ZERO, Default::default());
-        swap.block_overrides = Some(
-            BlockOverrides::default()
-                .with_number(U256::from(102))
-                .with_time(1024),
-        );
+        let mut state = swap.state_overrides.clone();
+        state.insert(Address::ZERO, Default::default());
+        let block = BlockOverrides::default()
+            .with_number(U256::from(102))
+            .with_time(1024);
+        swap.quote_overrides = Some((state.clone(), block));
         swap.call(&provider).await.unwrap();
         let quoted = requests.recv().await.unwrap();
         assert_eq!(quoted["method"], "eth_call");
         assert_eq!(
             quoted["params"],
-            json!([swap.tx_request, "0x64", swap.state_overrides, {"number":"0x66", "time":"0x400"}])
+            json!([swap.tx_request, "0x64", state, {"number":"0x66", "time":"0x400"}])
         );
     }
 

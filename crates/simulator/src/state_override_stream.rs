@@ -204,7 +204,7 @@ impl SimulationOverrides {
 
     /// Returns the unmodified state and the EVM block it was quoted for.
     /// Both overrides must be applied together on top of state at `head`.
-    pub fn quote_overrides(&self, head: u64) -> Option<(StateOverride, BlockOverrides)> {
+    pub(crate) fn quote_overrides(&self, head: u64) -> Option<(StateOverride, BlockOverrides)> {
         let snapshot = self.snapshot(head, true)?;
         let block = BlockOverrides::default()
             .with_number(U256::from(snapshot.block_number))
@@ -379,6 +379,7 @@ async fn run_stream(
     let mut venues = Venues::default();
     let mut spacing = BlockSpacing::default();
     let mut last_block_number = 0u64;
+    let mut last_block_timestamp = None;
 
     loop {
         match tokio_tungstenite::connect_async(ws_url.as_str()).await {
@@ -414,19 +415,18 @@ async fn run_stream(
                             // reports without a stream of its own to poll.
                             let head = *blocks.borrow();
                             spacing.observe(&head);
-                            let timestamp =
-                                |block| spacing.get().and_then(|gap| quoted_at(&head, block, gap));
                             for venue in frame.venues {
                                 let block = venue.block_number.unwrap_or(last_block_number);
-                                last_block_number = last_block_number.max(block);
-                                venues.update(venue, timestamp(block));
+                                let quoted_at = spacing
+                                    .get()
+                                    .and_then(|spacing| quoted_at(&head, block, spacing));
+                                if block >= last_block_number {
+                                    last_block_number = block;
+                                    last_block_timestamp = quoted_at;
+                                }
+                                venues.update(venue, quoted_at);
                             }
-                            publish(
-                                &venues,
-                                last_block_number,
-                                timestamp(last_block_number),
-                                &sender,
-                            );
+                            publish(&venues, last_block_number, last_block_timestamp, &sender);
                         }
                         Err(err) => {
                             Metrics::get().parse_failures.inc();
@@ -851,28 +851,20 @@ mod tests {
 
     #[test]
     fn quote_overrides_preserve_the_snapshot_and_its_block() {
-        let head = head();
-        let target = block_after_head(2);
-        let timestamp = quoted_at(&head, target.number, SPACING.into()).unwrap();
         let venue = registry_venue(
             Address::ZERO,
             &[
-                (lane(1), word(timestamp, 0xaa)),
-                (lane(2), word(QUOTED_AT, 0xbb)),
+                (lane(1), word(QUOTED_AT, 0xaa)),
+                (lane(2), word(QUOTED_AT - SPACING, 0xbb)),
             ],
         );
         let expected = venue.state_override.clone();
-        let mut venues = Venues::default();
-        venues.update(venue, Some(timestamp));
-        let (sender, receiver) = watch::channel(non_empty_snapshot(0, Instant::now()));
-        publish(&venues, target.number, Some(timestamp), &sender);
-        let stream = handle(receiver, Duration::from_secs(30));
-
-        for block in head.number..=target.number {
-            let (state, context) = stream.quote_overrides(block).unwrap();
+        let stream = handle_for(vec![venue], QUOTED_BLOCK, Duration::from_secs(30));
+        for head in QUOTED_BLOCK - 2..=QUOTED_BLOCK {
+            let (state, context) = stream.quote_overrides(head).unwrap();
             assert_eq!(state, expected);
-            assert_eq!(context.number, Some(U256::from(target.number)));
-            assert_eq!(context.time, Some(target.timestamp));
+            assert_eq!(context.number, Some(U256::from(QUOTED_BLOCK)));
+            assert_eq!(context.time, Some(QUOTED_AT.into()));
         }
     }
 
@@ -880,28 +872,19 @@ mod tests {
     fn quote_overrides_require_a_usable_snapshot() {
         let now = Instant::now();
         let snapshot = non_empty_snapshot(100, now);
-        for invalid in [
-            Snapshot {
-                received_at: None,
-                ..snapshot.clone()
-            },
-            non_empty_snapshot(100, now - Duration::from_secs(60)),
-            Snapshot {
-                overrides: StateOverride::default(),
-                ..snapshot.clone()
-            },
-            non_empty_snapshot(98, now),
-            Snapshot {
-                block_timestamp: None,
-                ..snapshot
-            },
-        ] {
+        let mut missing = snapshot.clone();
+        missing.received_at = None;
+        let mut empty = snapshot.clone();
+        empty.overrides.clear();
+        let mut warming_up = snapshot;
+        warming_up.block_timestamp = None;
+        let old = non_empty_snapshot(100, now - Duration::from_secs(60));
+        let behind = non_empty_snapshot(98, now);
+
+        for invalid in [missing, old, empty, behind, warming_up] {
             let (_, receiver) = watch::channel(invalid);
-            assert!(
-                handle(receiver, Duration::from_secs(30))
-                    .quote_overrides(99)
-                    .is_none()
-            );
+            let stream = handle(receiver, Duration::from_secs(30));
+            assert!(stream.quote_overrides(99).is_none());
         }
     }
 

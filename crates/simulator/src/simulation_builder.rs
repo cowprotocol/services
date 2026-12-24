@@ -153,9 +153,6 @@ pub enum Block {
     /// Use the current head block from the block stream, pinning the
     /// simulation to a concrete number at build time.
     Latest,
-    /// Read state at head but execute in the block described by the pAMM
-    /// stream when a usable snapshot is available.
-    Quote,
     Number(u64),
 }
 
@@ -344,6 +341,33 @@ impl SimulationBuilder {
         // code from the non-trivial code that actually does the encoding.
         crate::encoding::finish_simulation_builder(self).await
     }
+
+    /// Builds at head with optional paired state and block overrides for quote
+    /// verification. Access list creation cannot override the EVM block.
+    pub async fn build_for_quote(self) -> Result<EthCallInputs, BuildError> {
+        if matches!(self.block, Block::Number(_)) {
+            return self.build().await;
+        }
+        // Pin head explicitly to skip restamping in the regular builder.
+        let head = self.simulator.0.current_block.borrow().number;
+        let mut inputs = self.at_block(Block::Number(head)).build().await?;
+        if let Some(stream) = &inputs.simulator.0.simulation_overrides
+            && let Some((state, block)) = stream.quote_overrides(head)
+        {
+            // Discard the entire snapshot if even one storage slot conflicts.
+            let mut merged = inputs.state_overrides.clone();
+            for (account, state) in state {
+                if let Err(err) =
+                    crate::encoding::apply_account_override(&mut merged, account, state)
+                {
+                    tracing::warn!(?err, %account, "conflicting pAMM overrides, skipping snapshot");
+                    return Ok(inputs);
+                }
+            }
+            inputs.quote_overrides = Some((merged, block));
+        }
+        Ok(inputs)
+    }
 }
 
 /// Euler is the only integration for now using wrappers and they have a
@@ -472,13 +496,14 @@ pub struct EthCallInputs {
     pub to: Address,
     pub calldata: Bytes,
     pub state_overrides: StateOverride,
+    /// Full verification state paired with its EVM block. Other simulations
+    /// use only `state_overrides` at `block`.
+    pub quote_overrides: Option<(StateOverride, BlockOverrides)>,
     /// The access lists requested with
     /// [`SimulationBuilder::with_access_lists`].
     pub access_list: eth_domain_types::AccessList,
     pub simulator: SettlementSimulator,
-    /// State block, independent of any overrides to the EVM block context.
     pub block: u64,
-    pub block_overrides: Option<BlockOverrides>,
     pub failed_state_overrides: Vec<AccountOverrideRequest>,
 }
 
@@ -544,7 +569,6 @@ impl EthCallInputs {
             .clone()
             .call(self.as_transaction_request())
             .overrides(self.state_overrides.clone())
-            .with_block_overrides_opt(self.block_overrides.clone())
             .block(self.block.into())
             .await
     }
@@ -556,10 +580,9 @@ impl EthCallInputs {
     pub async fn simulation_report(
         &self,
     ) -> Result<report::SimulationReport, RpcError<alloy_transport::TransportErrorKind>> {
-        let mut trace_options = GethDebugTracingCallOptions::default()
+        let trace_options = GethDebugTracingCallOptions::default()
             .with_tracing_options(GethDebugTracingOptions::call_tracer(CallConfig::default()))
             .with_state_overrides(self.state_overrides.clone());
-        trace_options.block_overrides = self.block_overrides.clone();
         let trace = self
             .simulator
             .0
@@ -608,9 +631,6 @@ impl EthCallInputs {
     /// Converts the simulation into a request that can be simulated with
     /// tenderly.
     pub fn to_tenderly_request(&self) -> Result<tenderly::dto::Request, ConversionError> {
-        if self.block_overrides.is_some() {
-            return Err(ConversionError::BlockOverrides);
-        }
         Ok(tenderly::dto::Request {
             // By default, tenderly simulates the given transaction as if it
             // happened somewhere in the given block number, while nodes
@@ -809,8 +829,6 @@ pub enum AccountOverrideRequest {
 /// into a tenderly simulation request.
 #[derive(Debug, thiserror::Error)]
 pub enum ConversionError {
-    #[error("Tenderly request cannot reproduce block overrides")]
-    BlockOverrides,
     #[error("could not convert state overrides")]
     StateOverrides,
 }
