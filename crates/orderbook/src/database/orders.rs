@@ -568,7 +568,9 @@ fn calculate_status(order: &FullOrder) -> OrderStatus {
         }
     }
     // Auctions skip orders with a placement error, so they can't be filled.
-    if order.invalidated || order.onchain_placement_error.is_some() {
+    // Errors that the API doesn't report don't count, so clients can always see
+    // why an order is cancelled.
+    if order.invalidated || onchain_order_placement_error_from(order).is_some() {
         return OrderStatus::Cancelled;
     }
     if order.valid_to() < Utc::now().timestamp() {
@@ -907,10 +909,20 @@ mod tests {
         assert_eq!(
             calculate_status(&FullOrder {
                 sum_sell: BigDecimal::from(1),
-                onchain_placement_error: Some(OnchainOrderPlacementError::QuoteNotFound),
+                onchain_placement_error: Some(OnchainOrderPlacementError::InvalidOrderData),
                 ..order_row()
             }),
             OrderStatus::Fulfilled
+        );
+
+        // Expired - with a placement error that the API doesn't report
+        assert_eq!(
+            calculate_status(&FullOrder {
+                onchain_placement_error: Some(OnchainOrderPlacementError::QuoteNotFound),
+                valid_to: valid_to_yesterday.timestamp(),
+                ..order_row()
+            }),
+            OrderStatus::Expired
         );
 
         // Expired - no fills
