@@ -40,6 +40,7 @@ use {
             OrderBuilder,
             OrderCreationAppData,
             OrderKind,
+            OrderStatus,
             OrderUid,
             SellTokenSource,
         },
@@ -1193,4 +1194,5 @@ async fn eth_flow_invalid_wrapper(web3: Web3) {
         order.metadata.onchain_order_data.unwrap().placement_error,
         Some(OnchainOrderPlacementError::InvalidOrderData),
     );
+    assert_eq!(order.metadata.status, OrderStatus::Cancelled);
 }
