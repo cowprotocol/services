@@ -73,6 +73,27 @@ async fn keep_sending_bundle(endpoint: &SolanaRPC, bundle: &[VersionedTransactio
     }
 }
 
+/// Send the transaction to the endpoint through `sendTransaction`, then again
+/// every [`RESEND_INTERVAL`]. The resends have no end of their own: they stop
+/// when the caller drops this future. Returns only if the endpoint rejects the
+/// first send, with that error. Once the endpoint has accepted the
+/// transaction, failed resends are only logged.
+async fn keep_sending_transaction(
+    endpoint: &SolanaRPC,
+    transaction: &VersionedTransaction,
+) -> Error {
+    if let Err(err) = endpoint.send_transaction_once(transaction).await {
+        tracing::debug!(?err, "transaction rejected");
+        return err;
+    }
+    loop {
+        tokio::time::sleep(RESEND_INTERVAL).await;
+        if let Err(err) = endpoint.resend_transaction(transaction).await {
+            tracing::debug!(?err, "transaction resend failed");
+        }
+    }
+}
+
 /// A simulated transaction's outcome and the slot it ran against.
 pub struct TransactionSimulation {
     pub slot: Slot,
@@ -317,11 +338,12 @@ impl Solana {
     }
 
     /// Send the transaction to every bundle endpoint through `sendTransaction`
-    /// and wait until it lands. Unlike a node, an endpoint ignores the send's
-    /// `maxRetries: 0` and resends a transaction it took until it lands or
-    /// expires, so each endpoint gets it once. The status checks go to the RPC
-    /// endpoint. If the transaction never lands, the wait doesn't end on its
-    /// own. Callers bound it with [`Self::until_slot`].
+    /// and wait until it lands. Each endpoint that accepted the transaction
+    /// gets it again every [`RESEND_INTERVAL`] until it lands, so the landing
+    /// doesn't depend on an endpoint's own rebroadcasts. The status checks go
+    /// to the RPC endpoint. If the transaction never lands, neither the wait
+    /// nor the resends end on their own. Callers bound both with
+    /// [`Self::until_slot`].
     ///
     /// If every endpoint rejects the transaction, the call fails right away and
     /// the error lists every rejection. A failed status check ends the call
@@ -337,33 +359,23 @@ impl Solana {
             .copied()
             .ok_or_else(|| ErrorKind::Custom("transaction is not signed".to_owned()))?;
         let sending = futures::future::join_all(self.bundle_endpoints.iter().map(|endpoint| {
-            async move {
-                endpoint
-                    .send_transaction_once(transaction)
-                    .await
-                    .inspect_err(|err| tracing::debug!(?err, "transaction rejected"))
-            }
-            .instrument(tracing::info_span!(
+            keep_sending_transaction(endpoint, transaction).instrument(tracing::info_span!(
                 "bundle_endpoint",
                 host = endpoint.host()
             ))
         }));
         let landing = self.wait_until_landed(signature);
-        tokio::pin!(landing);
-        // A slow endpoint must not hold up the status checks, so they run
-        // while the sends are out.
-        let sent = tokio::select! {
+        tokio::select! {
+            // Poll `landing` first, so the wakeup that sees the transaction
+            // land doesn't also resend it.
             biased;
-            result = &mut landing => return result,
-            sent = sending => sent,
-        };
-        if sent.iter().all(Result::is_err) {
-            return Err(ErrorKind::Custom(format!(
-                "no endpoint accepted the transaction: {sent:?}"
-            ))
-            .into());
+            result = landing => result,
+            // `sending` finishes only if every endpoint rejected the first
+            // send.
+            errors = sending => Err(ErrorKind::Custom(format!(
+                "no endpoint accepted the transaction: {errors:?}"
+            )).into()),
         }
-        landing.await
     }
 
     /// Check `signature` on the RPC endpoint every [`RESEND_INTERVAL`] until it
@@ -562,17 +574,17 @@ mod tests {
         json!(signed(2).signatures[0].to_string())
     }
 
-    /// One endpoint rejects the transaction and the other takes it, so the
-    /// call waits until it lands at the third status check, 1.2s in, and never
-    /// sends it again: the rejection queued behind the accepted send is still
-    /// there afterwards.
+    /// One endpoint rejects the transaction and the other takes it. The
+    /// transaction lands at the third status check, 1.2s in. The resends at
+    /// 400ms and 800ms go to the endpoint that took it and use up its accepted
+    /// sends, so the rejection queued behind them answers the next send.
     #[tokio::test(start_paused = true)]
-    async fn a_transaction_goes_to_each_bundle_endpoint_once() {
+    async fn a_transaction_a_bundle_endpoint_took_goes_out_again() {
         let transaction = signed(1);
         let taken = json!(transaction.signatures[0].to_string());
         let solana = node([json!(null), json!(null)]).with_bundle_endpoints(vec![
             transaction_endpoint([refused()]),
-            transaction_endpoint([taken, refused()]),
+            transaction_endpoint([taken.clone(), taken.clone(), taken, refused()]),
         ]);
         let start = tokio::time::Instant::now();
         assert_eq!(
