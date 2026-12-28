@@ -365,25 +365,14 @@ pub(super) async fn compute(
             dto::PriceQuality::Fast => Some(state.fast_results_required()),
             dto::PriceQuality::Optimal | dto::PriceQuality::Verified => None,
         };
-        let quotes =
-            state
-                .quoter()
-                .quotes(&order, early_return)
-                .await
-                .map_err(|err| match err {
-                    quoter::Error::NoLiquidity => Error::NoLiquidity(no_route.to_owned()),
-                    quoter::Error::DriverFailed => unavailable(no_route),
-                })?;
-        let (quotes, dropped) = match (verifier, owner) {
-            (Some(verifier), Some(owner)) => verifier.verify(&order, owner, quotes).await,
-            _ => (quotes, Vec::new()),
-        };
-        state.quoter().emit_estimates(&order, &quotes, &dropped);
-        // The verification dropped every quote.
-        if quotes.is_empty() {
-            return Err(unavailable(no_route));
-        }
-        Ok(quotes)
+        state
+            .quoter()
+            .quotes(&order, early_return, verifier)
+            .await
+            .map_err(|err| match err {
+                quoter::Error::NoLiquidity => Error::NoLiquidity(no_route.to_owned()),
+                quoter::Error::DriverFailed => unavailable(no_route),
+            })
     };
     // The autopilot leaves an order on a token no estimator prices out of
     // every auction, so the quote fails before such an order is placed.
