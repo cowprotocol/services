@@ -1046,6 +1046,12 @@ impl Competition {
         landing_slot: u64,
         deadline_slot: u64,
     ) -> Result<Signature, Error> {
+        let count = |outcome: &str| {
+            metrics()
+                .vote_account_sends
+                .with_label_values(&[outcome, self.solver.name()])
+                .inc()
+        };
         let sent = self
             .blockchain
             .until_slot(
@@ -1054,15 +1060,27 @@ impl Competition {
             )
             .await;
         match sent.map(|sent| sent.map_err(submission_error)) {
-            Some(Ok(signature)) => Ok(signature),
-            Some(Err(reverted @ Error::Reverted { .. })) => Err(reverted),
+            Some(Ok(signature)) => {
+                count("landed");
+                Ok(signature)
+            }
+            Some(Err(reverted @ Error::Reverted { .. })) => {
+                count("reverted");
+                Err(reverted)
+            }
             // The landing window ends at the deadline, so the RPC endpoint
             // gets no time.
             None if landing_slot >= deadline_slot => {
+                count("not_landed");
                 tracing::warn!("settlement did not land by the deadline, it may still land");
                 Err(Error::DeadlineExceeded)
             }
             outcome => {
+                count(if outcome.is_some() {
+                    "failed"
+                } else {
+                    "not_landed"
+                });
                 tracing::warn!(
                     ?outcome,
                     landing_slot,
@@ -1438,6 +1456,11 @@ struct Metrics {
     /// deadline, the driver falls back to the RPC endpoint.
     #[metric(labels("outcome", "solver"))]
     bundles: prometheus::IntCounterVec,
+    /// Settlements that lock a vote account, sent to the bundle endpoints
+    /// through `sendTransaction`, by outcome and solver. The outcomes mean the
+    /// same as for `bundles`.
+    #[metric(labels("outcome", "solver"))]
+    vote_account_sends: prometheus::IntCounterVec,
     /// Solve-time settlement simulations by outcome and solver.
     #[metric(labels("outcome", "solver"))]
     solve_simulations: prometheus::IntCounterVec,
@@ -1684,6 +1707,15 @@ mod tests {
         taken(&signed(0xff))
     }
 
+    /// How many of the mock solver's settlements sent through
+    /// `sendTransaction` ended in `outcome`.
+    fn vote_account_sends(outcome: &str) -> u64 {
+        metrics()
+            .vote_account_sends
+            .with_label_values(&[outcome, "mock"])
+            .get()
+    }
+
     /// A competition whose node answers from `rpc` and that sends settlements
     /// as bundles to `endpoints`.
     async fn competition(rpc: MocksMap, endpoints: Vec<SolanaRPC>) -> Competition {
@@ -1886,10 +1918,10 @@ mod tests {
         ));
     }
 
-    /// No endpoint takes the settlement, so it goes through the node right
-    /// away, without waiting for the landing slot, and lands at the first
-    /// status check. The node gets exactly one send: its second queued answer,
-    /// a rejection, is still there afterwards.
+    /// No endpoint takes the settlement, so it counts as `failed` and goes
+    /// through the node right away, without waiting for the landing slot, and
+    /// lands at the first status check. The node gets exactly one send: its
+    /// second queued answer, a rejection, is still there afterwards.
     #[tokio::test(start_paused = true)]
     async fn a_settlement_no_endpoint_takes_goes_through_the_rpc_endpoint_at_once() {
         let settlement = signed(1);
@@ -1908,6 +1940,7 @@ mod tests {
             settlement.signatures[0]
         );
         assert_eq!(start.elapsed(), Duration::from_millis(400));
+        assert_eq!(vote_account_sends("failed"), 1);
         assert!(
             competition
                 .blockchain
@@ -1919,9 +1952,10 @@ mod tests {
 
     /// An endpoint takes the settlement, but the node reaches the landing slot
     /// at its sixth slot read, 500ms in, after the only status check (at
-    /// 400ms) found nothing. So the settlement also goes through the node and
-    /// lands at the next status check, 400ms later. The node gets exactly one
-    /// send: its second queued answer, a rejection, is still there afterwards.
+    /// 400ms) found nothing. So the settlement counts as `not_landed`, also
+    /// goes through the node and lands at the next status check, 400ms later.
+    /// The node gets exactly one send: its second queued answer, a rejection,
+    /// is still there afterwards.
     #[tokio::test(start_paused = true)]
     async fn a_settlement_an_endpoint_does_not_land_in_time_goes_through_the_rpc_endpoint() {
         let settlement = signed(1);
@@ -1943,6 +1977,7 @@ mod tests {
             settlement.signatures[0]
         );
         assert_eq!(start.elapsed(), Duration::from_millis(900));
+        assert_eq!(vote_account_sends("not_landed"), 1);
         assert!(
             competition
                 .blockchain
