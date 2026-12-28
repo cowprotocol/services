@@ -87,10 +87,15 @@ pub struct JupiterConfig {
     pub api_key: Option<String>,
 
     /// Slippage tolerance in basis points, sent to Jupiter as `slippageBps`.
-    /// We bid Jupiter's `otherAmountThreshold`, so this is how far below its
-    /// expected output (sells) or above its expected input (buys) the bids
-    /// land. A sell's bid rises toward the expected output by what the buy
-    /// mint's buffer holds. 50 = 0.5%.
+    /// We bid Jupiter's expected amounts, so this is how far the swap may
+    /// land below its expected output (sells) or above its expected input
+    /// (buys) before it reverts. 50 = 0.5%.
+    ///
+    /// A swap that lands short within this tolerance still executes. The
+    /// driver's `solver-fee-bps` covers the gap first. The rest comes out of
+    /// the buy-mint buffer (sells), the payer's own SOL (sells that buy
+    /// native SOL) or the payer's sell ATA (buys), and the settlement reverts
+    /// when they hold less.
     pub slippage_bps: u16,
 
     /// Serve buy orders via ExactOut swaps. Off by default. v1 only: v2 has
