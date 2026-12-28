@@ -219,15 +219,23 @@ impl Auction {
         }
     }
 
-    /// Hand each sell token account's balance out to its owner's orders
-    /// selling from it, in auction order, and drop the orders it runs out on.
+    /// Sort the orders by limit price, the likeliest to fill first, and hand
+    /// each sell token account's balance out to its owner's orders in that
+    /// order. Drop the orders it runs out on.
+    ///
     /// Each solver's driver splits, as on EVM: the protocol does not pick
-    /// which of an owner's orders fill. Unlike EVM, nothing sorts the orders
-    /// by priority first.
+    /// which of an owner's orders fill. Unlike EVM, only the price ranks the
+    /// orders, not their age or who quoted them.
     ///
     /// Every order it sees takes its share, so drop the orders no solver
     /// will get before calling it.
     pub(super) fn split_sell_balances(&mut self) {
+        let prices = &self.native_prices;
+        // A stable sort, so ties keep the auction order.
+        self.orders.sort_by(|a, b| {
+            b.limit_to_native(prices)
+                .total_cmp(&a.limit_to_native(prices))
+        });
         let mut left_per_account = HashMap::new();
         self.orders.retain_mut(|order| {
             // No balance read at the cut: nothing to trim the order to and
@@ -331,6 +339,26 @@ impl Order {
             ),
         };
         self.scaled(open)
+    }
+
+    /// The native value the order sells over the native value it asks for,
+    /// like the EVM driver's `ExternalPrice`. The higher, the likelier the
+    /// order is to fill. 0 when either token has no positive price.
+    fn limit_to_native(&self, native_prices: &HashMap<Pubkey, u64>) -> f64 {
+        let value = |token, amount: u64| {
+            let price = native_prices
+                .get(token)
+                .copied()
+                .filter(|price| *price > 0)?;
+            Some(amount as f64 * price as f64)
+        };
+        match (
+            value(&self.sell_token, self.sell_amount),
+            value(&self.buy_token, self.buy_amount),
+        ) {
+            (Some(sell), Some(buy)) => sell / buy,
+            _ => 0.,
+        }
     }
 
     /// The signed order-side target and the other leg.
@@ -1008,13 +1036,46 @@ mod tests {
         }
     }
 
+    /// Each order's uid and available sell amount, in auction order.
+    fn sells(auction: &Auction) -> Vec<(u8, u64)> {
+        auction
+            .orders
+            .iter()
+            .map(|order| (order.uid.0[0], order.available().sell))
+            .collect()
+    }
+
+    /// Each order sells 1000. In native value, order 1 asks for 1100 and
+    /// order 3 for 1000. Order 2 buys a token without a price, order 4 one
+    /// priced at 0.
     #[test]
-    fn the_balance_goes_out_in_auction_order() {
+    fn the_best_limit_price_gets_the_balance_first() {
+        let buying = |uid, buy_token, buy_amount| Order {
+            buy_token: pubkey(buy_token),
+            buy_amount,
+            ..partially_fillable(uid)
+        };
+        let mut auction = auction(vec![
+            buying(1, 0x45, 110),
+            buying(2, 0x46, 1),
+            buying(3, 0x44, 1_000),
+            buying(4, 0x47, 1),
+        ]);
+        auction.native_prices = HashMap::from([
+            (pubkey(0x33), 1),
+            (pubkey(0x44), 1),
+            (pubkey(0x45), 10),
+            (pubkey(0x47), 0),
+        ]);
+        auction.split_sell_balances();
+        assert_eq!(sells(&auction), [(3, 1_000), (1, 0), (2, 0), (4, 0)]);
+    }
+
+    #[test]
+    fn orders_that_rank_the_same_keep_the_auction_order() {
         let mut auction = auction(vec![partially_fillable(1), partially_fillable(2)]);
         auction.split_sell_balances();
-        assert_eq!(uids(auction.orders.iter().map(|order| &order.uid)), [1, 2]);
-        assert_eq!(auction.orders[0].available().sell, 1_000);
-        assert!(auction.orders[1].available().has_zero_leg());
+        assert_eq!(sells(&auction), [(1, 1_000), (2, 0)]);
     }
 
     #[test]
