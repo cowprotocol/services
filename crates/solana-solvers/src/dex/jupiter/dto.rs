@@ -6,15 +6,16 @@
 //! the instructions.
 
 use {
-    super::{Error, SwapMode},
+    super::Error,
     crate::dex::{Swap, dto::ApiInstruction},
     serde::{Deserialize, Serialize},
     serde_with::serde_as,
     solana_sdk::pubkey::Pubkey,
 };
 
-/// The parts of a v1 `/quote` response we read; the rest rides back to
-/// `/swap-instructions` untouched.
+/// The amounts of a v1 `/quote` or v2 `/build` response. The rest rides back
+/// to `/swap-instructions` untouched (v1) or stays in the quote until its
+/// swap is built (v2).
 #[serde_as]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,23 +24,6 @@ pub struct QuoteAmounts {
     pub in_amount: u64,
     #[serde_as(as = "serde_with::DisplayFromStr")]
     pub out_amount: u64,
-    #[serde_as(as = "serde_with::DisplayFromStr")]
-    pub other_amount_threshold: u64,
-    pub swap_mode: SwapMode,
-}
-
-/// The amounts of a v2 `/build` response, read like a v1 ExactIn quote. The
-/// rest stays in the quote until its swap is built.
-#[serde_as]
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BuildAmounts {
-    #[serde_as(as = "serde_with::DisplayFromStr")]
-    pub in_amount: u64,
-    #[serde_as(as = "serde_with::DisplayFromStr")]
-    pub out_amount: u64,
-    #[serde_as(as = "serde_with::DisplayFromStr")]
-    pub other_amount_threshold: u64,
 }
 
 /// A `400` response body: v1 carries `errorCode` next to `error`, v2 only
