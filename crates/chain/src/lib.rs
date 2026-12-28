@@ -100,10 +100,10 @@ impl Chain {
             Self::ArbitrumOne => Duration::from_millis(250),
             Self::Base => Duration::from_millis(200),
             Self::Hardhat => Duration::from_millis(12_000), // Arbitrary reasonable value
-            Self::Bnb => Duration::from_millis(3_000),
-            Self::Avalanche => Duration::from_millis(2_000),
+            Self::Bnb => Duration::from_millis(450),
+            Self::Avalanche => Duration::from_millis(1_000),
             Self::Optimism => Duration::from_millis(2_000),
-            Self::Polygon => Duration::from_millis(2_000),
+            Self::Polygon => Duration::from_millis(1_500),
             Self::Plasma => Duration::from_millis(1_000),
             Self::Ink => Duration::from_millis(1_000),
             Self::Robinhood => Duration::from_millis(100),
