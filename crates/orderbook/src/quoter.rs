@@ -1,7 +1,7 @@
 use {
     crate::app_data,
     ::app_data::{ExecutionMode, ValidatedAppData},
-    alloy::primitives::U256,
+    alloy::primitives::{Address, U256},
     bigdecimal::{BigDecimal, FromPrimitive},
     chrono::{TimeZone, Utc},
     configs::fee_factor::FeeFactor,
@@ -70,6 +70,7 @@ pub struct QuoteHandler {
     app_data: Arc<app_data::Registry>,
     volume_fees: Arc<FeeEngineVolumeFees>,
     token_info_fetcher: Arc<dyn TokenInfoFetching>,
+    native_token: Address,
     streaming_quoters: Option<StreamingQuoters>,
 }
 
@@ -95,6 +96,7 @@ impl QuoteHandler {
         app_data: Arc<app_data::Registry>,
         volume_fees: Arc<FeeEngineVolumeFees>,
         token_info_fetcher: Arc<dyn TokenInfoFetching>,
+        native_token: Address,
     ) -> Self {
         Self {
             order_validator,
@@ -104,6 +106,7 @@ impl QuoteHandler {
             app_data,
             volume_fees,
             token_info_fetcher,
+            native_token,
             streaming_quoters: None,
         }
     }
@@ -299,11 +302,13 @@ impl QuoteHandler {
         self.order_validator.partial_validate(order).await?;
 
         // EthFlow orders only carry the app-data hash on-chain, so keep the
-        // document for when the order gets indexed. The quote doesn't wait for
-        // the write. It only has to land before the indexing, and that waits
-        // for the user to sign and mine the order.
-        if let OrderCreationAppData::Full { full } | OrderCreationAppData::Both { full, .. } =
-            &request.app_data
+        // document for when the order gets indexed. Only a quote that sells the
+        // wrapped native token can become an EthFlow order. The quote doesn't
+        // wait for the write. It only has to land before the indexing, and that
+        // waits for the user to sign and mine the order.
+        if request.sell_token == self.native_token
+            && let OrderCreationAppData::Full { full } | OrderCreationAppData::Both { full, .. } =
+                &request.app_data
         {
             let (registry, hash, full) = (self.app_data.clone(), app_data.inner.hash, full.clone());
             tokio::spawn(

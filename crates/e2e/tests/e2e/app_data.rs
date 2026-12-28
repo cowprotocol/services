@@ -1,4 +1,5 @@
 use {
+    ::alloy::primitives::Address,
     app_data::{AppDataHash, hash_full_app_data},
     e2e::setup::*,
     ethrpc::alloy::CallBuilderExt,
@@ -185,34 +186,42 @@ async fn app_data(web3: Web3) {
         .unwrap_err();
     dbg!(err);
 
-    // Quoting with full app data stores it, so on-chain orders that only carry
-    // the hash can use it.
-    let quoted_app_data = r#"{"quoted":"only"}"#;
-    services
-        .submit_quote(&OrderQuoteRequest {
-            sell_token: *token_a.address(),
-            buy_token: *token_b.address(),
-            side: OrderQuoteSide::Sell {
-                sell_amount: SellAmount::AfterFee {
-                    value: 2u64.eth().try_into().unwrap(),
+    // EthFlow orders only carry the app data hash and always sell the wrapped
+    // native token, so only quotes selling that token store their app data.
+    let submit_quote = async |sell_token: Address, app_data: &str| {
+        services
+            .submit_quote(&OrderQuoteRequest {
+                sell_token,
+                buy_token: *token_b.address(),
+                side: OrderQuoteSide::Sell {
+                    sell_amount: SellAmount::AfterFee {
+                        value: 2u64.eth().try_into().unwrap(),
+                    },
                 },
-            },
-            app_data: OrderCreationAppData::Full {
-                full: quoted_app_data.to_string(),
-            },
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let quoted_app_data_hash = AppDataHash(hash_full_app_data(quoted_app_data.as_bytes()));
+                app_data: OrderCreationAppData::Full {
+                    full: app_data.to_string(),
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        AppDataHash(hash_full_app_data(app_data.as_bytes()))
+    };
+    let token_quote_hash = submit_quote(*token_a.address(), r#"{"quoted":"token"}"#).await;
+    let weth_app_data = r#"{"quoted":"weth"}"#;
+    let weth_quote_hash = submit_quote(*onchain.contracts().weth.address(), weth_app_data).await;
     wait_for_condition(TIMEOUT, || async {
         services
-            .get_app_data(quoted_app_data_hash)
+            .get_app_data(weth_quote_hash)
             .await
-            .is_ok_and(|app_data| app_data == quoted_app_data)
+            .is_ok_and(|app_data| app_data == weth_app_data)
     })
     .await
-    .expect("quoted app data is stored");
+    .expect("app data of the WETH quote is stored");
+    // Quotes store app data in the background. The token quote came first, so
+    // its app data would be there by now.
+    let err = services.get_app_data(token_quote_hash).await.unwrap_err();
+    assert_eq!(err.0, StatusCode::NOT_FOUND);
 }
 
 /// Tests that orders can be placed with an app data JSON containing
