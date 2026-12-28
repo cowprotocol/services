@@ -604,6 +604,55 @@ impl Solver {
     }
 }
 
+/// Controls whether or not the driver is allowed to merge multiple solutions
+/// of the same solver to produce an overall better solution.
+#[derive(Debug, Clone, Copy)]
+pub enum SolutionMerging {
+    Allowed {
+        max_orders_per_merged_solution: usize,
+    },
+    Forbidden,
+}
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("HTTP error: {0:?}")]
+    Http(#[from] util::http::Error),
+    #[error("JSON deserialization error: {0:?}")]
+    Deserialize(#[from] serde_json::Error),
+    #[error("solver returned custom error: {0:?}")]
+    CustomError(solvers_dto::solution::SolverError),
+}
+
+impl Error {
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Self::Http(util::http::Error::Response(err)) => err.is_timeout(),
+            _ => false,
+        }
+    }
+
+    pub fn custom_error(&self) -> Option<&solvers_dto::solution::SolverError> {
+        match self {
+            Self::CustomError(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BadOrderDetection {
+    /// Tokens that are explicitly allow- or deny-listed.
+    pub tokens_supported: HashMap<eth::TokenAddress, risk_detector::Quality>,
+    pub enable_metrics_strategy: bool,
+    pub metrics_strategy_failure_ratio: f64,
+    pub metrics_strategy_required_measurements: u32,
+    pub metrics_strategy_log_only: bool,
+    pub metrics_strategy_order_freeze_time: Duration,
+    pub metrics_strategy_cache_gc_interval: Duration,
+    pub metrics_strategy_cache_max_age: Duration,
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -696,53 +745,4 @@ mod tests {
 
         assert!(err.to_string().contains("main account must be a signer"));
     }
-}
-
-/// Controls whether or not the driver is allowed to merge multiple solutions
-/// of the same solver to produce an overall better solution.
-#[derive(Debug, Clone, Copy)]
-pub enum SolutionMerging {
-    Allowed {
-        max_orders_per_merged_solution: usize,
-    },
-    Forbidden,
-}
-
-#[derive(Debug, Error)]
-pub enum Error {
-    #[error("HTTP error: {0:?}")]
-    Http(#[from] util::http::Error),
-    #[error("JSON deserialization error: {0:?}")]
-    Deserialize(#[from] serde_json::Error),
-    #[error("solver returned custom error: {0:?}")]
-    CustomError(solvers_dto::solution::SolverError),
-}
-
-impl Error {
-    pub fn is_timeout(&self) -> bool {
-        match self {
-            Self::Http(util::http::Error::Response(err)) => err.is_timeout(),
-            _ => false,
-        }
-    }
-
-    pub fn custom_error(&self) -> Option<&solvers_dto::solution::SolverError> {
-        match self {
-            Self::CustomError(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct BadOrderDetection {
-    /// Tokens that are explicitly allow- or deny-listed.
-    pub tokens_supported: HashMap<eth::TokenAddress, risk_detector::Quality>,
-    pub enable_metrics_strategy: bool,
-    pub metrics_strategy_failure_ratio: f64,
-    pub metrics_strategy_required_measurements: u32,
-    pub metrics_strategy_log_only: bool,
-    pub metrics_strategy_order_freeze_time: Duration,
-    pub metrics_strategy_cache_gc_interval: Duration,
-    pub metrics_strategy_cache_max_age: Duration,
 }
