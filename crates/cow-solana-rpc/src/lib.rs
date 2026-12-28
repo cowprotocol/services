@@ -7,7 +7,7 @@ use {
     futures::{TryFutureExt, future},
     itertools::Itertools,
     serde::{Deserialize, Deserializer},
-    solana_account_decoder_client_types::{UiAccount, UiAccountEncoding},
+    solana_account_decoder_client_types::{UiAccount, UiAccountEncoding, UiDataSliceConfig},
     solana_rpc_client::{
         http_sender::HttpSender,
         nonblocking::rpc_client::RpcClient,
@@ -20,6 +20,7 @@ use {
             header::{HeaderName, HeaderValue, InvalidHeaderValue},
         },
         config::{
+            RpcAccountInfoConfig,
             RpcBlockConfig,
             RpcSendTransactionConfig,
             RpcSimulateTransactionAccountsConfig,
@@ -203,6 +204,39 @@ impl SolanaRPC {
                         .into_iter()
                         .zip(chunk)
                         .filter_map(|(account, key)| Some((*key, account?)))
+                        .collect::<Vec<_>>()
+                })
+        }))
+        .await?;
+        Ok(fetched.into_iter().flatten().collect())
+    }
+
+    /// The owner of each account at `keys`, without the account data.
+    /// Accounts that do not exist are absent from the map. Duplicate keys are
+    /// fetched once, and batches above the server's per-request cap are split
+    /// into parallel requests.
+    pub async fn account_owners(
+        &self,
+        keys: impl IntoIterator<Item = Pubkey>,
+    ) -> Result<HashMap<Pubkey, Pubkey>, Error> {
+        let unique: Vec<Pubkey> = keys.into_iter().unique().collect();
+        let config = RpcAccountInfoConfig {
+            encoding: Some(UiAccountEncoding::Base64),
+            data_slice: Some(UiDataSliceConfig {
+                offset: 0,
+                length: 0,
+            }),
+            ..RpcAccountInfoConfig::default()
+        };
+        let fetched = future::try_join_all(unique.chunks(MAX_MULTIPLE_ACCOUNTS).map(|chunk| {
+            self.inner
+                .get_multiple_ui_accounts_with_config(chunk, config.clone())
+                .map_ok(move |accounts| {
+                    accounts
+                        .value
+                        .into_iter()
+                        .zip(chunk)
+                        .filter_map(|(account, key)| Some((*key, account?.owner.parse().ok()?)))
                         .collect::<Vec<_>>()
                 })
         }))

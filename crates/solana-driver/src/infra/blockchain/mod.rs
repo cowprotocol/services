@@ -322,6 +322,14 @@ impl Solana {
         }
     }
 
+    /// See [`SolanaRPC::account_owners`].
+    pub async fn account_owners(
+        &self,
+        keys: impl IntoIterator<Item = Pubkey>,
+    ) -> Result<HashMap<Pubkey, Pubkey>, Error> {
+        self.rpc.account_owners(keys).await
+    }
+
     /// See [`SolanaRPC::signature_status`].
     pub async fn signature_status(
         &self,
