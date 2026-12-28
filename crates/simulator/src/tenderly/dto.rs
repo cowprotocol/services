@@ -157,9 +157,12 @@ impl TryFrom<alloy_rpc_types::eth::state::AccountOverride> for StateObject {
         value: alloy_rpc_types::eth::state::AccountOverride,
     ) -> std::result::Result<Self, Self::Error> {
         anyhow::ensure!(
-            value.nonce.is_none() && value.state.is_none(),
-            "full state and nonce overrides not supported on Tenderly",
+            value.state.is_none(),
+            "full state overrides not supported on Tenderly",
         );
+        // Nonce overrides are not supported either but they get dropped instead
+        // because pAMM overrides always carry them and contract nonces only
+        // matter for CREATE.
 
         Ok(StateObject {
             balance: value.balance,
@@ -202,4 +205,38 @@ pub struct CallTrace {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Simulation {
     pub id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, alloy_rpc_types::eth::state::AccountOverride};
+
+    #[test]
+    fn drops_nonce_but_keeps_other_overrides() {
+        let slot = B256::repeat_byte(1);
+        let object = StateObject::try_from(AccountOverride {
+            nonce: Some(1),
+            balance: Some(U256::ONE),
+            state_diff: Some(B256Map::from_iter([(slot, slot)])),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            object,
+            StateObject {
+                balance: Some(U256::ONE),
+                code: None,
+                storage: Some(B256Map::from_iter([(slot, slot)])),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_full_state_override() {
+        let result = StateObject::try_from(AccountOverride {
+            state: Some(Default::default()),
+            ..Default::default()
+        });
+        assert!(result.is_err());
+    }
 }

@@ -92,11 +92,10 @@ impl PriceEstimatorFactory {
         network: Network,
         components: Components,
     ) -> Result<Self> {
-        let (settlement_simulator, tenderly) =
-            Self::build_simulator(&args, &network, &components).await?;
+        let settlement_simulator = Self::build_simulator(&args, &network, &components).await?;
         let trade_verifier = settlement_simulator
             .as_ref()
-            .map(|simulator| Self::build_trade_verifier(&args, simulator.clone(), tenderly));
+            .map(|simulator| Self::build_trade_verifier(&args, simulator.clone()));
         Ok(Self {
             settlement_simulator,
             trade_verifier,
@@ -117,9 +116,9 @@ impl PriceEstimatorFactory {
         args: &PriceEstimation,
         network: &Network,
         components: &Components,
-    ) -> Result<(Option<SettlementSimulator>, Option<Arc<dyn tenderly::Api>>)> {
+    ) -> Result<Option<SettlementSimulator>> {
         let Some(web3) = network.simulation_web3.clone() else {
-            return Ok((None, None));
+            return Ok(None);
         };
         let web3 = web3.labeled("simulator");
 
@@ -130,7 +129,6 @@ impl PriceEstimatorFactory {
                 "price_estimation".to_string(),
                 config,
                 &components.http_factory,
-                network.chain.id().to_string(),
             )) as Arc<dyn tenderly::Api>
         });
         let settlement_contract =
@@ -146,22 +144,20 @@ impl PriceEstimatorFactory {
             args.max_gas_per_tx,
             balance_overrides,
             network.block_stream.clone(),
-            tenderly.clone(),
+            tenderly,
             simulation_overrides,
         )
         .await?;
 
-        Ok((Some(simulator), tenderly))
+        Ok(Some(simulator))
     }
 
     fn build_trade_verifier(
         args: &PriceEstimation,
         simulator: SettlementSimulator,
-        tenderly: Option<Arc<dyn tenderly::Api>>,
     ) -> Arc<dyn TradeVerifying> {
         Arc::new(TradeVerifier::new(
             simulator,
-            tenderly,
             args.quote_inaccuracy_limit.clone(),
             args.tokens_without_verification.iter().cloned().collect(),
             args.min_gas_amount_for_unverified_quotes,

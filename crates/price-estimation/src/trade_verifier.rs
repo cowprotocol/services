@@ -44,10 +44,7 @@ use {
         },
         tenderly,
     },
-    std::{
-        collections::{HashMap, HashSet},
-        sync::Arc,
-    },
+    std::collections::{HashMap, HashSet},
     tracing::instrument,
 };
 
@@ -67,7 +64,6 @@ pub trait TradeVerifying: Send + Sync + 'static {
 /// and determines a price estimate based off of that simulation.
 #[derive(Clone)]
 pub struct TradeVerifier {
-    tenderly: Option<Arc<dyn tenderly::Api>>,
     simulator: SettlementSimulator,
     quote_inaccuracy_limit: BigRational,
     tokens_without_verification: HashSet<Address>,
@@ -90,7 +86,6 @@ impl TradeVerifier {
 
     pub fn new(
         simulator: SettlementSimulator,
-        tenderly: Option<Arc<dyn tenderly::Api>>,
         quote_inaccuracy_limit: BigDecimal,
         tokens_without_verification: HashSet<Address>,
         min_gas_amount_for_unverified_quotes: u32,
@@ -102,7 +97,6 @@ impl TradeVerifier {
              ({max_gas_amount_for_unverified_quotes}) for unverified quotes"
         );
         Self {
-            tenderly,
             simulator,
             quote_inaccuracy_limit: big_decimal_to_big_rational(&quote_inaccuracy_limit),
             tokens_without_verification,
@@ -657,9 +651,9 @@ impl TradeVerifying for TradeVerifier {
         // command if the trade had some interactions and it didn't pass
         // verification
         if trade.has_execution_plan()
-            && let Some(tenderly) = &self.tenderly
-            && let Err(log_err) = tenderly.log_simulation_command(
-                swap_call.tx_request,
+            && let Err(log_err) = tenderly::log_simulation_command(
+                self.simulator.chain_id(),
+                &swap_call.tx_request,
                 swap_call.state_overrides,
                 swap_call.block.into(),
             )

@@ -156,7 +156,7 @@ mkdir -p /tmp/cow-trace
 for est in $(jq -r '.[0].text' "$SRC" | jq -sr '.[] | .["parsed.spans.estimator.name"]' | sort -u); do
   jq -r '.[0].text' "$SRC" \
   | jq -sr --arg e "$est" '.[] | select(.["parsed.spans.estimator.name"]==$e) | ._msg' \
-  | grep -oP "(?<=--data ').*?(?=' https://api\.tenderly)" \
+  | grep -oP "(?<=--data ').*?(?=' https://)" \
   > /tmp/cow-trace/$est.json
 done
 ```
@@ -452,7 +452,7 @@ Identify unknowns via reth / cast: ERC20 (`0x06fdde03 name`, `0x95d89b41 symbol`
 
 - Verifier setup + state overrides: `crates/price-estimation/src/trade_verifier/mod.rs` (`prepare_state_overrides`)
 - Verifier helper Solidity: `contracts/solidity/Solver.sol` (the `swap` / `storeBalance` / `ensureTradePreconditions` functions)
-- Resimulate-curl emitter: `crates/simulator/src/tenderly/mod.rs` (`log_simulation_request`)
+- Resimulate-curl emitter: `crates/simulator/src/tenderly/mod.rs` (`log_simulation_command`)
 
 ## Gotchas
 

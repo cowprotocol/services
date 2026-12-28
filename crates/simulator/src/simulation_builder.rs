@@ -120,8 +120,8 @@ impl SettlementSimulator {
         self.0.vault_relayer
     }
 
-    pub fn tenderly(&self) -> Option<Arc<dyn tenderly::Api>> {
-        self.0.tenderly.clone()
+    pub fn chain_id(&self) -> u64 {
+        self.0.chain_id
     }
 
     pub fn new_simulation_builder(&self) -> SimulationBuilder {
@@ -628,7 +628,7 @@ impl EthCallInputs {
                         Ok((
                             *key,
                             tenderly::dto::StateObject::try_from(value.clone())
-                                .map_err(|_| ConversionError::StateOverrides)?,
+                                .map_err(ConversionError::StateOverrides)?,
                         ))
                     })
                     .collect::<Result<_, ConversionError>>()?,
@@ -798,8 +798,8 @@ pub enum AccountOverrideRequest {
 /// into a tenderly simulation request.
 #[derive(Debug, thiserror::Error)]
 pub enum ConversionError {
-    #[error("could not convert state overrides")]
-    StateOverrides,
+    #[error("could not convert state overrides: {0}")]
+    StateOverrides(anyhow::Error),
 }
 
 /// Error returned when data needed to build the final simulation was missing,

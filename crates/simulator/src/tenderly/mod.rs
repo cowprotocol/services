@@ -36,18 +36,10 @@ pub struct TenderlyApi {
     api_base: Url,
     client: reqwest::Client,
     dashboard: Url,
-    chain_id: String,
 }
 
 #[async_trait::async_trait]
 pub trait Api: Send + Sync + 'static {
-    fn log_simulation_command(
-        &self,
-        tx: TransactionRequest,
-        overrides: StateOverride,
-        block: BlockNo,
-    ) -> Result<()>;
-
     async fn simulate(&self, request: dto::Request) -> Result<dto::Response>;
 
     /// Submits a simulation, shares it, and returns the shared Tenderly URL.
@@ -57,7 +49,7 @@ pub trait Api: Send + Sync + 'static {
 impl Tenderly {
     pub fn new(config: &TenderlyConfig, eth: Ethereum, http_factory: &HttpClientFactory) -> Self {
         Self {
-            api: TenderlyApi::new(config, http_factory, eth.chain().id().to_string()),
+            api: TenderlyApi::new(config, http_factory),
             eth,
             save_if_fails: config.save_if_fails,
             save: config.save,
@@ -75,12 +67,6 @@ impl Tenderly {
         T: Into<TransactionRequest>,
     {
         let tx = tx.into();
-        // Strip nonce: Tenderly's StateObject::try_from rejects it, and pAMM
-        // frames always carry it. Contract nonces only matter for CREATE.
-        let mut overrides = overrides.unwrap_or_default();
-        for account_override in overrides.values_mut() {
-            account_override.nonce = None;
-        }
         let request = dto::Request {
             generate_access_list: match generate_access_list {
                 GenerateAccessList::Yes => Some(true),
@@ -88,7 +74,12 @@ impl Tenderly {
             },
             save_if_fails: self.save_if_fails.then_some(true),
             save: self.save.then_some(true),
-            ..prepare_request(self.eth.chain().id().to_string(), &tx, overrides, block)?
+            ..prepare_request(
+                self.eth.chain().id().to_string(),
+                &tx,
+                overrides.unwrap_or_default(),
+                block,
+            )?
         };
 
         Ok(self
@@ -104,7 +95,6 @@ impl TenderlyApi {
     pub fn new(
         config: &configs::simulator::TenderlyConfig,
         http_factory: &HttpClientFactory,
-        chain_id: String,
     ) -> Self {
         let mut headers = reqwest::header::HeaderMap::new();
         let mut api_key =
@@ -129,19 +119,11 @@ impl TenderlyApi {
                 project = config.project
             ))
             .expect("api url is valid Url"),
-            dashboard: Url::parse(&format!(
-                "{dashboard}/{user}/{project}/",
-                dashboard = config
-                    .dashboard
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| DASHBOARD_URL.to_owned()),
-                user = config.user,
-                project = config.project
-            ))
-            .expect("dashboard url is valid Url"),
+            dashboard: config
+                .dashboard
+                .clone()
+                .unwrap_or_else(|| DASHBOARD_URL.parse().expect("dashboard url is valid Url")),
             client: http_factory.configure(|builder| builder.default_headers(headers)),
-            chain_id,
         }
     }
 
@@ -149,10 +131,9 @@ impl TenderlyApi {
         name: String,
         config: &configs::simulator::TenderlyConfig,
         http_factory: &HttpClientFactory,
-        chain_id: String,
     ) -> Instrumented {
         Instrumented {
-            inner: Self::new(config, http_factory, chain_id),
+            inner: Self::new(config, http_factory),
             name,
         }
     }
@@ -160,21 +141,6 @@ impl TenderlyApi {
 
 #[async_trait::async_trait]
 impl Api for TenderlyApi {
-    fn log_simulation_command(
-        &self,
-        tx: TransactionRequest,
-        overrides: StateOverride,
-        block: BlockNo,
-    ) -> Result<()> {
-        let request = dto::Request {
-            save: Some(true),
-            save_if_fails: Some(true),
-            ..prepare_request(self.chain_id.clone(), &tx, overrides, block)?
-        };
-        let simulate_url = crate::utils::join_url(&self.api_base, "simulate");
-        log_simulation_request(&simulate_url, &self.dashboard, request)
-    }
-
     async fn simulate(&self, request: dto::Request) -> Result<dto::Response> {
         let body = serde_json::to_string(&request).map_err(|err| Error::Other(anyhow!(err)))?;
 
@@ -197,7 +163,7 @@ impl Api for TenderlyApi {
         let response = self.simulate(request).await?;
         let id = &response.simulation.id;
         self.share_simulation(id).await?;
-        Ok(shared_simulation_url(id))
+        Ok(shared_simulation_url(&self.dashboard, id))
     }
 }
 
@@ -209,8 +175,8 @@ impl TenderlyApi {
     }
 }
 
-fn shared_simulation_url(id: &str) -> String {
-    format!("{DASHBOARD_URL}/shared/simulation/{id}")
+fn shared_simulation_url(dashboard: &Url, id: &str) -> String {
+    crate::utils::join_url(dashboard, &format!("shared/simulation/{id}")).to_string()
 }
 
 pub fn prepare_request(
@@ -254,26 +220,34 @@ pub fn prepare_request(
     })
 }
 
-pub fn log_simulation_request(
-    simulation_endpoint: &Url,
-    dashboard: &Url,
-    simulation: dto::Request,
+/// Logs a command that replays the simulation on any service implementing
+/// Tenderly's simulation API.
+pub fn log_simulation_command(
+    chain_id: u64,
+    tx: &TransactionRequest,
+    overrides: StateOverride,
+    block: BlockNo,
 ) -> Result<()> {
-    let simulation_url = crate::utils::join_url(dashboard, "simulator/$SIMULATION_ID").to_string();
-    let body = serde_json::to_string(&simulation)?;
-
-    #[rustfmt::skip]
-    tracing::debug!(
-        "resimulate by setting TENDERLY_API_KEY environment variable and running: \
-        curl -X POST -H \"X-ACCESS-KEY: $TENDERLY_API_KEY\" -H \"Content-Type: application/json\" --data '{body}' {simulation_endpoint} \
-        | jq -r \".simulation.id\" \
-        | read SIMULATION_ID; \
-        echo {simulation_url} \
-        | xargs xdg-open",
-        simulation_url = simulation_url
-    );
-
+    let request = dto::Request {
+        save: Some(true),
+        save_if_fails: Some(true),
+        ..prepare_request(chain_id.to_string(), tx, overrides, block)?
+    };
+    tracing::debug!("{}", simulation_command(&request)?);
     Ok(())
+}
+
+/// Debugging tools find the request in the logs by the leading text and the
+/// `--data '<request>' https:` part.
+fn simulation_command(request: &dto::Request) -> Result<String> {
+    let body = serde_json::to_string(request)?;
+    Ok(format!(
+        "resimulate by setting TENDERLY_API_KEY and TENDERLY_PROJECT (e.g. \
+         api.tenderly.co/api/v1/account/<user>/project/<project>) environment variables and \
+         running: curl -X POST -H \"X-ACCESS-KEY: $TENDERLY_API_KEY\" -H \"Content-Type: \
+         application/json\" --data '{body}' https://$TENDERLY_PROJECT/simulate | jq -r \
+         \".simulation.id\""
+    ))
 }
 
 #[derive(Debug)]
@@ -324,15 +298,6 @@ impl Api for Instrumented {
         result
     }
 
-    fn log_simulation_command(
-        &self,
-        tx: TransactionRequest,
-        overrides: StateOverride,
-        block: BlockNo,
-    ) -> Result<()> {
-        self.inner.log_simulation_command(tx, overrides, block)
-    }
-
     async fn simulate_and_share(&self, request: dto::Request) -> Result<String> {
         self.inner.simulate_and_share(request).await
     }
@@ -357,4 +322,45 @@ pub enum Error {
     Http(#[from] reqwest::Error),
     Revert(SimulationId),
     Other(#[from] anyhow::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, alloy_primitives::Address, alloy_rpc_types::state::AccountOverride};
+
+    #[test]
+    fn shared_links_point_to_configured_dashboard() {
+        for dashboard in ["https://txlab.example.com", "https://txlab.example.com/"] {
+            assert_eq!(
+                shared_simulation_url(&dashboard.parse().unwrap(), "some-id"),
+                "https://txlab.example.com/shared/simulation/some-id"
+            );
+        }
+    }
+
+    #[test]
+    fn simulation_command_contains_replayable_request() {
+        let account = Address::repeat_byte(1);
+        let overrides = StateOverride::from_iter([(
+            account,
+            AccountOverride {
+                nonce: Some(1),
+                balance: Some(alloy_primitives::U256::ONE),
+                ..Default::default()
+            },
+        )]);
+        let request =
+            prepare_request("1".into(), &Default::default(), overrides, 10.into()).unwrap();
+
+        let command = simulation_command(&request).unwrap();
+        assert!(command.starts_with("resimulate by setting TENDERLY_API_KEY"));
+        let (_, data) = command.split_once("--data '").unwrap();
+        let (body, _) = data.split_once("' https:").unwrap();
+        let parsed: dto::Request = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed.block_number, Some(11));
+        assert_eq!(
+            parsed.state_objects.unwrap()[&account].balance,
+            Some(alloy_primitives::U256::ONE)
+        );
+    }
 }
