@@ -269,7 +269,10 @@ impl std::fmt::Display for SentRequest {
 /// expectation moved by `slippageBps`. A swap that lands short within that
 /// bound still executes: a sell then pays the gap out of the buy-mint buffer
 /// and a buy swaps it out of the payer's sell ATA, and the settlement
-/// reverts when they hold less.
+/// reverts when they hold less. The swap of an order buying native SOL pays
+/// into the payer's wSOL ATA instead of a buffer, so the payer's own SOL
+/// covers the gap, up to the driver's `max-native-shortfall-bps`. A larger
+/// gap reverts the settlement.
 fn parse_quote(raw: serde_json::Value, destination: Pubkey) -> Result<Quote, Error> {
     let amounts = dto::QuoteAmounts::deserialize(&raw)
         .map_err(|err| Error::BadResponse(format!("quote: {err}")))?;
