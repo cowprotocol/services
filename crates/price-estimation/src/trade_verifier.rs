@@ -44,7 +44,10 @@ use {
         },
         tenderly,
     },
-    std::collections::{HashMap, HashSet},
+    std::{
+        collections::{HashMap, HashSet},
+        num::NonZeroU32,
+    },
     tracing::instrument,
 };
 
@@ -69,6 +72,7 @@ pub struct TradeVerifier {
     tokens_without_verification: HashSet<Address>,
     min_gas_amount_for_unverified_quotes: u32,
     max_gas_amount_for_unverified_quotes: u32,
+    replay_log_interval: NonZeroU32,
 }
 
 impl TradeVerifier {
@@ -90,6 +94,7 @@ impl TradeVerifier {
         tokens_without_verification: HashSet<Address>,
         min_gas_amount_for_unverified_quotes: u32,
         max_gas_amount_for_unverified_quotes: u32,
+        replay_log_interval: NonZeroU32,
     ) -> Self {
         assert!(
             min_gas_amount_for_unverified_quotes <= max_gas_amount_for_unverified_quotes,
@@ -102,6 +107,7 @@ impl TradeVerifier {
             tokens_without_verification,
             min_gas_amount_for_unverified_quotes,
             max_gas_amount_for_unverified_quotes,
+            replay_log_interval,
         }
     }
 
@@ -651,6 +657,7 @@ impl TradeVerifying for TradeVerifier {
         // command if the trade had some interactions and it didn't pass
         // verification
         if trade.has_execution_plan()
+            && rand::random_ratio(1, self.replay_log_interval.get())
             && let Err(log_err) = tenderly::log_simulation_command(
                 self.simulator.chain_id(),
                 &swap_call.tx_request,

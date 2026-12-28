@@ -31,7 +31,11 @@ use {
     observe::redact::PartiallyRedactedUrl,
     rate_limit::RateLimiter,
     simulator::{self, simulation_builder::SettlementSimulator, tenderly},
-    std::{collections::HashMap, num::NonZeroUsize, sync::Arc},
+    std::{
+        collections::HashMap,
+        num::{NonZeroU32, NonZeroUsize},
+        sync::Arc,
+    },
     token_info::{DenyListedTokens, TokenInfoFetching},
 };
 
@@ -162,6 +166,10 @@ impl PriceEstimatorFactory {
             args.tokens_without_verification.iter().cloned().collect(),
             args.min_gas_amount_for_unverified_quotes,
             args.max_gas_amount_for_unverified_quotes,
+            match args.state_override_stream {
+                Some(_) => args.quote_replay_log_interval,
+                None => NonZeroU32::MIN,
+            },
         ))
     }
 

@@ -4,7 +4,7 @@ use {
     bigdecimal::BigDecimal,
     serde::Deserialize,
     serde_ext::Env,
-    std::{str::FromStr, time::Duration},
+    std::{num::NonZeroU32, str::FromStr, time::Duration},
     url::Url,
 };
 
@@ -118,6 +118,13 @@ pub struct PriceEstimation {
     #[serde(default)]
     pub state_override_stream: Option<crate::simulator::StateOverrideStream>,
 
+    /// With a `state_override_stream` only 1 in this many failed quotes,
+    /// picked at random, gets the command to replay its simulation logged.
+    /// The streamed overrides make those logs very large. Without a stream
+    /// every failed quote gets logged.
+    #[serde(default = "default_quote_replay_log_interval")]
+    pub quote_replay_log_interval: NonZeroU32,
+
     /// The CoinGecko native price configuration.
     pub coin_gecko: Option<CoinGeckoConfig>,
 
@@ -130,6 +137,7 @@ impl Default for PriceEstimation {
         Self {
             tenderly: Default::default(),
             state_override_stream: Default::default(),
+            quote_replay_log_interval: default_quote_replay_log_interval(),
             price_estimation_rate_limiter: None,
             amount_to_estimate_prices_with: None,
             one_inch: Default::default(),
@@ -159,6 +167,10 @@ impl crate::test_util::TestDefault for PriceEstimation {
             ..Default::default()
         }
     }
+}
+
+const fn default_quote_replay_log_interval() -> NonZeroU32 {
+    NonZeroU32::new(10).unwrap()
 }
 
 fn default_coin_gecko_url() -> Url {
@@ -326,6 +338,14 @@ mod tests {
         assert!(config.tokens_without_verification.is_empty());
         assert_eq!(config.min_gas_amount_for_unverified_quotes, 0);
         assert_eq!(config.max_gas_amount_for_unverified_quotes, u32::MAX);
+        assert_eq!(config.quote_replay_log_interval.get(), 10);
+    }
+
+    #[test]
+    fn deserialize_quote_replay_log_interval() {
+        let config: PriceEstimation = toml::from_str("quote-replay-log-interval = 1").unwrap();
+        assert_eq!(config.quote_replay_log_interval.get(), 1);
+        assert!(toml::from_str::<PriceEstimation>("quote-replay-log-interval = 0").is_err());
     }
 
     #[test]
