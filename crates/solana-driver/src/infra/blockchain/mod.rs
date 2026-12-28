@@ -82,9 +82,12 @@ async fn keep_sending_transaction(
     endpoint: &SolanaRPC,
     transaction: &VersionedTransaction,
 ) -> Error {
-    if let Err(err) = endpoint.send_transaction_once(transaction).await {
-        tracing::debug!(?err, "transaction rejected");
-        return err;
+    match endpoint.send_transaction_once(transaction).await {
+        Ok(signature) => tracing::debug!(%signature, "transaction sent"),
+        Err(err) => {
+            tracing::debug!(?err, "transaction rejected");
+            return err;
+        }
     }
     loop {
         tokio::time::sleep(RESEND_INTERVAL).await;
@@ -278,6 +281,7 @@ impl Solana {
         transaction: &VersionedTransaction,
     ) -> Result<Signature, Error> {
         let signature = self.rpc.send_transaction_once(transaction).await?;
+        tracing::debug!(%signature, "transaction sent");
         loop {
             tokio::time::sleep(RESEND_INTERVAL).await;
             if let Some(outcome) = self.rpc.signature_status(&signature).await? {
