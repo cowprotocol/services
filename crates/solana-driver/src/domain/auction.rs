@@ -343,10 +343,13 @@ impl Order {
 
     /// The native value the order sells over the native value it asks for,
     /// like the EVM driver's `ExternalPrice`. The higher, the likelier the
-    /// order is to fill. 0 when either token has no price.
+    /// order is to fill. 0 when either token has no positive price.
     fn limit_to_native(&self, native_prices: &HashMap<Pubkey, u64>) -> f64 {
         let value = |token, amount: u64| {
-            let price = *native_prices.get(token)?;
+            let price = native_prices
+                .get(token)
+                .copied()
+                .filter(|price| *price > 0)?;
             Some(amount as f64 * price as f64)
         };
         match (
@@ -1043,7 +1046,8 @@ mod tests {
     }
 
     /// Each order sells 1000. In native value, order 1 asks for 1100 and
-    /// order 3 for 1000. Order 2 buys a token without a price.
+    /// order 3 for 1000. Order 2 buys a token without a price, order 4 one
+    /// priced at 0.
     #[test]
     fn the_best_limit_price_gets_the_balance_first() {
         let buying = |uid, buy_token, buy_amount| Order {
@@ -1055,11 +1059,16 @@ mod tests {
             buying(1, 0x45, 110),
             buying(2, 0x46, 1),
             buying(3, 0x44, 1_000),
+            buying(4, 0x47, 1),
         ]);
-        auction.native_prices =
-            HashMap::from([(pubkey(0x33), 1), (pubkey(0x44), 1), (pubkey(0x45), 10)]);
+        auction.native_prices = HashMap::from([
+            (pubkey(0x33), 1),
+            (pubkey(0x44), 1),
+            (pubkey(0x45), 10),
+            (pubkey(0x47), 0),
+        ]);
         auction.split_sell_balances();
-        assert_eq!(sells(&auction), [(3, 1_000), (1, 0), (2, 0)]);
+        assert_eq!(sells(&auction), [(3, 1_000), (1, 0), (2, 0), (4, 0)]);
     }
 
     #[test]
