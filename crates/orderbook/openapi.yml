@@ -898,7 +898,7 @@ components:
             Describes the error, if the order placement was not successful. This
             could happen, for example, if the `validTo` is too high, or the
             order's app data is unknown. Such an order can't be filled, so its
-            `status` is `cancelled`.
+            `status` is `cancelled`. The field is `null` if there was no error.
           type: string
           nullable: true
           enum:
