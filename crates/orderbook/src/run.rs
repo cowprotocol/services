@@ -494,6 +494,7 @@ pub async fn run(config: Configuration, reloaded: Option<watch::Receiver<Arc<Con
         app_data.clone(),
         volume_fees,
         token_info_fetcher.clone(),
+        *native_token.address(),
     )
     .with_verified_quoter(verified_quoter.clone())
     .with_fast_quoter(fast_quoter)
