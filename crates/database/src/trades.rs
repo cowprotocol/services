@@ -139,37 +139,42 @@ LIMIT 1
 
 /// Trades filtered by `owner`.
 ///
-/// "Owner" is spread across three tables depending on the order type, so we
-/// gather candidate `(block_number, log_index)` pairs from each source
-/// separately and hydrate the paged result at the outer level. This keeps the
-/// per-row work in the settlement lateral, metadata joins and outer sort
-/// proportional to the page size instead of `3 * (limit + offset)`.
+/// The order uid contains the owner, except for onchain orders, where the user
+/// is the `onchain_placed_orders.sender`. We gather candidate
+/// `(block_number, log_index)` pairs from both sources separately and hydrate
+/// the paged result at the outer level. This keeps the per-row work in the
+/// settlement lateral, metadata joins and outer sort proportional to the page
+/// size instead of `2 * (limit + offset)`.
 pub fn trades_by_owner<'a>(
     ex: &'a mut PgConnection,
     owner: &'a Address,
     offset: i64,
     limit: i64,
 ) -> instrument::Instrumented<impl Future<Output = Result<Vec<TradesQueryRow>, sqlx::Error>>> {
-    // The three candidate branches are mutually disjoint on
-    // `(block_number, log_index)`: offchain orders encode the owner in
+    // The two candidate branches are mutually disjoint on
+    // `(block_number, log_index)`: offchain and JIT orders encode the owner in
     // `uid[32:52]`, onchain orders identify the user via
     // `onchain_placed_orders.sender` (where `uid[32:52]` is the placement
-    // contract, not the user), and `jit_orders` uids never appear in `orders`
-    // or `onchain_placed_orders`. `DISTINCT` in the page CTE is defense in
-    // depth for edge cases where those assumptions might not hold.
+    // contract, not the user). `DISTINCT` in the page CTE is defense in depth
+    // for edge cases where those assumptions might not hold.
     //
-    // The `jit_uids` MATERIALIZED CTE in branch 3 forces the planner to first
-    // resolve the JIT uids owned by the user, then join to `trades` by uid.
-    // Without the fence, the planner may pick the opposite order (scan
-    // `trades`, filter by `jit_orders.owner`), which becomes catastrophic for
-    // owners with many JIT trades since it iterates the entire `trades` table.
+    // The first branch walks the owner's trades from the newest one via the
+    // `trades_owner_covering` index and stops after `limit + offset` trades
+    // with a known order. The `UNION ALL` inside `EXISTS` keeps the planner
+    // from turning the check into a join, which could read the owner's whole
+    // history for every page. `jit_orders` comes first because it's much
+    // smaller than `orders`, so a lookup that finds nothing there is cheap.
     const QUERY: &str = const_format::concatcp!(
         r#"
 WITH candidates AS (
     (SELECT t.block_number, t.log_index
      FROM trades t
-     JOIN orders o ON o.uid = t.order_uid
      WHERE substring(t.order_uid, 33, 20) = $1
+     AND EXISTS (
+        SELECT 1 FROM jit_orders j WHERE j.uid = t.order_uid
+        UNION ALL
+        SELECT 1 FROM orders o WHERE o.uid = t.order_uid
+     )
      ORDER BY t.block_number DESC, t.log_index DESC
      LIMIT $2 + $3)
     UNION ALL
@@ -178,15 +183,6 @@ WITH candidates AS (
      JOIN orders o ON o.uid = op.uid
      JOIN trades t ON t.order_uid = op.uid
      WHERE op.sender = $1
-     ORDER BY t.block_number DESC, t.log_index DESC
-     LIMIT $2 + $3)
-    UNION ALL
-    (WITH jit_uids AS MATERIALIZED (
-        SELECT DISTINCT uid FROM jit_orders WHERE owner = $1
-     )
-     SELECT t.block_number, t.log_index
-     FROM jit_uids
-     JOIN trades t ON t.order_uid = jit_uids.uid
      ORDER BY t.block_number DESC, t.log_index DESC
      LIMIT $2 + $3)
 ),
@@ -620,7 +616,7 @@ mod tests {
     ///
     /// Also asserts that a JIT order re-observed at a different
     /// `(block_number, log_index)` does not duplicate the trade in the
-    /// result: the JIT branch's `SELECT DISTINCT uid` collapses the two rows.
+    /// result.
     #[tokio::test]
     #[ignore]
     async fn postgres_trades_by_owner_finds_jit_orders() {
@@ -1309,9 +1305,63 @@ mod tests {
         assert_eq!(result, expected_trades);
     }
 
+    /// One page can mix trades of `orders` and `jit_orders`, and a trade
+    /// without an order in either table must not take up space in it.
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_trades_by_owner_pagination_across_order_tables() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        let users_and_orders = generate_owners_and_order_ids(&[6]).await;
+        let (owner, uids) = &users_and_orders[0];
+        for (block, uid) in uids.iter().enumerate() {
+            let event_index = EventIndex {
+                block_number: block.try_into().unwrap(),
+                log_index: 0,
+            };
+            // Blocks 0 and 3 settle an API order, 1 and 4 a JIT order, 2 and 5
+            // an order that is in neither table.
+            match block % 3 {
+                0 => {
+                    add_order_and_trade(&mut db, *owner, *uid, event_index, None, None).await;
+                }
+                1 => {
+                    let jit_order = crate::jit_orders::JitOrder {
+                        block_number: event_index.block_number,
+                        log_index: event_index.log_index,
+                        uid: *uid,
+                        owner: *owner,
+                        ..Default::default()
+                    };
+                    crate::jit_orders::insert(&mut db, &[jit_order])
+                        .await
+                        .unwrap();
+                    add_trade(&mut db, *owner, *uid, event_index, None, None).await;
+                }
+                _ => {
+                    add_trade(&mut db, *owner, *uid, event_index, None, None).await;
+                }
+            }
+        }
+
+        for (offset, expected_blocks) in [(0, vec![4, 3]), (2, vec![1, 0]), (4, vec![])] {
+            let page = trades_by_owner(&mut db, owner, offset, 2)
+                .into_inner()
+                .await
+                .unwrap();
+            assert_eq!(
+                page.iter().map(|t| t.block_number).collect::<Vec<_>>(),
+                expected_blocks,
+                "offset {offset}"
+            );
+        }
+    }
+
     /// A JIT uid re-observed in `jit_orders` must not fill the per-branch
     /// `LIMIT offset+limit` with duplicates and drop a distinct trade of the
-    /// same owner. Fails without the branch's `SELECT DISTINCT uid`.
+    /// same owner.
     #[tokio::test]
     #[ignore]
     async fn postgres_trades_by_owner_jit_distinct_survives_pagination() {
@@ -1378,9 +1428,8 @@ mod tests {
         )
         .await;
 
-        // Page of 2 must hold both trades. Without the `DISTINCT` the
-        // duplicated uid yields [10, 10], fills `LIMIT 2`, and drops
-        // block 5.
+        // Page of 2 must hold both trades. A join on `jit_orders` would yield
+        // [10, 10], fill `LIMIT 2`, and drop block 5.
         let mut rows = trades_by_owner(&mut db, &owner, 0, 2)
             .into_inner()
             .await
