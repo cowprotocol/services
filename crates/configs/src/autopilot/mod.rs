@@ -11,7 +11,6 @@ use {
             trusted_tokens::TrustedTokensConfig,
         },
         balance_cache::BalanceCacheConfig,
-        banned_users::BannedUsersConfig,
         database::DatabasePoolConfig,
         fee_engine::FeeEngineConfig,
         http_client::HttpClient,
@@ -71,9 +70,7 @@ pub struct Configuration {
     /// Solver drivers to dispatch auctions to.
     pub drivers: Vec<Solver>,
 
-    /// Protocol fee rules and the partner fee cap. Absent, no order pays a
-    /// fee.
-    #[serde(default)]
+    /// Protocol fee rules, the partner fee cap and the USD reference token.
     pub fee_engine: FeeEngineConfig,
 
     /// Describes how per-order penalty caps should be calculated (CIP-87).
@@ -92,7 +89,7 @@ pub struct Configuration {
 
     /// Configuration for order validation rules.
     #[serde(default)]
-    pub banned_users: BannedUsersConfig,
+    pub banned_users: banned_users::Config<Address>,
 
     /// Configuration for uploading auction instances to S3.
     /// If absent, S3 uploads are disabled.
@@ -237,7 +234,7 @@ impl Configuration {
         Self {
             shared: Default::default(),
             drivers: vec![],
-            fee_engine: Default::default(),
+            fee_engine: FeeEngineConfig::test_default(),
             penalty_cap: Default::default(),
             trusted_tokens: Default::default(),
             order_events_cleanup: Default::default(),
@@ -272,7 +269,7 @@ impl Configuration {
         Self {
             shared: Default::default(),
             drivers: vec![Solver::test(name, solver_address)],
-            fee_engine: Default::default(),
+            fee_engine: FeeEngineConfig::test_default(),
             penalty_cap: Default::default(),
             trusted_tokens: Default::default(),
             order_events_cleanup: Default::default(),
@@ -387,6 +384,9 @@ mod tests {
         eviction-time = "10s"
         refresh-cooldown = "1.2s"
 
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
         [fee-engine.partner-fees]
         max-volume-bps = 500
 
@@ -398,7 +398,15 @@ mod tests {
 
         let config: Configuration = toml::from_str(toml).unwrap();
 
-        assert!(config.fee_engine.rules.is_some() && config.fee_engine.partner_fees.is_some());
+        let fee_engine = &config.fee_engine;
+        assert!(fee_engine.rules.is_some() && fee_engine.partner_fees.is_some());
+
+        // A `[fee-engine]` section without `usd-reference-token` must not load.
+        let without_usd = toml.replace(
+            "usd-reference-token = \"0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48\"",
+            "",
+        );
+        assert!(toml::from_str::<Configuration>(&without_usd).is_err());
 
         assert_eq!(config.drivers.len(), 2);
         assert_eq!(config.drivers[0].name, "solver1");
@@ -484,6 +492,9 @@ mod tests {
 
         [order-quoting]
         price-estimation-drivers = []
+
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
         "#;
 
         let config: Configuration = toml::from_str(toml).unwrap();

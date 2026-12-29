@@ -4,36 +4,22 @@ use {
     serde::{Deserialize, Serialize},
 };
 
-pub const fn default_max_partner_fee() -> FeeFactor {
-    FeeFactor::new(0.01)
-}
-
 /// Protocol fee configuration: which fee model to apply per order class.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct FeePoliciesConfig {
     /// Describes how the protocol fees should be calculated.
     #[serde(default)]
     pub policies: Vec<FeePolicy>,
 
-    /// Maximum partner fee allowed. If the partner fee specified is greater
-    /// than this maximum, the partner fee will be capped.
-    #[serde(default = "default_max_partner_fee")]
-    pub max_partner_fee: FeeFactor,
+    /// The share of an order's volume that its partner fees may take
+    /// together. Without it no partner fee is charged.
+    #[serde(default)]
+    pub max_partner_fee: Option<FeeFactor>,
 
     /// Fee policies that will become effective at a future timestamp.
     #[serde(default)]
     pub upcoming_policies: UpcomingFeePolicies,
-}
-
-impl Default for FeePoliciesConfig {
-    fn default() -> Self {
-        Self {
-            policies: Default::default(),
-            max_partner_fee: default_max_partner_fee(),
-            upcoming_policies: Default::default(),
-        }
-    }
 }
 
 /// A fee policy to be used for orders based on its class.
@@ -145,7 +131,7 @@ mod tests {
         let toml = "";
         let config: FeePoliciesConfig = toml::from_str(toml).unwrap();
         assert!(config.policies.is_empty());
-        assert_eq!(config.max_partner_fee.get(), 0.01);
+        assert!(config.max_partner_fee.is_none());
         assert!(config.upcoming_policies.policies.is_empty());
         assert!(config.upcoming_policies.effective_from_timestamp.is_none());
     }
@@ -172,7 +158,7 @@ mod tests {
         "#;
         let config: FeePoliciesConfig = toml::from_str(toml).unwrap();
         assert_eq!(config.policies.len(), 2);
-        assert_eq!(config.max_partner_fee.get(), 0.005);
+        assert_eq!(config.max_partner_fee.unwrap().get(), 0.005);
         assert_eq!(config.upcoming_policies.policies.len(), 1);
         assert!(config.upcoming_policies.effective_from_timestamp.is_some());
     }

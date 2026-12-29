@@ -179,7 +179,8 @@ components:
             The network fee of settling the quoted route, in lamports: the
             signature fee plus the priority fee the driver would pay at the
             solution's compute unit estimate, or at the runtime's ceiling when
-            the engine sent none. The amounts are not reduced by it.
+            the engine sent none, plus the bundle tip if the driver sends
+            bundles. The amounts are not reduced by it.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
         transaction:
@@ -292,6 +293,13 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/FeePolicy"
+        penaltyCapNative:
+          description: |-
+            The most the solver can be penalized for winning the order but
+            failing to execute it (CIP-87), in lamports. The driver forwards
+            it to the engine. Absent when the autopilot computes no caps.
+          allOf:
+            - $ref: "#/components/schemas/TokenAmount"
       required:
         - uid
         - owner
@@ -306,6 +314,14 @@ components:
         - partiallyFillable
         - orderPda
         - appData
+    FeeOrigin:
+      description: >
+        Who a protocol fee benefits. Missing means `protocol`. The solver's own
+        fee is not part of the API. Both origins take the same fee math.
+      type: string
+      enum:
+        - protocol
+        - partner
     FeePolicy:
       description: |-
         A protocol fee policy, keyed by its kind. A factor outside `[0, 1)`
@@ -329,6 +345,8 @@ components:
               description: Never take more than this share of the order's volume.
               type: number
               example: 0.01
+            origin:
+              $ref: "#/components/schemas/FeeOrigin"
           required:
             - factor
             - maxVolumeFactor
@@ -350,6 +368,8 @@ components:
               example: 0.01
             quote:
               $ref: "#/components/schemas/Quote"
+            origin:
+              $ref: "#/components/schemas/FeeOrigin"
           required:
             - factor
             - maxVolumeFactor
@@ -368,6 +388,8 @@ components:
                 order, the sell amount of a buy order.
               type: number
               example: 0.001
+            origin:
+              $ref: "#/components/schemas/FeeOrigin"
           required:
             - factor
       required:
@@ -498,6 +520,8 @@ components:
             Sponsored order creations the settlement depends on, already signed
             by their owners and countersigned by the funder. The driver lands
             them before the settlement, which reads the order PDAs they create.
+            It either sends them first or puts them ahead of the settlement in
+            one bundle.
           type: array
           items:
             $ref: "#/components/schemas/Transaction"

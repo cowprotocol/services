@@ -43,9 +43,31 @@ submission-deadline-slots = 25
 # [fee-policies]. A policy applies to market orders (the linked quote meets
 # the order's limit), to limit orders, or to any order. Without the section
 # no order carries a policy.
+[fee-policies]
+# The share of an order's volume that the partner fees its app data asks for
+# may take together. Without it no partner fee is charged.
+max-partner-fee = 0.01
+
 [[fee-policies.policies]]
 kind.volume = { factor = 0.001 }
 order-class = "any"
+
+# Per-order penalty caps (CIP-87), read like the EVM autopilot's
+# [penalty-cap] with mints for tokens. A cap is a fraction of the order's
+# volume, bounded by a USD amount converted at the reference token's native
+# price. Without the section no order carries a cap.
+# [penalty-cap]
+# default-factor = 0.0004
+# absolute-cap-usd = 20
+# usd-reference-token = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+#
+# Orders trading within a bucket (e.g. correlated tokens) use its factor.
+# [[penalty-cap.overrides]]
+# factor = 0.00001
+# tokens = [
+#     "So11111111111111111111111111111111111111112",
+#     "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn",
+# ]
 
 # Periodic deletion of expired quotes and of order events older than
 # cleanup-threshold. The defaults:
@@ -56,6 +78,9 @@ order-class = "any"
 [[drivers]]
 name = "baseline"
 url = "http://localhost:11088"
+# The key the driver settles with. Its solutions under any other key are
+# dropped.
+address = "9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"
 
 # Native price lookups for auction tokens. Sources are listed by stage: a
 # lookup asks a stage's sources at once, adds the next stage while fewer
@@ -67,6 +92,8 @@ ttl = "30s"
 results-required = 2
 # Lamports a driver source sells per probe quote.
 driver-probe-lamports = 10000000
+# How long a driver source may take to answer one probe quote.
+driver-probe-timeout = "5s"
 # Entries read like the EVM autopilot's. A Driver is quoted through its
 # regular /quote route, its url includes the solver path like the [[drivers]]
 # entries, and its solver must answer sell orders: the probe sells a fixed
@@ -100,3 +127,26 @@ filter = "info,autopilot_svm=debug"
 # only in losing solutions, at most one per owner. The funder pays for each,
 # and the order may never fill. Zero, the default, sends none.
 # max-displaced-creations = 10
+
+# Banned users. An order stays out of every auction when its owner, its
+# receiver, its buy token account, or the wallet that gets the payout is
+# banned. Omit the section to ban no account.
+# [banned-users]
+# Accounts that are always banned.
+# addresses = ["9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"]
+# Most addresses cached for Hermod. Defaults to 10000.
+# max-cache-size = 10000
+# Hermod (zeroShadow) sanctioned address checker. Omit the section to ban
+# only the accounts in the list.
+# [banned-users.hermod]
+# url = "http://hermod:3000"
+# Per-customer key that hides the addresses sent to Hermod. A value that
+# starts with % is read from that environment variable.
+# hmac-key = "%HERMOD_HMAC_KEY"
+# Bearer token, if the Hermod agent was started with API_KEY set.
+# api-key = "%HERMOD_API_KEY"
+# How often the cached addresses are checked again. Defaults to 5s.
+# refresh-interval = "5s"
+# An address that nobody requested for this long leaves the cache. Defaults
+# to 1m.
+# max-idle = "1m"

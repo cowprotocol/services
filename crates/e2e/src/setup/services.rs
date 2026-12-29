@@ -23,6 +23,7 @@ use {
             native_price::NativePriceConfig,
             run_loop::RunLoopConfig,
         },
+        fee_engine::FeeEngineConfig,
         native_price_estimators::{NativePriceEstimator, NativePriceEstimators},
         order_quoting::{ExternalSolver, OrderQuoting},
         shared::{GasEstimatorType, SharedConfig},
@@ -165,6 +166,15 @@ impl<'a> Services<'a> {
         }
     }
 
+    /// `fee_engine` with the USDC of the test chain as the USD reference
+    /// token if it names the zero address of `FeeEngineConfig::test_default`.
+    fn fee_engine_config(&self, mut fee_engine: FeeEngineConfig) -> FeeEngineConfig {
+        if fee_engine.usd_reference_token.is_zero() {
+            fee_engine.usd_reference_token = self.contracts.usdc;
+        }
+        fee_engine
+    }
+
     /// Start the autopilot service in a background task.
     /// Uses [`Self::min_solve_deadline`] as the per-auction solve deadline.
     /// Allows to externally control the shutdown of autopilot.
@@ -182,6 +192,7 @@ impl<'a> Services<'a> {
 
         let config = configs::autopilot::Configuration {
             shared: self.shared_config(),
+            fee_engine: self.fee_engine_config(config.fee_engine),
             ethflow: EthflowConfig {
                 contracts: ethflow_contracts,
                 ..config.ethflow
@@ -217,10 +228,25 @@ impl<'a> Services<'a> {
     pub async fn start_api(&self, config: configs::orderbook::Configuration) {
         let config = configs::orderbook::Configuration {
             shared: self.shared_config(),
+            fee_engine: self.fee_engine_config(config.fee_engine),
             ..config
         };
 
-        tokio::task::spawn(orderbook::run(config));
+        // With `[[dynamic-config]]` sections, the orderbook follows the
+        // overrides as it does when it is started from a configuration file.
+        let reloaded = match config.dynamic_config.as_slice() {
+            [] => None,
+            dynamic => Some(
+                dynamic_config::spawn(
+                    dynamic,
+                    toml::Table::try_from(&config).expect("the configuration is TOML"),
+                    configs::orderbook::Configuration::from_table,
+                )
+                .await
+                .expect("failed to start reloading the configuration"),
+            ),
+        };
+        tokio::task::spawn(orderbook::run(config, reloaded));
 
         Self::wait_for_api_to_come_up().await;
     }

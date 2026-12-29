@@ -5,7 +5,7 @@ use {
             competition::{self},
             liquidity,
         },
-        infra::Solver,
+        infra::{Solver, observe},
     },
     alloy::primitives::Bytes,
     app_data::AppDataHash,
@@ -23,6 +23,8 @@ use {
 pub struct Solutions(Vec<solvers_dto::solution::Solution>);
 
 impl Solutions {
+    /// Converts the solver's solutions into domain solutions. A solution that
+    /// fails to convert is discarded on its own, the others are kept.
     // Deprecated External/Internal JIT balance arms are retained for wire
     // compatibility; solvers no longer return them in practice.
     #[allow(deprecated)]
@@ -33,7 +35,8 @@ impl Solutions {
         weth: eth::WrappedNativeToken,
         solver: Solver,
         flashloan_hints: &HashMap<competition::order::Uid, domain::flashloan::Flashloan>,
-    ) -> Result<Vec<competition::Solution>, super::Error> {
+    ) -> Vec<competition::Solution> {
+        let ids: Vec<u64> = self.0.iter().map(|solution| solution.id).collect();
         self.0
             .into_iter()
             .map(|solution| {
@@ -263,6 +266,12 @@ impl Solutions {
                         super::Error(format!("invalid jit trade: {err}"))
                     }
                 })
+            })
+            .zip(ids)
+            .filter_map(|(solution, id)| {
+                solution
+                    .inspect_err(|err| observe::invalid_solution(solver.name(), id, err))
+                    .ok()
             })
             .collect()
     }

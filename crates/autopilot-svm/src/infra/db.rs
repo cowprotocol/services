@@ -3,7 +3,7 @@
 use {
     crate::domain::{
         auction::{Order, OrderKind},
-        fee::{FeePolicy, Quote},
+        fee::{FeePolicy, Origin, PolicyWithOrigin, Quote},
     },
     anyhow::{Context, Result},
     bigdecimal::{BigDecimal, ToPrimitive},
@@ -11,7 +11,7 @@ use {
     chrono::{DateTime, Utc},
     database::{
         byte_array::ByteArray,
-        solana::{OrderEventLabel, PolicyKind},
+        solana::{OrderEventLabel, PolicyKind, PolicyOrigin},
     },
     sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder},
     std::time::Duration,
@@ -19,6 +19,10 @@ use {
 
 /// The channel the schema's `solana.settlements` trigger notifies.
 pub const SETTLEMENT_FINALIZED_CHANNEL: &str = "solana_settlement_finalized";
+
+/// Fee policies per `INSERT`. A statement binds at most `u16::MAX` values and
+/// a policy takes 9.
+const FEE_POLICIES_CHUNK: usize = u16::MAX as usize / 9;
 
 /// Tables the `autopilot_table_rows` gauge counts exactly.
 const TABLES: &[&str] = &[
@@ -48,7 +52,8 @@ const LARGE_TABLES: &[&str] = &[
 ];
 
 /// The `solana.orders` columns auction assembly reads, with the quote
-/// `solana.order_quotes` links the order to.
+/// `solana.order_quotes` links the order to and the document
+/// `solana.app_data` stores under its app data hash.
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct OrderRow {
     pub uid: ByteArray<32>,
@@ -72,6 +77,7 @@ pub struct OrderRow {
     pub quote_buy_amount: Option<BigDecimal>,
     pub quote_execution_cost: Option<BigDecimal>,
     pub quote_solver: Option<ByteArray<32>>,
+    pub full_app_data: Option<Vec<u8>>,
 }
 
 /// Orders open for solving: unexpired, settleable by a driver, not cancelled
@@ -100,10 +106,12 @@ SELECT o.uid, o.owner, o.receiver, o.sell_token, o.buy_token, o.sell_token_accou
        q.sell_amount AS quote_sell_amount,
        q.buy_amount AS quote_buy_amount,
        q.execution_cost AS quote_execution_cost,
-       q.solver AS quote_solver
+       q.solver AS quote_solver,
+       a.full_app_data
 FROM solana.orders o
 LEFT JOIN solana.order_pda p ON p.order_uid = o.uid
 LEFT JOIN solana.order_quotes q ON q.order_uid = o.uid
+LEFT JOIN solana.app_data a ON a.contract_app_data = o.app_data
 WHERE o.valid_to >= $1
   AND NOT o.quote_pending
   AND NOT COALESCE(p.is_reorged, false)
@@ -341,7 +349,7 @@ WHERE auction_id = $1 AND solver = $2 AND solution_uid = $3
 }
 
 /// Record a winner skipped before dispatch as a window already closed as
-/// rejected. No transaction went out, so its orders are not in flight.
+/// skipped. No transaction went out, so its orders are not in flight.
 pub async fn skip_settlement_window(
     ex: impl PgExecutor<'_>,
     auction_id: i64,
@@ -355,7 +363,7 @@ pub async fn skip_settlement_window(
 INSERT INTO solana.settlement_executions
     (auction_id, solver, solution_uid, start_timestamp, end_timestamp, start_slot, end_slot,
      deadline_slot, outcome)
-VALUES ($1, $2, $3, now(), now(), $4, $4, $5, 'rejected')
+VALUES ($1, $2, $3, now(), now(), $4, $4, $5, 'skipped')
 ON CONFLICT (auction_id, solver, solution_uid) DO NOTHING
     "#;
     sqlx::query(QUERY)
@@ -475,8 +483,9 @@ pub async fn open_window_auction_ids(ex: impl PgExecutor<'_>) -> Result<Vec<i64>
 
 /// Orders inside a winning solution whose settlement may still land by its
 /// deadline: the indexer has not processed the deadline slot, no settlement
-/// of the auction traded the order, and no `rejected` or `reverted` window
-/// says the solution never went out or already failed on chain.
+/// of the auction traded the order, and no `rejected`, `skipped` or
+/// `reverted` window says the solution never went out or already failed on
+/// chain.
 /// `processed_slot` is the slot the indexer has processed up to. Landing is
 /// checked per order through the settlement's trades:
 /// `settlements.solution_uid` is written only when the window closes, and
@@ -503,7 +512,7 @@ WHERE ca.deadline_slot > $1
   AND NOT EXISTS (
       SELECT 1 FROM solana.settlement_executions se
       WHERE se.auction_id = ca.id AND se.solution_uid = ps.uid
-        AND se.outcome IN ('rejected', 'reverted')
+        AND se.outcome IN ('rejected', 'skipped', 'reverted')
   )
     "#;
     sqlx::query_scalar(QUERY)
@@ -586,11 +595,14 @@ pub struct Competition {
     pub order_uids: Vec<Vec<u8>>,
     pub price_tokens: Vec<Vec<u8>>,
     pub price_values: Vec<BigDecimal>,
+    /// The penalty cap of each order in lamports, aligned with `order_uids`.
+    /// `None` when penalty caps are not configured.
+    pub penalty_caps_native: Option<Vec<BigDecimal>>,
     pub solutions: Vec<ProposedSolution>,
     pub reference_scores: Vec<ReferenceScore>,
     /// The policies of every order a ranked solution trades, in application
     /// order.
-    pub fee_policies: Vec<(ByteArray<32>, Vec<FeePolicy>)>,
+    pub fee_policies: Vec<(ByteArray<32>, Vec<PolicyWithOrigin>)>,
 }
 
 /// Persist a competition: the auction snapshot, every proposed solution with
@@ -600,7 +612,7 @@ pub async fn persist_competition(pool: &sqlx::PgPool, competition: &Competition)
     let mut tx = pool.begin().await.context("begin competition persist")?;
     sqlx::query(
         "INSERT INTO solana.competition_auctions (id, tip_slot, deadline_slot, order_uids, \
-         price_tokens, price_values) VALUES ($1, $2, $3, $4, $5, $6)",
+         price_tokens, price_values, penalty_caps_native) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(competition.auction_id)
     .bind(competition.tip_slot)
@@ -608,6 +620,7 @@ pub async fn persist_competition(pool: &sqlx::PgPool, competition: &Competition)
     .bind(&competition.order_uids)
     .bind(&competition.price_tokens)
     .bind(&competition.price_values)
+    .bind(&competition.penalty_caps_native)
     .execute(&mut *tx)
     .await
     .context("insert competition auction")?;
@@ -680,14 +693,14 @@ pub async fn persist_competition(pool: &sqlx::PgPool, competition: &Competition)
         .iter()
         .flat_map(|(order_uid, policies)| policies.iter().map(move |policy| (order_uid, policy)))
         .collect();
-    if !policies.is_empty() {
+    for policies in policies.chunks(FEE_POLICIES_CHUNK) {
         let mut insert = QueryBuilder::<Postgres>::new(
             "INSERT INTO solana.fee_policies (auction_id, order_uid, kind, surplus_factor, \
              surplus_max_volume_factor, price_improvement_factor, \
-             price_improvement_max_volume_factor, volume_factor) ",
+             price_improvement_max_volume_factor, volume_factor, origin) ",
         );
-        insert.push_values(policies, |mut row, (order_uid, policy)| {
-            let (kind, surplus, price_improvement, volume) = match *policy {
+        insert.push_values(policies, |mut row, &(order_uid, policy)| {
+            let (kind, surplus, price_improvement, volume) = match policy.policy {
                 FeePolicy::Surplus {
                     factor,
                     max_volume_factor,
@@ -716,7 +729,11 @@ pub async fn persist_competition(pool: &sqlx::PgPool, competition: &Competition)
                 .push_bind(surplus.map(|(_, cap)| cap))
                 .push_bind(price_improvement.map(|(factor, _)| factor))
                 .push_bind(price_improvement.map(|(_, cap)| cap))
-                .push_bind(volume);
+                .push_bind(volume)
+                .push_bind(match policy.origin {
+                    Origin::Protocol => PolicyOrigin::Protocol,
+                    Origin::Partner => PolicyOrigin::Partner,
+                });
         });
         insert
             .build()
@@ -778,6 +795,12 @@ impl TryFrom<OrderRow> for Order {
                 row.quote_solver,
             ),
             protocol_fees: Vec::new(),
+            protocol_app_data: row
+                .full_app_data
+                .as_deref()
+                .and_then(|document| app_data::solana::parse(document).ok())
+                .unwrap_or_default(),
+            penalty_cap: None,
         })
     }
 }
@@ -915,7 +938,10 @@ mod tests {
     use {
         super::{
             Competition,
+            FEE_POLICIES_CHUNK,
             FeePolicy,
+            Origin,
+            PolicyWithOrigin,
             Quote,
             delete_order_events_before,
             in_flight_orders,
@@ -928,6 +954,7 @@ mod tests {
             time_out_quote_holds,
             unrecorded_dead_creations,
         },
+        app_data::solana::ProtocolAppData,
         bigdecimal::{BigDecimal, ToPrimitive},
         chain_types::solana::Pubkey,
         chrono::Utc,
@@ -959,6 +986,7 @@ mod tests {
             quote_buy_amount: None,
             quote_execution_cost: None,
             quote_solver: None,
+            full_app_data: None,
         }
     }
 
@@ -979,6 +1007,63 @@ mod tests {
             buy_amount,
             fee: 0,
             solver: Pubkey([9; 32]),
+        }
+    }
+
+    #[test]
+    fn a_stored_document_converts_to_its_parsed_app_data() {
+        let recipient = solana_sdk::pubkey::Pubkey::new_unique();
+        let asking = super::OrderRow {
+            full_app_data: Some(
+                format!(
+                    r#"{{"metadata":{{"partnerFee":{{"bps":50,"recipient":"{recipient}"}}}}}}"#
+                )
+                .into_bytes(),
+            ),
+            ..conversion_row()
+        };
+        assert_eq!(
+            super::Order::try_from(asking).unwrap().protocol_app_data,
+            ProtocolAppData {
+                partner_fee: vec![app_data::PartnerFee {
+                    policy: app_data::FeePolicy::Volume { bps: 50 },
+                    recipient,
+                }],
+            }
+        );
+        assert_eq!(
+            super::Order::try_from(conversion_row())
+                .unwrap()
+                .protocol_app_data,
+            ProtocolAppData::default()
+        );
+    }
+
+    /// As on EVM. One malformed fee drops the document's other fees too.
+    #[test]
+    fn a_stored_document_that_does_not_parse_converts_to_an_empty_app_data() {
+        let recipient = solana_sdk::pubkey::Pubkey::new_unique();
+        for document in [
+            "not json".to_owned(),
+            // The recipient form of the EVM schema.
+            r#"{"metadata":{"partnerFee":{"bps":50,"recipient":"0x0202020202020202020202020202020202020202"}}}"#
+                .to_owned(),
+            format!(
+                r#"{{"metadata":{{"partnerFee":[{{"bps":50,"recipient":"{recipient}"}},{{"bps":50}}]}}}}"#
+            ),
+            // Arrays where the schema has objects.
+            format!(r#"{{"metadata":[{{"bps":50,"recipient":"{recipient}"}}]}}"#),
+            format!(r#"[{{"partnerFee":{{"bps":50,"recipient":"{recipient}"}}}}]"#),
+        ] {
+            let row = super::OrderRow {
+                full_app_data: Some(document.clone().into_bytes()),
+                ..conversion_row()
+            };
+            assert_eq!(
+                super::Order::try_from(row).unwrap().protocol_app_data,
+                ProtocolAppData::default(),
+                "{document}"
+            );
         }
     }
 
@@ -1119,7 +1204,8 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
     }
 
     /// Every policy of a traded order lands in its application order with
-    /// the EVM columns, an order without policies stores no row.
+    /// the EVM columns and its origin, an order without policies stores no
+    /// row.
     #[tokio::test]
     #[ignore = "needs the solana.* schema applied to the local database"]
     async fn solana_db_persist_competition_stores_the_fee_policies_in_order() {
@@ -1144,33 +1230,49 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
             order_uids: vec![charged.0.to_vec(), vec![2; 32]],
             price_tokens: vec![],
             price_values: vec![],
+            penalty_caps_native: None,
             solutions: vec![],
             reference_scores: vec![],
             fee_policies: vec![
                 (
                     charged,
-                    vec![
-                        FeePolicy::Surplus {
-                            factor: 0.5,
-                            max_volume_factor: 0.9,
-                        },
-                        FeePolicy::PriceImprovement {
-                            factor: 0.3,
-                            max_volume_factor: 0.01,
-                            quote: Quote {
-                                sell_amount: 1,
-                                buy_amount: 2,
-                                fee: 0,
-                                solver: Pubkey([9; 32]),
+                    [
+                        (
+                            FeePolicy::Surplus {
+                                factor: 0.5,
+                                max_volume_factor: 0.9,
                             },
-                        },
-                        FeePolicy::Volume { factor: 0.001 },
-                    ],
+                            Origin::Protocol,
+                        ),
+                        (
+                            FeePolicy::PriceImprovement {
+                                factor: 0.3,
+                                max_volume_factor: 0.01,
+                                quote: Quote {
+                                    sell_amount: 1,
+                                    buy_amount: 2,
+                                    fee: 0,
+                                    solver: Pubkey([9; 32]),
+                                },
+                            },
+                            Origin::Protocol,
+                        ),
+                        (FeePolicy::Volume { factor: 0.001 }, Origin::Partner),
+                    ]
+                    .map(|(policy, origin)| PolicyWithOrigin { policy, origin })
+                    .to_vec(),
                 ),
                 (ByteArray([2; 32]), vec![]),
             ],
         };
         persist_competition(&pool, &competition).await.unwrap();
+        let caps: Option<Vec<BigDecimal>> = sqlx::query_scalar(
+            "SELECT penalty_caps_native FROM solana.competition_auctions WHERE id = 88",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(caps, None);
 
         type Row = (
             Vec<u8>,
@@ -1180,11 +1282,13 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
             Option<f64>,
             Option<f64>,
             Option<f64>,
+            Option<String>,
         );
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT order_uid, kind::text, surplus_factor, surplus_max_volume_factor, \
-             price_improvement_factor, price_improvement_max_volume_factor, volume_factor FROM \
-             solana.fee_policies WHERE auction_id = 88 ORDER BY application_order",
+             price_improvement_factor, price_improvement_max_volume_factor, volume_factor, \
+             origin::text FROM solana.fee_policies WHERE auction_id = 88 ORDER BY \
+             application_order",
         )
         .fetch_all(&pool)
         .await
@@ -1200,7 +1304,8 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
                     Some(0.9),
                     None,
                     None,
-                    None
+                    None,
+                    Some("protocol".to_string())
                 ),
                 (
                     uid.clone(),
@@ -1209,7 +1314,8 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
                     None,
                     Some(0.3),
                     Some(0.01),
-                    None
+                    None,
+                    Some("protocol".to_string())
                 ),
                 (
                     uid,
@@ -1218,10 +1324,71 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
                     None,
                     None,
                     None,
-                    Some(0.001)
+                    Some(0.001),
+                    Some("partner".to_string())
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the solana.* schema applied to the local database"]
+    async fn solana_db_persist_competition_stores_more_policies_than_a_statement_binds() {
+        let pool = crate::test_db::pool().await;
+        crate::test_db::wipe(&pool).await;
+        let policy = PolicyWithOrigin {
+            policy: FeePolicy::Volume { factor: 0.001 },
+            origin: Origin::Protocol,
+        };
+        let per_order = FEE_POLICIES_CHUNK / 2 + 1;
+        let competition = Competition {
+            auction_id: 89,
+            tip_slot: 1,
+            deadline_slot: 100,
+            order_uids: vec![],
+            price_tokens: vec![],
+            price_values: vec![],
+            penalty_caps_native: None,
+            solutions: vec![],
+            reference_scores: vec![],
+            fee_policies: vec![
+                (ByteArray([1; 32]), vec![policy; per_order]),
+                (ByteArray([2; 32]), vec![policy; per_order]),
+            ],
+        };
+        persist_competition(&pool, &competition).await.unwrap();
+
+        let stored: Vec<i32> = sqlx::query_scalar(
+            "SELECT get_byte(order_uid, 0) FROM solana.fee_policies WHERE auction_id = 89 ORDER \
+             BY application_order",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, [vec![1; per_order], vec![2; per_order]].concat());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the solana.* schema applied to the local database"]
+    async fn solana_db_a_fee_policy_inserted_without_an_origin_is_the_protocols() {
+        let pool = crate::test_db::pool().await;
+        crate::test_db::wipe(&pool).await;
+        sqlx::query(
+            "INSERT INTO solana.fee_policies (auction_id, order_uid, kind, volume_factor) VALUES \
+             (90, $1, 'volume', 0.001)",
+        )
+        .bind([3u8; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let origin: Option<String> = sqlx::query_scalar(
+            "SELECT origin::text FROM solana.fee_policies WHERE auction_id = 90",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(origin.as_deref(), Some("protocol"));
     }
 
     #[tokio::test]
@@ -1245,6 +1412,20 @@ VALUES ($1, $2, CASE WHEN $3 THEN now() END, $4, $5)
         )
         .bind(ByteArray([1u8; 32]))
         .bind(ByteArray([0xCC; 32]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        // Its app data names a stored document, the other orders' does not.
+        sqlx::query("UPDATE solana.orders SET app_data = $1 WHERE uid = $2")
+            .bind(ByteArray([0xAB; 32]))
+            .bind(ByteArray([1u8; 32]))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO solana.app_data (contract_app_data, full_app_data) VALUES ($1, '{}')",
+        )
+        .bind(ByteArray([0xAB; 32]))
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -1336,6 +1517,11 @@ WHERE uid = $1
             Some(150)
         );
         assert_eq!(orders[0].quote_solver, Some(ByteArray([0xCC; 32])));
+        let documents: Vec<_> = orders
+            .iter()
+            .map(|order| order.full_app_data.as_deref())
+            .collect();
+        assert_eq!(documents, vec![Some(&b"{}"[..]), None, None, None, None]);
         assert_eq!(uids(orders), vec![1, 5, 6, 10, 11]);
         let orders = open_orders(&mut *tx, 1_000, None).await.unwrap();
         assert_eq!(uids(orders), vec![1, 5, 6, 10, 11]);
@@ -1668,6 +1854,13 @@ VALUES ($1, now(), $2)
             .await
             .unwrap();
         assert!(in_flight_orders(&pool, 50).await.unwrap().is_empty());
+        let outcome: Option<String> = sqlx::query_scalar(
+            "SELECT outcome FROM solana.settlement_executions WHERE auction_id = 77",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(outcome.as_deref(), Some("skipped"));
     }
 
     #[tokio::test]

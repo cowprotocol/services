@@ -29,6 +29,8 @@ pub fn create_quote_row(competition: &QuoteCompetition) -> Result<DbQuote> {
         solver: ByteArray(*data.solver.0),
         verified: data.verified,
         metadata: data.metadata.try_into()?,
+        buy_token_price: data.buy_token_price,
+        usd_token_price: data.usd_token_price,
     })
 }
 

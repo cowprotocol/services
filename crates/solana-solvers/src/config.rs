@@ -87,15 +87,48 @@ pub struct JupiterConfig {
     pub api_key: Option<String>,
 
     /// Slippage tolerance in basis points, sent to Jupiter as `slippageBps`.
-    /// We bid Jupiter's `otherAmountThreshold`, so this is how far below its
-    /// expected output (sells) or above its expected input (buys) the bids
-    /// land. A sell's bid rises toward the expected output by what the buy
-    /// mint's buffer holds. 50 = 0.5%.
+    /// We bid Jupiter's expected amounts, so this is how far the swap may
+    /// land below its expected output (sells) or above its expected input
+    /// (buys) before it reverts. 50 = 0.5%.
+    ///
+    /// A swap that lands short within this tolerance still executes. The
+    /// driver's `solver-fee-bps` covers the gap first. The rest comes out of
+    /// the buy-mint buffer (sells), the payer's own SOL (sells that buy
+    /// native SOL) or the payer's sell ATA (buys), and the settlement reverts
+    /// when they hold less.
     pub slippage_bps: u16,
 
-    /// Serve buy orders via ExactOut swaps. Off by default.
+    /// Serve buy orders via ExactOut swaps. Off by default. v1 only: v2 has
+    /// no ExactOut, so enabling it with v2 fails at startup.
     #[serde(default)]
     pub enable_buy_orders: bool,
+
+    /// Which Jupiter swap API to call. Defaults to v1.
+    #[serde(default)]
+    pub api_version: JupiterApiVersion,
+
+    /// Caps the accounts Jupiter's route may use, sent as `maxAccounts`.
+    /// Lower it to leave room for the settlement around the route in the 64
+    /// a transaction can lock.
+    #[serde(default = "default_jupiter_max_accounts")]
+    pub max_accounts: u16,
+}
+
+/// Jupiter's own default: all a transaction can lock.
+fn default_jupiter_max_accounts() -> u16 {
+    64
+}
+
+/// The Jupiter swap API version the adapter talks to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JupiterApiVersion {
+    /// `/swap/v1/quote` + `/swap/v1/swap-instructions`: two requests per
+    /// swap, sells and (optionally) buys.
+    #[default]
+    V1,
+    /// `/swap/v2/build`: one request per swap, sells only.
+    V2,
 }
 
 /// The `[dex]` table for the Bitget backend. No `Debug`: it holds the secret.
@@ -156,6 +189,8 @@ mod tests {
         assert_eq!(config.dex.slippage_bps, 50);
         assert!(config.dex.api_key.is_some());
         assert!(!config.dex.enable_buy_orders);
+        assert_eq!(config.dex.api_version, JupiterApiVersion::V1);
+        assert_eq!(config.dex.max_accounts, 64);
         assert_eq!(config.concurrent_requests.get(), 8);
         assert_eq!(config.max_batch_size.get(), 4);
         let strategy = config.rate_limiting();
@@ -174,6 +209,9 @@ slippage-bps = 50
         let config: Config<JupiterConfig> = toml::from_str(toml).unwrap();
         assert_eq!(config.concurrent_requests.get(), 8);
         assert_eq!(config.max_batch_size.get(), 1);
+        assert!(!config.dex.enable_buy_orders);
+        assert_eq!(config.dex.max_accounts, 64);
+        assert_eq!(config.dex.api_version, JupiterApiVersion::V1);
         let strategy = config.rate_limiting();
         assert_eq!(strategy.back_off_growth_factor, 2.0);
         assert_eq!(strategy.min_back_off, Duration::from_secs(1));
@@ -187,6 +225,29 @@ slippage-bps = 50
 endpoint = "https://api.jup.ag"
 slippage-bps = 50
 bogus = true
+"#;
+        assert!(toml::from_str::<Config<JupiterConfig>>(toml).is_err());
+    }
+
+    #[test]
+    fn parses_the_jupiter_api_version() {
+        for (value, expected) in [("v1", JupiterApiVersion::V1), ("v2", JupiterApiVersion::V2)] {
+            let toml = format!(
+                r#"
+[dex]
+endpoint = "https://api.jup.ag"
+slippage-bps = 50
+api-version = "{value}"
+"#
+            );
+            let config: Config<JupiterConfig> = toml::from_str(&toml).unwrap();
+            assert_eq!(config.dex.api_version, expected);
+        }
+        let toml = r#"
+[dex]
+endpoint = "https://api.jup.ag"
+slippage-bps = 50
+api-version = "v3"
 "#;
         assert!(toml::from_str::<Config<JupiterConfig>>(toml).is_err());
     }

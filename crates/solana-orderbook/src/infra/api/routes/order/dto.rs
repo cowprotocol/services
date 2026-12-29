@@ -1,11 +1,11 @@
-//! Wire shape of the order endpoint.
+//! Wire shapes of the order endpoints.
 
 use {
     crate::infra::db::OrderRow,
     bigdecimal::BigDecimal,
     chrono::{DateTime, Utc},
     database::solana::OrderKind,
-    serde::Serialize,
+    serde::{Deserialize, Deserializer, Serialize, de},
     serde_with::{DisplayFromStr, serde_as},
     solana_sdk::{pubkey::Pubkey, signature::Signature},
 };
@@ -83,6 +83,27 @@ pub struct Order {
     /// stored transaction can no longer land and a fresh signature is needed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_valid_block_height: Option<u64>,
+}
+
+/// An order uid in a request body: the order's 32-byte intent hash as hex,
+/// `0x` prefix optional, like the uid in the order path.
+pub struct Uid(pub [u8; 32]);
+
+impl<'de> Deserialize<'de> for Uid {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let uid = String::deserialize(deserializer)?;
+        const_hex::decode_to_array(&uid)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
+/// One element of the `by_uids` response: `{"order": ...}`. The EVM
+/// orderbook can also answer `{"error": ...}` for an order that fails to
+/// convert, but a Solana row always converts.
+#[derive(Debug, Serialize)]
+pub struct OrderByUidResult {
+    pub order: Order,
 }
 
 /// Which amount the order fixes.

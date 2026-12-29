@@ -11,7 +11,7 @@ pub struct StorageKey(pub B256);
 /// keys are not repeated, and that the ordering is deterministic.
 ///
 /// https://eips.ethereum.org/EIPS/eip-2930
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccessList(HashMap<Address, HashSet<StorageKey>>);
 
 impl AccessList {

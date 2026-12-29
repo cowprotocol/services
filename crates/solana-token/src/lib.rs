@@ -8,10 +8,13 @@
 pub mod quote;
 
 use {
-    cow_settlement_interface::token_program::TokenProgram,
+    cow_settlement_interface::{
+        data::intent::ENCODED_NATIVE_SOL_TRANSFER,
+        token_program::TokenProgram,
+    },
     moka::sync::Cache,
     solana_sdk::{
-        account::{Account, from_account},
+        account::Account,
         clock::Clock,
         program_pack::Pack,
         pubkey::Pubkey,
@@ -202,7 +205,7 @@ impl MintLookup<'_> {
     pub fn resolve(mut self, accounts: &HashMap<Pubkey, Account>) -> HashMap<Pubkey, MintVerdict> {
         let epoch = accounts
             .get(&clock::ID)
-            .and_then(from_account::<Clock, _>)
+            .and_then(|account| account.deserialize_data::<Clock>().ok())
             .map(|clock| clock.epoch);
         for mint in self.unread {
             let verdict = mint_verdict(accounts.get(&mint), epoch);
@@ -294,6 +297,76 @@ pub fn receivable_or_creatable(
     }
 }
 
+/// The wallet that gets the payout of `mint` to `account`. A native SOL buy
+/// pays `account` itself. A token buy pays the wallet that owns the token
+/// account `found`, or `owner` when the settlement must create the account.
+pub fn payout_wallet(
+    found: Option<&Account>,
+    account: &Pubkey,
+    mint: &Pubkey,
+    owner: &Pubkey,
+) -> Pubkey {
+    if *mint == ENCODED_NATIVE_SOL_TRANSFER {
+        return *account;
+    }
+    found
+        .filter(|found| TokenProgram::try_from(&found.owner).is_ok())
+        .and_then(|found| StateWithExtensions::<TokenAccount>::unpack(&found.data).ok())
+        .map_or(*owner, |state| state.base.owner)
+}
+
+/// What a sell token account holds for an order and how much of it the
+/// settlement state PDA may pull.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SellFunds {
+    pub balance: u64,
+    /// The whole balance when the state PDA owns the account, the delegated
+    /// amount when the state PDA is its delegate.
+    pub allowance: u64,
+}
+
+impl SellFunds {
+    /// The part of the balance the settlement can pull.
+    pub fn effective_balance(self) -> u64 {
+        self.balance.min(self.allowance)
+    }
+}
+
+/// What the token account `account` funds of an order of `owner` selling
+/// `mint`. Anything but an initialized, unfrozen `mint` account of `owner`
+/// funds nothing: `BeginSettle` rejects a sell account the order's owner
+/// doesn't own, and the pull fails on the rest.
+pub fn sell_funds(
+    account: &Account,
+    mint: &Pubkey,
+    owner: &Pubkey,
+    state_pda: &Pubkey,
+) -> SellFunds {
+    if TokenProgram::try_from(&account.owner).is_err() {
+        return SellFunds::default();
+    }
+    let Ok(state) = StateWithExtensions::<TokenAccount>::unpack(&account.data) else {
+        return SellFunds::default();
+    };
+    let state = state.base;
+    if state.state != AccountState::Initialized || state.mint != *mint || state.owner != *owner {
+        return SellFunds::default();
+    }
+    // A settlement-owned order sells a buffer the state PDA owns, so the
+    // whole balance funds it without an approval.
+    let allowance = if state.owner == *state_pda {
+        state.amount
+    } else if Option::from(state.delegate) == Some(*state_pda) {
+        state.delegated_amount
+    } else {
+        0
+    };
+    SellFunds {
+        balance: state.amount,
+        allowance,
+    }
+}
+
 /// Whether the account's confidential transfer extension refuses credits to
 /// its regular balance.
 fn refuses_non_confidential_credits(state: &StateWithExtensions<'_, TokenAccount>) -> bool {
@@ -306,7 +379,7 @@ fn refuses_non_confidential_credits(state: &StateWithExtensions<'_, TokenAccount
 mod tests {
     use {
         super::*,
-        solana_sdk::{account::create_account_for_test, clock::Clock},
+        solana_sdk::{clock::Clock, sysvar},
         solana_testlib::{classic_mint, token_2022_account, token_2022_mint},
         spl_token_2022_interface::extension::{
             BaseStateWithExtensionsMut,
@@ -348,10 +421,15 @@ mod tests {
 
     /// The Clock sysvar account at `epoch`.
     fn clock_at(epoch: u64) -> Account {
-        create_account_for_test(&Clock {
-            epoch,
-            ..Clock::default()
-        })
+        Account::new_data(
+            1,
+            &Clock {
+                epoch,
+                ..Clock::default()
+            },
+            &sysvar::ID,
+        )
+        .unwrap()
     }
 
     /// The program moves classic mints and Token-2022 mints whose extension
@@ -707,8 +785,8 @@ mod tests {
         );
         let receiving = token_2022_account(&mint, &[], |_| {});
         let system = solana_system_interface::program::ID;
-        let lamports_only = Account::new(890_880, 0, &system);
-        let with_data = Account::new(890_880, 1, &system);
+        let lamports_only = Account::empty(890_880, &system);
+        let with_data = Account::new_with_data(890_880, vec![0], &system);
         let program = Some(TokenProgram::Token2022);
         let lands =
             |found, account| receivable_or_creatable(found, account, &mint, &owner, program);
@@ -725,5 +803,138 @@ mod tests {
             Some(TokenProgram::SplToken)
         ));
         assert!(!receivable_or_creatable(None, &ata, &mint, &owner, None));
+    }
+
+    /// A native SOL buy pays the account itself. A token buy pays the wallet
+    /// that owns the token account. A missing account, and one that no token
+    /// program owns, are created for the owner the order names.
+    #[test]
+    fn pays_out_to_the_wallet_behind_the_account() {
+        let (mint, owner, wallet, account) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let mut data = vec![0; TokenAccount::LEN];
+        TokenAccount {
+            mint,
+            owner: wallet,
+            state: AccountState::Initialized,
+            ..TokenAccount::default()
+        }
+        .pack_into_slice(&mut data);
+        let token_account = Account {
+            owner: TokenProgram::SplToken.address(),
+            data,
+            ..Account::default()
+        };
+        let foreign_program = Account {
+            owner: Pubkey::new_unique(),
+            ..token_account.clone()
+        };
+        let lamports_only = Account::empty(890_880, &solana_system_interface::program::ID);
+        let payout = |found, mint| payout_wallet(found, &account, mint, &owner);
+        assert_eq!(payout(Some(&token_account), &mint), wallet);
+        assert_eq!(payout(None, &mint), owner);
+        assert_eq!(payout(Some(&lamports_only), &mint), owner);
+        assert_eq!(payout(Some(&foreign_program), &mint), owner);
+        assert_eq!(
+            payout(Some(&token_account), &ENCODED_NATIVE_SOL_TRANSFER),
+            account
+        );
+    }
+
+    /// An account funds what it holds up to what it delegates to the state
+    /// PDA, or all of it when the state PDA owns it. Another delegate or none
+    /// funds nothing, and so does an account of another owner or mint, a
+    /// frozen one, or one outside the token programs.
+    #[test]
+    fn sell_funds_cap_the_balance_at_the_state_pda_delegation() {
+        let (mint, owner, state_pda) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let pack = |state: TokenAccount| {
+            let mut data = vec![0; TokenAccount::LEN];
+            state.pack_into_slice(&mut data);
+            Account {
+                owner: TokenProgram::SplToken.address(),
+                data,
+                ..Account::default()
+            }
+        };
+        let delegated = TokenAccount {
+            mint,
+            owner,
+            amount: 1_000,
+            delegate: Some(state_pda).into(),
+            delegated_amount: 600,
+            state: AccountState::Initialized,
+            ..TokenAccount::default()
+        };
+        let funds = |state| sell_funds(&pack(state), &mint, &owner, &state_pda);
+        let held = |allowance| SellFunds {
+            balance: 1_000,
+            allowance,
+        };
+        assert_eq!(funds(delegated), held(600));
+        assert_eq!(funds(delegated).effective_balance(), 600);
+        assert_eq!(
+            funds(TokenAccount {
+                delegated_amount: 5_000,
+                ..delegated
+            })
+            .effective_balance(),
+            1_000
+        );
+        assert_eq!(
+            funds(TokenAccount {
+                delegate: Some(Pubkey::new_unique()).into(),
+                ..delegated
+            }),
+            held(0)
+        );
+        assert_eq!(
+            funds(TokenAccount {
+                delegate: None.into(),
+                ..delegated
+            }),
+            held(0)
+        );
+        let settlement_owned = TokenAccount {
+            owner: state_pda,
+            delegate: None.into(),
+            ..delegated
+        };
+        assert_eq!(
+            sell_funds(&pack(settlement_owned), &mint, &state_pda, &state_pda),
+            held(1_000)
+        );
+        for unfunding in [
+            TokenAccount {
+                owner: Pubkey::new_unique(),
+                ..delegated
+            },
+            TokenAccount {
+                mint: Pubkey::new_unique(),
+                ..delegated
+            },
+            TokenAccount {
+                state: AccountState::Frozen,
+                ..delegated
+            },
+        ] {
+            assert_eq!(funds(unfunding), SellFunds::default());
+        }
+        let foreign_program = Account {
+            owner: Pubkey::new_unique(),
+            ..pack(delegated)
+        };
+        assert_eq!(
+            sell_funds(&foreign_program, &mint, &owner, &state_pda),
+            SellFunds::default()
+        );
     }
 }

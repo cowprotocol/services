@@ -135,6 +135,10 @@ pub struct Response {
     /// Absent when the deployment does not sponsor placements.
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub funder: Option<Pubkey>,
+    /// The volume fee in basis points, already in the amounts, as on EVM.
+    /// Absent when no volume fee is charged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_fee_bps: Option<String>,
 }
 
 /// The quoted order.
@@ -149,13 +153,14 @@ pub struct Quote {
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub receiver: Option<Pubkey>,
     /// Net of `fee_amount` for a `sellAmountBeforeFee` request, the requested
-    /// amount for `sellAmountAfterFee`, the sell amount the winning driver
-    /// quoted for a buy order.
+    /// amount for `sellAmountAfterFee`. For a buy order, the sell amount the
+    /// winning driver quoted plus `costs.protocol_fee`.
     #[serde_as(as = "DisplayFromStr")]
     pub sell_amount: u64,
-    /// Net of `costs.total` for a `sellAmountBeforeFee` request. The buy
-    /// amount the winning driver quoted for `sellAmountAfterFee`, since
-    /// `fee_amount` on top covers it. The requested amount for a buy order.
+    /// Net of `costs.total` for a `sellAmountBeforeFee` request. For
+    /// `sellAmountAfterFee`, the buy amount the winning driver quoted net of
+    /// `costs.protocol_fee`, since `fee_amount` on top covers the rest. The
+    /// requested amount for a buy order.
     #[serde_as(as = "DisplayFromStr")]
     pub buy_amount: u64,
     /// Unix seconds.
@@ -163,10 +168,11 @@ pub struct Quote {
     /// The request's app data, a document with its hash alongside.
     #[serde(flatten)]
     pub app_data: OrderCreationAppData,
-    /// `costs.total` as the sell token, the EVM `feeAmount`: as is for a buy
-    /// order, converted from the buy token at the native prices and rounded
-    /// up for a sell order. An order placed on the quote sells `sell_amount +
-    /// fee_amount`.
+    /// The execution cost, `costs.network_fees + costs.buy_token_ata_costs`,
+    /// as the sell token, the EVM `feeAmount`: as is for a buy order,
+    /// converted from the buy token at the native prices and rounded up for a
+    /// sell order. The protocol fee is in the amounts instead. An order placed
+    /// on the quote sells `sell_amount + fee_amount`.
     #[serde_as(as = "DisplayFromStr")]
     pub fee_amount: u64,
     pub costs: Costs,
@@ -193,13 +199,11 @@ pub struct Costs {
     pub buy_token_ata_costs: u64,
     /// The volume protocol fee the driver takes at settlement, at the
     /// configured factor: its share of the quoted amount after the two costs
-    /// above, or for a `sellAmountAfterFee` quote of the leg whose remainder
-    /// after the fee is the quoted buy amount. Zero without a configured
-    /// factor.
+    /// above, or of the route's buy amount for a `sellAmountAfterFee` quote.
+    /// Zero without a configured factor.
     #[serde_as(as = "DisplayFromStr")]
     pub protocol_fee: u64,
-    /// The sum, what the driver takes at settlement. `fee_amount` is it as the
-    /// sell token.
+    /// The sum, what the driver takes at settlement.
     #[serde_as(as = "DisplayFromStr")]
     pub total: u64,
 }

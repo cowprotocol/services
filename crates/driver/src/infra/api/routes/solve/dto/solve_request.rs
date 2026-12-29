@@ -59,7 +59,7 @@ impl SolveRequest {
                         .map(|data| AppData::Full(data.clone()));
                     order.into_domain(app_data)
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
             self.tokens.into_iter().map(|token| {
                 let info = token_infos.get(&token.address.into());
                 competition::auction::Token {
@@ -188,6 +188,49 @@ impl Order {
     #[expect(deprecated)]
     pub(crate) fn into_domain(self, app_data: Option<AppData>) -> competition::Order {
         let app_data = app_data.unwrap_or_else(|| AppData::Hash(AppDataHash::from(self.app_data)));
+        let protocol_fees = self
+            .protocol_fees
+            .into_iter()
+            .map(|fee| {
+                let (origin, policy) = match fee {
+                    FeePolicy::Surplus {
+                        factor,
+                        max_volume_factor,
+                        origin,
+                    } => (
+                        origin,
+                        competition::order::FeePolicy::Surplus {
+                            factor,
+                            max_volume_factor,
+                        },
+                    ),
+                    FeePolicy::PriceImprovement {
+                        factor,
+                        max_volume_factor,
+                        quote,
+                        origin,
+                    } => (
+                        origin,
+                        competition::order::FeePolicy::PriceImprovement {
+                            factor,
+                            max_volume_factor,
+                            quote: quote.into_domain(self.sell_token, self.buy_token),
+                        },
+                    ),
+                    FeePolicy::Volume { factor, origin } => (
+                        origin,
+                        competition::order::FeePolicy::Volume {
+                            factor,
+                            contributes_to_score: true,
+                        },
+                    ),
+                };
+                competition::order::ProtocolFee {
+                    origin: origin.into(),
+                    policy,
+                }
+            })
+            .collect();
         let partial = if self.partially_fillable {
             competition::order::Partial::Yes {
                 available: match self.kind {
@@ -253,32 +296,7 @@ impl Order {
                     data: self.signature.into(),
                     signer: self.owner,
                 },
-                protocol_fees: self
-                    .protocol_fees
-                    .into_iter()
-                    .map(|policy| match policy {
-                        FeePolicy::Surplus {
-                            factor,
-                            max_volume_factor,
-                        } => competition::order::FeePolicy::Surplus {
-                            factor,
-                            max_volume_factor,
-                        },
-                        FeePolicy::PriceImprovement {
-                            factor,
-                            max_volume_factor,
-                            quote,
-                        } => competition::order::FeePolicy::PriceImprovement {
-                            factor,
-                            max_volume_factor,
-                            quote: quote.into_domain(self.sell_token, self.buy_token),
-                        },
-                        FeePolicy::Volume { factor } => competition::order::FeePolicy::Volume {
-                            factor,
-                            contributes_to_score: true,
-                        },
-                    })
-                    .collect(),
+                protocol_fees,
                 quote: self
                     .quote
                     .map(|q| q.into_domain(self.sell_token, self.buy_token)),
@@ -354,19 +372,48 @@ enum Class {
     Limit,
 }
 
+/// Who a protocol fee benefits. The solver's own fee is not part of the API.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Origin {
+    #[default]
+    Protocol,
+    Partner,
+}
+
+impl From<Origin> for competition::order::Origin {
+    fn from(origin: Origin) -> Self {
+        match origin {
+            Origin::Protocol => Self::Protocol,
+            Origin::Partner => Self::Partner,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum FeePolicy {
     #[serde(rename_all = "camelCase")]
-    Surplus { factor: f64, max_volume_factor: f64 },
+    Surplus {
+        factor: f64,
+        max_volume_factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
     #[serde(rename_all = "camelCase")]
     PriceImprovement {
         factor: f64,
         max_volume_factor: f64,
         quote: Quote,
+        #[serde(default)]
+        origin: Origin,
     },
     #[serde(rename_all = "camelCase")]
-    Volume { factor: f64 },
+    Volume {
+        factor: f64,
+        #[serde(default)]
+        origin: Origin,
+    },
 }
 
 #[serde_as]
@@ -403,5 +450,87 @@ impl Quote {
             },
             solver: self.solver,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order_json(extra: serde_json::Value) -> serde_json::Value {
+        let mut json = serde_json::json!({
+            "uid": format!("0x{}", "11".repeat(56)),
+            "sellToken": format!("0x{}", "aa".repeat(20)),
+            "buyToken": format!("0x{}", "bb".repeat(20)),
+            "sellAmount": "1000",
+            "buyAmount": "900",
+            "created": 0,
+            "validTo": 100,
+            "kind": "sell",
+            "owner": format!("0x{}", "cc".repeat(20)),
+            "partiallyFillable": false,
+            "executed": "0",
+            "preInteractions": [],
+            "postInteractions": [],
+            "appData": format!("0x{}", "00".repeat(32)),
+            "signingScheme": "eip712",
+            "signature": "0x",
+            "quote": null,
+            "protocolFees": [
+                {"volume": {"factor": 0.1}},
+                {"volume": {"factor": 0.2}},
+            ],
+        });
+        json.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json
+    }
+
+    #[test]
+    fn protocol_fees_without_origins_are_all_protocol() {
+        let order: Order = serde_json::from_value(order_json(serde_json::json!({}))).unwrap();
+        let order = order.into_domain(None);
+        let fees = &order.data.protocol_fees;
+        assert_eq!(fees.len(), 2);
+        assert!(
+            fees.iter()
+                .all(|fee| matches!(fee.origin, competition::order::Origin::Protocol))
+        );
+    }
+
+    #[test]
+    fn origin_is_read_per_protocol_fee() {
+        let json = order_json(serde_json::json!({
+            "protocolFees": [
+                {"volume": {"factor": 0.1, "origin": "protocol"}},
+                {"volume": {"factor": 0.2, "origin": "partner"}},
+                {"surplus": {"factor": 0.3, "maxVolumeFactor": 0.4, "origin": "partner"}},
+            ],
+        }));
+        let order: Order = serde_json::from_value(json).unwrap();
+        let order = order.into_domain(None);
+        let fees = &order.data.protocol_fees;
+        assert_eq!(fees.len(), 3);
+        assert!(matches!(
+            fees[0].origin,
+            competition::order::Origin::Protocol
+        ));
+        assert!(matches!(
+            fees[1].origin,
+            competition::order::Origin::Partner
+        ));
+        assert!(matches!(
+            fees[2].origin,
+            competition::order::Origin::Partner
+        ));
+    }
+
+    #[test]
+    fn solver_is_not_a_wire_origin() {
+        let json = order_json(serde_json::json!({
+            "protocolFees": [{"volume": {"factor": 0.1, "origin": "solver"}}],
+        }));
+        assert!(serde_json::from_value::<Order>(json).is_err());
     }
 }

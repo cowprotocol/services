@@ -18,7 +18,14 @@ use {
     ethrpc::alloy::CallBuilderExt,
     model::{
         fee_policy::FeePolicy as TradeFeePolicy,
-        order::{BUY_ETH_ADDRESS, OrderCreation, OrderCreationAppData, OrderKind, OrderStatus},
+        order::{
+            BUY_ETH_ADDRESS,
+            OnchainOrderPlacementError,
+            OrderCreation,
+            OrderCreationAppData,
+            OrderKind,
+            OrderStatus,
+        },
         quote::{
             OrderQuoteRequest,
             OrderQuoteSide,
@@ -33,7 +40,10 @@ use {
     number::{nonzero::NonZeroU256, u256_ext::U256Ext, units::EthUnit},
     serde_json::json,
     shared::web3::Web3,
-    std::time::Duration,
+    std::{
+        sync::{Arc, OnceLock},
+        time::Duration,
+    },
 };
 
 /// Enables the fast path on the autopilot and sets
@@ -58,6 +68,7 @@ fn with_fast_path_exclusivity(
 /// needs the cap too: its placement-time limit-price check sizes partner fees
 /// the way the autopilot charges them at settle time.
 fn fee_engine_with_partner_fee_room(
+    usd_reference_token: Address,
     protocol_volume_factor: Option<f64>,
 ) -> configs::fee_engine::FeeEngineConfig {
     let rule = protocol_volume_factor
@@ -68,7 +79,10 @@ fn fee_engine_with_partner_fee_room(
             )
         })
         .unwrap_or_default();
-    fee_engine_config(&format!("[partner-fees]\nmax-volume-bps = 500\n{rule}"))
+    fee_engine_config(
+        usd_reference_token,
+        &format!("[partner-fees]\nmax-volume-bps = 500\n{rule}"),
+    )
 }
 
 /// Fetches the competition a settlement tx belongs to.
@@ -123,7 +137,19 @@ async fn local_node_fast_path_volume_fees_captured() {
 #[tokio::test]
 #[ignore]
 async fn local_node_fast_path_ethflow_settle() {
-    run_test(fast_path_ethflow_settle).await;
+    run_test(|web3| fast_path_ethflow_settle(web3, true)).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_node_fast_path_ethflow_settle_app_data_from_quote() {
+    run_test(|web3| fast_path_ethflow_settle(web3, false)).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_node_fast_path_ethflow_unknown_app_data() {
+    run_test(fast_path_ethflow_unknown_app_data).await;
 }
 
 #[tokio::test]
@@ -537,12 +563,15 @@ async fn fast_path_executed_amounts_match_quote(web3: Web3, side: OrderKind) {
     let autopilot_config = AutopilotConfiguration {
         drivers: vec![Solver::test("test_solver", solver.address())],
         // Room for the partner factor (2%).
-        fee_engine: fee_engine_with_partner_fee_room(Some(protocol_volume_factor)),
+        fee_engine: fee_engine_with_partner_fee_room(
+            onchain.contracts().usdc,
+            Some(protocol_volume_factor),
+        ),
         ..AutopilotConfiguration::test_no_drivers()
     };
     let autopilot_config = with_fast_path_exclusivity(autopilot_config, exclusivity);
     let orderbook_config = configs::orderbook::Configuration {
-        fee_engine: fee_engine_with_partner_fee_room(None),
+        fee_engine: fee_engine_with_partner_fee_room(onchain.contracts().usdc, None),
         ..configs::orderbook::Configuration::test_default()
     };
     services
@@ -677,9 +706,8 @@ async fn fast_path_executed_amounts_match_quote(web3: Web3, side: OrderKind) {
     );
 }
 
-/// A fast-path order settled out of competition gets its CIP-87 penalty cap
-/// persisted on the promoted `competition_auctions` row, like a regular
-/// auction.
+/// The driver receives the same CIP-87 penalty cap that the fast-path
+/// competition records for accounting.
 async fn fast_path_penalty_cap(web3: Web3) {
     let mut onchain = OnchainComponents::deploy(web3.clone()).await;
 
@@ -717,16 +745,28 @@ async fn fast_path_penalty_cap(web3: Web3) {
         penalty_cap: Some(PenaltyCapConfig {
             default_factor: 0.0004.try_into().unwrap(),
             absolute_cap_usd: 20.,
-            // WETH as the USD reference: its native price is 1 by definition,
-            // so the bound is 20 ETH. The test only cares about the plumbing.
-            usd_reference_token: *onchain.contracts().weth.address(),
+            usd_reference_token: onchain.contracts().usdc,
             overrides: vec![],
         }),
         // Opt the fast path into penalties (off by default).
         fast_path_penalty_cap_enabled: true,
         ..AutopilotConfiguration::test("test_solver", solver.address())
     };
-    let autopilot_config = with_fast_path_exclusivity(base, exclusivity);
+    let mut autopilot_config = with_fast_path_exclusivity(base, exclusivity);
+    let settle_request = Arc::new(OnceLock::<serde_json::Value>::new());
+    let _proxy = proxy::ReverseProxy::start_with_callback(
+        "127.0.0.1:11089".parse().unwrap(),
+        &["http://127.0.0.1:11088".parse().unwrap()],
+        Arc::new({
+            let settle_request = Arc::clone(&settle_request);
+            move |parts, body| {
+                if parts.uri.path().ends_with("/settle_fast_path") {
+                    settle_request.get_or_init(|| serde_json::from_slice(body).unwrap());
+                }
+            }
+        }),
+    );
+    autopilot_config.drivers[0].url = "http://127.0.0.1:11089/test_solver".parse().unwrap();
     let orderbook_config = configs::orderbook::Configuration::test_default();
     services
         .start_protocol_with_args(autopilot_config, orderbook_config, solver)
@@ -795,10 +835,14 @@ async fn fast_path_penalty_cap(web3: Web3) {
     );
 
     let caps = crate::database::penalty_caps_of_order(services.db(), &uid).await;
-    assert!(
-        caps.iter().any(bigdecimal::Signed::is_positive),
-        "fast-path competition row should carry a positive penalty cap, got {caps:?}",
-    );
+    let cap = caps
+        .into_iter()
+        .find(bigdecimal::Signed::is_positive)
+        .expect("fast-path competition should carry a positive penalty cap");
+    let request = settle_request
+        .get()
+        .expect("driver received /settle_fast_path");
+    assert_eq!(request["order"]["penaltyCapNative"], cap.to_string());
 
     // The settled trade exposes that same cap for accounting. The autopilot
     // links the trade to its auction after the order is already marked
@@ -1561,12 +1605,18 @@ async fn fast_path_records_filtered_out_solutions(web3: Web3) {
             quoter_bad.clone(),
         ]),
         // Room for the 1% partner factor.
-        fee_engine: fee_engine_with_partner_fee_room(Some(protocol_volume_factor)),
+        fee_engine: fee_engine_with_partner_fee_room(
+            onchain.contracts().usdc,
+            Some(protocol_volume_factor),
+        ),
         ..AutopilotConfiguration::test_no_drivers()
     };
     let orderbook_config = configs::orderbook::Configuration {
         order_quoting: OrderQuoting::test_with_drivers(vec![quoter_good, quoter_bad]),
-        fee_engine: fee_engine_with_partner_fee_room(Some(protocol_volume_factor)),
+        fee_engine: fee_engine_with_partner_fee_room(
+            onchain.contracts().usdc,
+            Some(protocol_volume_factor),
+        ),
         ..configs::orderbook::Configuration::test_default()
     };
     let autopilot_config = with_fast_path_exclusivity(autopilot_config, exclusivity);
@@ -1719,12 +1769,15 @@ async fn fast_path_volume_fees_captured(web3: Web3) {
     let autopilot_config = AutopilotConfiguration {
         drivers: vec![Solver::test("test_solver", solver.address())],
         // Room for the partner factor (2%).
-        fee_engine: fee_engine_with_partner_fee_room(Some(protocol_volume_factor)),
+        fee_engine: fee_engine_with_partner_fee_room(
+            onchain.contracts().usdc,
+            Some(protocol_volume_factor),
+        ),
         ..AutopilotConfiguration::test_no_drivers()
     };
     let autopilot_config = with_fast_path_exclusivity(autopilot_config, exclusivity);
     let orderbook_config = configs::orderbook::Configuration {
-        fee_engine: fee_engine_with_partner_fee_room(None),
+        fee_engine: fee_engine_with_partner_fee_room(onchain.contracts().usdc, None),
         ..configs::orderbook::Configuration::test_default()
     };
     services
@@ -1876,7 +1929,10 @@ async fn fast_path_volume_fees_captured(web3: Web3) {
 /// contract (an on-chain `OrderPlacement` event) rather than `POST /orders`,
 /// which exercises the autopilot's onchain-event ingestion path into the
 /// fast-path handler. Observed strictly via the orderbook HTTP API.
-async fn fast_path_ethflow_settle(web3: Web3) {
+///
+/// Without `put_app_data`, the app data only reaches the orderbook through the
+/// quote request.
+async fn fast_path_ethflow_settle(web3: Web3, put_app_data: bool) {
     let mut onchain = OnchainComponents::deploy(web3.clone()).await;
 
     let [solver] = onchain.make_solvers(2u64.eth()).await;
@@ -1888,9 +1944,8 @@ async fn fast_path_ethflow_settle(web3: Web3) {
     tracing::info!("Starting services.");
     let services = Services::new(&onchain).await;
 
-    // Long enough that the fast path is the only viable path within the test
-    // window; any settlement observed before `valid_from` proves the fast path
-    // fired.
+    // Long enough that only the fast path can settle a fast-path order within
+    // the test window.
     let exclusivity = Duration::from_secs(300);
     let autopilot_config = with_fast_path_exclusivity(
         AutopilotConfiguration::test("test_solver", solver.address()),
@@ -1907,18 +1962,26 @@ async fn fast_path_ethflow_settle(web3: Web3) {
     // ingestion sees `enableFastPath: true` and derives
     // `valid_from = now + fast_path_submission_deadline × block time` itself
     // (same behaviour as the orderbook applies to API-placed orders).
-    tracing::info!("Registering fast-path app data.");
     let fast_path_app_data = r#"{"metadata":{"enableFastPath":true}}"#;
-    let app_data_hex = services
-        .put_app_data(None, fast_path_app_data)
-        .await
-        .unwrap();
-    let app_data_hash = AppDataHash(
-        const_hex::decode(&app_data_hex[2..])
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    );
+    let app_data = if put_app_data {
+        tracing::info!("Registering fast-path app data.");
+        let app_data_hex = services
+            .put_app_data(None, fast_path_app_data)
+            .await
+            .unwrap();
+        OrderCreationAppData::Hash {
+            hash: AppDataHash(
+                const_hex::decode(&app_data_hex[2..])
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            ),
+        }
+    } else {
+        OrderCreationAppData::Full {
+            full: fast_path_app_data.to_string(),
+        }
+    };
 
     // Ethflow orders sign via EIP-1271 (owner is the ethflow contract), so the
     // quote must be requested with that signing scheme.
@@ -1930,9 +1993,7 @@ async fn fast_path_ethflow_settle(web3: Web3) {
         buy_token: *token.address(),
         receiver: trader.address().into(),
         validity: Validity::For(3600),
-        app_data: OrderCreationAppData::Hash {
-            hash: app_data_hash,
-        },
+        app_data,
         signing_scheme: QuoteSigningScheme::Eip1271 {
             onchain_order: true,
             verification_gas_limit: 0,
@@ -1946,13 +2007,21 @@ async fn fast_path_ethflow_settle(web3: Web3) {
         ..Default::default()
     };
     let quote_response = services.submit_quote(&quote_request).await.unwrap();
+    if !put_app_data {
+        // Quoting stores the app data in the background.
+        let hash = quote_response.quote.app_data.hash();
+        wait_for_condition(TIMEOUT, || async {
+            services.get_app_data(hash).await.is_ok()
+        })
+        .await
+        .unwrap();
+    }
 
     tracing::info!("Placing ethflow order on-chain.");
     let valid_to = chrono::offset::Utc::now().timestamp() as u32 + 3600;
     let ethflow_order =
         ExtendedEthFlowOrder::from_quote(&quote_response, valid_to).include_slippage_bps(300);
     let ethflow_contract = onchain.contracts().ethflows.first().unwrap();
-    let placed_at = std::time::Instant::now();
     ethflow_order
         .mine_order_creation(trader.address(), ethflow_contract)
         .await;
@@ -1982,15 +2051,91 @@ async fn fast_path_ethflow_settle(web3: Web3) {
     .await
     .unwrap();
 
-    // Regular-auction fallback would need to wait for the whole
-    // `exclusivity` window to elapse before touching the order. If it
-    // Fulfilled well within that window, only the fast path can be
-    // responsible.
-    let elapsed = placed_at.elapsed();
+    // The order is a fast-path order only if its app data reached the
+    // orderbook, so check that a fast-path auction settled it.
+    let trade = services
+        .get_trades(&order_uid)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
     assert!(
-        elapsed < exclusivity / 2,
-        "ethflow order settled after {elapsed:?} — regular auction fallback would have taken at \
-         least {exclusivity:?}, so this can't be attributed to the fast path",
+        settled_competition(&services, trade.tx_hash.unwrap())
+            .await
+            .fast_path,
+        "expected a fast-path auction"
+    );
+}
+
+/// An ethflow order whose app data opts into the fast path, but whose document
+/// the orderbook never received, is indexed as invalid.
+async fn fast_path_ethflow_unknown_app_data(web3: Web3) {
+    let mut onchain = OnchainComponents::deploy(web3.clone()).await;
+
+    let [solver] = onchain.make_solvers(2u64.eth()).await;
+    let [trader] = onchain.make_accounts(2u64.eth()).await;
+    let [token] = onchain
+        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
+        .await;
+
+    let services = Services::new(&onchain).await;
+    let autopilot_config = with_fast_path_exclusivity(
+        AutopilotConfiguration::test("test_solver", solver.address()),
+        Duration::from_secs(300),
+    );
+    services
+        .start_protocol_with_args(
+            autopilot_config,
+            configs::orderbook::Configuration::test_default(),
+            solver,
+        )
+        .await;
+
+    let quote_response = services
+        .submit_quote(&OrderQuoteRequest {
+            from: trader.address(),
+            sell_token: *onchain.contracts().weth.address(),
+            buy_token: *token.address(),
+            receiver: trader.address().into(),
+            validity: Validity::For(3600),
+            signing_scheme: QuoteSigningScheme::Eip1271 {
+                onchain_order: true,
+                verification_gas_limit: 0,
+            },
+            side: OrderQuoteSide::Sell {
+                sell_amount: SellAmount::AfterFee {
+                    value: NonZeroU256::try_from(1u64.eth()).unwrap(),
+                },
+            },
+            price_quality: PriceQuality::Optimal,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let valid_to = chrono::offset::Utc::now().timestamp() as u32 + 3600;
+    let mut ethflow_order =
+        ExtendedEthFlowOrder::from_quote(&quote_response, valid_to).include_slippage_bps(300);
+    ethflow_order.0.appData =
+        app_data::hash_full_app_data(br#"{"metadata":{"enableFastPath":true}}"#).into();
+    let ethflow_contract = onchain.contracts().ethflows.first().unwrap();
+    ethflow_order
+        .mine_order_creation(trader.address(), ethflow_contract)
+        .await;
+    let order_uid = ethflow_order
+        .uid(onchain.contracts(), ethflow_contract)
+        .await;
+
+    wait_for_condition(TIMEOUT, || async {
+        onchain.mint_block().await;
+        services.get_order(&order_uid).await.is_ok()
+    })
+    .await
+    .unwrap();
+    let order = services.get_order(&order_uid).await.unwrap();
+    assert_eq!(
+        order.metadata.onchain_order_data.unwrap().placement_error,
+        Some(OnchainOrderPlacementError::InvalidOrderData),
     );
 }
 
@@ -2051,13 +2196,13 @@ async fn fast_path_limit_too_tight_rejected(web3: Web3) {
     let exclusivity = Duration::from_secs(300);
     let orderbook_config = configs::orderbook::Configuration {
         // 1% protocol volume fee
-        fee_engine: fee_engine_with_partner_fee_room(Some(0.01)),
+        fee_engine: fee_engine_with_partner_fee_room(onchain.contracts().usdc, Some(0.01)),
         ..configs::orderbook::Configuration::test_default()
     };
     // 5% max partner fee budget — comfortably above the 2% we'll declare in
     // the partner-fee scenario further down.
     let autopilot_config = AutopilotConfiguration {
-        fee_engine: fee_engine_with_partner_fee_room(None),
+        fee_engine: fee_engine_with_partner_fee_room(onchain.contracts().usdc, None),
         ..AutopilotConfiguration::test("test_solver", solver.address())
     };
     let autopilot_config = with_fast_path_exclusivity(autopilot_config, exclusivity);

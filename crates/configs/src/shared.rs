@@ -123,7 +123,7 @@ impl Default for SharedConfig {
 
 /// Tuning parameters for the batching Ethereum RPC layer.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 #[cfg_attr(any(test, feature = "test-util"), derive(serde::Serialize))]
 pub struct EthRpcConfig {
     /// Maximum number of RPC calls in a single batch request.
@@ -386,6 +386,12 @@ mod tests {
         assert!(config.chain_id.is_none());
         assert_eq!(config.gas_estimators.len(), 1);
         assert!(matches!(config.gas_estimators[0], GasEstimatorType::Web3));
+    }
+
+    #[test]
+    fn ethrpc_config_rejects_unknown_fields() {
+        assert!(toml::from_str::<EthRpcConfig>(r#"timeout = "5s""#).is_ok());
+        assert!(toml::from_str::<EthRpcConfig>(r#"timout = "5s""#).is_err());
     }
 
     #[test]

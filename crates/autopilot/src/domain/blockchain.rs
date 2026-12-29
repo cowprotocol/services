@@ -18,6 +18,10 @@ pub struct CallFrame {
     pub to: Option<eth::Address>,
     /// Calldata input.
     pub input: Calldata,
+    /// Set if the call reverted. A reverted call's effects, including those
+    /// of its child calls, were rolled back.
+    #[serde(default)]
+    pub error: Option<String>,
     /// Recorded child calls.
     #[serde(default)]
     pub calls: Vec<CallFrame>,

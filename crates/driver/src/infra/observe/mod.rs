@@ -90,6 +90,16 @@ pub fn solutions(
     }
 }
 
+/// Observe that a solution was discarded because it could not be converted
+/// from the solver's response. `id` is the id the solver gave it.
+pub fn invalid_solution(solver: &solver::Name, id: u64, err: &solver::dto::Error) {
+    tracing::warn!(id, ?err, "discarded solution: invalid");
+    metrics::get()
+        .dropped_solutions
+        .with_label_values(&[solver.as_str(), "InvalidSolution"])
+        .inc();
+}
+
 /// Observe that a solution was discarded because it is empty.
 pub fn empty_solution(solver: &solver::Name, id: &solution::Id) {
     tracing::debug!(?id, "discarded solution: empty");
@@ -297,7 +307,6 @@ pub fn quoted(solver: &solver::Name, order: &quote::Order, result: &Result<Quote
                         quote::Error::Solver(solver::Error::Deserialize(_)) => {
                             "SolverDeserializeError"
                         }
-                        quote::Error::Solver(solver::Error::Dto(_)) => "SolverDtoError",
                         quote::Error::Solver(solver::Error::CustomError(_)) => "SolverCustomError",
                         quote::Error::Boundary(_) => "Unknown",
                         quote::Error::Encoding(_) => "Encoding",
@@ -460,9 +469,71 @@ pub fn invalid_dto(err: &impl std::error::Error, dto: &str) {
     tracing::warn!(?err, ?dto, "received invalid dto");
 }
 
-/// Observe that the quoting process is about to start.
-pub fn quoting(order: &quote::Order) {
+/// Observe that the quoting process is about to start. The returned guard must
+/// be held for the lifetime of the request; dropping it counts the request out
+/// of the in-flight gauge.
+#[must_use]
+pub fn quoting<'a>(solver: &'a solver::Name, order: &quote::Order) -> QuoteInFlight<'a> {
     tracing::trace!(?order, "quoting");
+    let remaining = (order.deadline - chrono::Utc::now()).num_milliseconds();
+    let metrics = metrics::get();
+    metrics
+        .quote_deadline_remaining_on_arrival
+        .with_label_values(&[solver.as_str()])
+        .observe(remaining.max(0) as f64 / 1000.);
+    metrics
+        .quote_in_flight
+        .with_label_values(&[solver.as_str()])
+        .inc();
+    QuoteInFlight(solver.as_str())
+}
+
+/// Decrements the in-flight gauge on drop, so early returns and cancelled
+/// requests are counted out too.
+pub struct QuoteInFlight<'a>(&'a str);
+
+impl<'a> Drop for QuoteInFlight<'a> {
+    fn drop(&mut self) {
+        metrics::get()
+            .quote_in_flight
+            .with_label_values(&[self.0])
+            .dec();
+    }
+}
+
+/// Records the pre-solve time of a quote on drop, with its result.
+pub struct QuotePreSolveTimer<'a> {
+    solver: &'a str,
+    start: std::time::Instant,
+    result: &'static str,
+}
+
+impl<'a> QuotePreSolveTimer<'a> {
+    /// Start the timer for the time a quote spends in the driver before the
+    /// solver call. A timer that is dropped before `finish` counts as
+    /// cancelled.
+    #[must_use]
+    pub fn start(solver: &'a solver::Name) -> Self {
+        Self {
+            solver: solver.as_str(),
+            start: std::time::Instant::now(),
+            result: "cancelled",
+        }
+    }
+
+    /// Record the pre-solve time with the result of the pre-solve steps.
+    pub fn finish<T, E>(mut self, result: &Result<T, E>) {
+        self.result = if result.is_ok() { "success" } else { "error" };
+    }
+}
+
+impl Drop for QuotePreSolveTimer<'_> {
+    fn drop(&mut self) {
+        metrics::get()
+            .quote_pre_solve_time
+            .with_label_values(&[self.solver, self.result])
+            .observe(self.start.elapsed().as_secs_f64());
+    }
 }
 
 fn competition_error(err: &competition::Error) -> &'static str {
@@ -471,7 +542,6 @@ fn competition_error(err: &competition::Error) -> &'static str {
         competition::Error::DeadlineExceeded(_) => "DeadlineExceeded",
         competition::Error::Solver(solver::Error::Http(_)) => "SolverHttpError",
         competition::Error::Solver(solver::Error::Deserialize(_)) => "SolverDeserializeError",
-        competition::Error::Solver(solver::Error::Dto(_)) => "SolverDtoError",
         competition::Error::Solver(solver::Error::CustomError(_)) => "SolverCustomError",
         competition::Error::SubmissionError => "SubmissionError",
         competition::Error::TooManyPendingSettlements => "TooManyPendingSettlements",

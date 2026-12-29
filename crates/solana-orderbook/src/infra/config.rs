@@ -4,9 +4,10 @@ use {
     crate::infra::api::ValidationParameters,
     configs::{
         database::DatabasePoolConfig,
+        order_quoting::ExternalSolver,
         orderbook::VolumeFeeConfig,
         price_estimation::QuoteVerificationMode,
-        shared::LoggingConfig,
+        shared::{EventBusConfig, LoggingConfig},
     },
     serde::Deserialize,
     serde_ext::{deserialize_solana_pubkey_b58, deserialize_url_with_trailing_slash},
@@ -60,12 +61,21 @@ pub struct Config {
     pub sponsoring: Option<Sponsoring>,
     /// Quote verification. Absent, every quote is unverified.
     pub quote_verification: Option<QuoteVerification>,
+    /// Quotes for orders created on chain. Absent, such an order gets none.
+    /// To be set only next to an autopilot whose `quote-link-grace-period`
+    /// holds these orders: an order the autopilot cuts first gets no quote.
+    pub on_chain_quotes: Option<OnChainQuotes>,
     /// Most bytes an app data document may have.
     #[serde(default = "default_app_data_size_limit")]
     pub app_data_size_limit: usize,
+    /// Accounts refused a quote and a sponsored placement.
+    #[serde(default)]
+    pub banned_users: banned_users::Config<Pubkey>,
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// The event bus the events go to. Absent, none are published.
+    pub event_bus: Option<EventBusConfig>,
 }
 
 impl Config {
@@ -85,11 +95,10 @@ impl Config {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Quoting {
-    /// Base URLs of the drivers asked to quote orders. A missing trailing
-    /// slash is added: routes resolve relative to these, so without it the
-    /// last path segment would be replaced rather than extended.
-    #[serde(deserialize_with = "deserialize_urls_with_trailing_slash")]
-    pub drivers: Vec<Url>,
+    /// The drivers asked to quote orders, as in the EVM orderbook's
+    /// `price-estimation-drivers`. The name labels the driver's quotes in logs
+    /// and metrics.
+    pub drivers: Vec<ExternalSolver>,
     /// Base URL of the autopilot, whose native price cache gates quotes: a
     /// pair with a token no estimator prices answers `NoLiquidity`.
     #[serde(deserialize_with = "deserialize_url_with_trailing_slash")]
@@ -156,6 +165,41 @@ pub struct Sponsoring {
     /// product this bounds, so it caps what a placement can spend.
     #[serde(default = "default_max_priority_fee_lamports")]
     pub max_priority_fee_lamports: u64,
+    /// Whether placement refuses an order its simulated creation leaves
+    /// unfunded. Off, placement logs such an order and accepts it.
+    #[serde(default)]
+    pub refuse_unfunded_orders: bool,
+}
+
+/// Configuration of the task that decides the quote of each order created
+/// on chain, as placement decides a sponsored order's. Of the orderbooks
+/// sharing a database, one runs the task and the others stand by.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct OnChainQuotes {
+    /// How often the task looks for orders waiting for their decision. Must
+    /// be above zero.
+    #[serde(
+        deserialize_with = "deserialize_nonzero_duration",
+        default = "default_on_chain_quote_poll_interval"
+    )]
+    pub poll_interval: Duration,
+}
+
+fn default_on_chain_quote_poll_interval() -> Duration {
+    Duration::from_millis(500)
+}
+
+/// Parses a human-readable duration and rejects zero.
+fn deserialize_nonzero_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let duration: Duration = humantime_serde::deserialize(deserializer)?;
+    if duration.is_zero() {
+        return Err(serde::de::Error::custom("the duration must be above zero"));
+    }
+    Ok(duration)
 }
 
 /// Quote verification configuration: each driver's quoted settlement is
@@ -229,23 +273,6 @@ fn default_app_data_size_limit() -> usize {
     8192
 }
 
-/// Appends the trailing slash `Url::join` needs to every URL in the list.
-fn deserialize_urls_with_trailing_slash<'de, D>(deserializer: D) -> Result<Vec<Url>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let urls = Vec::<Url>::deserialize(deserializer)?;
-    Ok(urls
-        .into_iter()
-        .map(|mut url| {
-            if !url.path().ends_with('/') {
-                url.set_path(&format!("{}/", url.path()));
-            }
-            url
-        })
-        .collect())
-}
-
 fn default_quote_timeout() -> Duration {
     Duration::from_secs(5)
 }
@@ -286,7 +313,11 @@ mod tests {
         assert!(config.database.read_url.is_none());
         assert_eq!(config.http.bind_address, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(config.logging.filter, "info,solana_orderbook=debug");
-        assert_eq!(config.quoting.drivers[0].as_str(), "http://localhost:8000/");
+        assert_eq!(config.quoting.drivers[0].name, "baseline");
+        assert_eq!(
+            config.quoting.drivers[0].url.as_str(),
+            "http://localhost:8000/"
+        );
         assert_eq!(config.quoting.autopilot.as_str(), "http://localhost:12088/");
         assert_eq!(config.quoting.timeout, Duration::from_secs(5));
         assert_eq!(config.quoting.min_validity, Duration::from_secs(60));
@@ -294,6 +325,35 @@ mod tests {
         assert_eq!(config.quoting.quote_expiry, Duration::from_secs(60));
         assert_eq!(config.quoting.fast_results_required.get(), 2);
         assert_eq!(config.app_data_size_limit, 8192);
+        assert!(config.banned_users.addresses.is_empty());
+        assert!(config.banned_users.hermod.is_none());
+        assert!(config.on_chain_quotes.is_none());
+    }
+
+    #[test]
+    fn banned_users_addresses_are_base58() {
+        let config: banned_users::Config<Pubkey> =
+            toml::from_str(r#"addresses = ["9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"]"#)
+                .unwrap();
+        assert_eq!(
+            config.addresses,
+            [Pubkey::from_str_const(
+                "9VXC6LH9eXMBpXLQnxMYAGkjs59Zon2ACciJwQ6iMzNB"
+            )]
+        );
+    }
+
+    #[test]
+    fn on_chain_quotes_poll_twice_a_second_by_default() {
+        let section: OnChainQuotes = toml::from_str("").unwrap();
+        assert_eq!(section.poll_interval, Duration::from_millis(500));
+        let section: OnChainQuotes = toml::from_str(r#"poll-interval = "2s""#).unwrap();
+        assert_eq!(section.poll_interval, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn on_chain_quotes_reject_a_zero_poll_interval() {
+        assert!(toml::from_str::<OnChainQuotes>(r#"poll-interval = "0s""#).is_err());
     }
 
     #[test]
@@ -308,10 +368,10 @@ mod tests {
         assert!(!format!("{config:?}").contains("secret"));
     }
 
-    /// Routes resolve relative to the driver and autopilot URLs, so a base
-    /// URL with a path keeps it instead of having its last segment replaced.
+    /// Routes resolve relative to the autopilot URL, so a base URL with a path
+    /// keeps it instead of having its last segment replaced.
     #[test]
-    fn urls_get_a_trailing_slash() {
+    fn autopilot_url_gets_a_trailing_slash() {
         #[derive(Debug, Deserialize)]
         struct Wrapper {
             quoting: Quoting,
@@ -319,19 +379,11 @@ mod tests {
         let wrapper: Wrapper = toml::de::from_str(
             r#"
             [quoting]
-            drivers = ["http://driver/baseline"]
+            drivers = []
             autopilot = "http://autopilot/base"
             "#,
         )
         .unwrap();
-        assert_eq!(
-            wrapper.quoting.drivers[0].as_str(),
-            "http://driver/baseline/"
-        );
-        assert_eq!(
-            wrapper.quoting.drivers[0].join("quote").unwrap().as_str(),
-            "http://driver/baseline/quote"
-        );
         assert_eq!(wrapper.quoting.autopilot.as_str(), "http://autopilot/base/");
     }
 }

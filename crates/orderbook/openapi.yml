@@ -27,10 +27,6 @@ servers:
     url: "https://api.cow.fi/polygon"
   - description: Polygon (Staging)
     url: "https://barn.api.cow.fi/polygon"
-  - description: Linea (Prod)
-    url: "https://api.cow.fi/linea"
-  - description: Linea (Staging)
-    url: "https://barn.api.cow.fi/linea"
   - description: BNB (Prod)
     url: "https://api.cow.fi/bnb"
   - description: BNB (Staging)
@@ -158,27 +154,9 @@ paths:
           content:
             application/json:
               schema:
-                oneOf:
-                  - type: object
-                    properties:
-                      order:
-                        $ref: "#/components/schemas/Order"
-                    required:
-                      - order
-                  - type: object
-                    properties:
-                      error:
-                        type: object
-                        properties:
-                          uid:
-                            $ref: "#/components/schemas/UID"
-                          description:
-                            type: string
-                        required:
-                          - uid
-                          - description
-                    required:
-                      - error
+                type: array
+                items:
+                  $ref: "#/components/schemas/OrderByUidResult"
         "400":
           description: Request array size larger than 128 or unable to parse request body as valid JSON.
         "422":
@@ -1499,6 +1477,31 @@ components:
                   type: array
                   items:
                     $ref: "#/components/schemas/InteractionData"
+    OrderByUidResult:
+      description: >
+        One element of the `POST /api/v1/orders/by_uids` response: either the
+        full order, or its UID and a description of what went wrong.
+      oneOf:
+        - type: object
+          properties:
+            order:
+              $ref: "#/components/schemas/Order"
+          required:
+            - order
+        - type: object
+          properties:
+            error:
+              type: object
+              properties:
+                uid:
+                  $ref: "#/components/schemas/UID"
+                description:
+                  type: string
+              required:
+                - uid
+                - description
+          required:
+            - error
     AuctionOrder:
       description: >
         A solvable order included in the current batch auction. Contains the
@@ -1591,7 +1594,7 @@ components:
             order.
           type: array
           items:
-            $ref: "#/components/schemas/FeePolicy"
+            $ref: "#/components/schemas/AuctionFeePolicy"
         quote:
           description: |
             A winning quote.
@@ -2530,6 +2533,52 @@ components:
           properties:
             priceImprovement:
               $ref: "#/components/schemas/PriceImprovement"
+          required:
+            - priceImprovement
+    FeeOrigin:
+      description: >
+        Who a protocol fee benefits. Missing means `protocol`. The solver's own
+        fee is not part of the API.
+      type: string
+      enum:
+        - protocol
+        - partner
+    AuctionFeePolicy:
+      description: >
+        A fee policy of an order in the auction. It is a `FeePolicy` that also
+        says who the fee benefits.
+      oneOf:
+        - type: object
+          properties:
+            surplus:
+              allOf:
+                - $ref: "#/components/schemas/Surplus"
+                - type: object
+                  properties:
+                    origin:
+                      $ref: "#/components/schemas/FeeOrigin"
+          required:
+            - surplus
+        - type: object
+          properties:
+            volume:
+              allOf:
+                - $ref: "#/components/schemas/Volume"
+                - type: object
+                  properties:
+                    origin:
+                      $ref: "#/components/schemas/FeeOrigin"
+          required:
+            - volume
+        - type: object
+          properties:
+            priceImprovement:
+              allOf:
+                - $ref: "#/components/schemas/PriceImprovement"
+                - type: object
+                  properties:
+                    origin:
+                      $ref: "#/components/schemas/FeeOrigin"
           required:
             - priceImprovement
     ExecutedProtocolFee:

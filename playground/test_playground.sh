@@ -32,7 +32,16 @@ echo -e "\n    Private key: $PRIVATE_KEY"
 receiver=$(cast wallet address $PRIVATE_KEY)
 
 # Calculate AppData hash
-app_data_hash=$(cast keccak $APPDATA)
+app_data_hash=$(cast keccak "$APPDATA")
+
+# EthFlow orders only carry the AppData hash on-chain, and the autopilot marks
+# them invalid if it doesn't know the full AppData, so register it first.
+echo -e "\n>>> Registering AppData $app_data_hash..."
+curl --retry 5 --fail-with-body -s --show-error -X 'PUT' \
+  "http://$HOST/api/v1/app_data/$app_data_hash" \
+  -H 'accept: application/json' \
+  -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg fullAppData "$APPDATA" '{fullAppData: $fullAppData}')" > /dev/null
 
 echo -e "\n>>> Requesting price quote for buying USDC for WETH..."
 quote_response=$( curl --retry 5 --fail-with-body -s --show-error -X 'POST' \

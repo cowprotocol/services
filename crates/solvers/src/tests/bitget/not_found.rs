@@ -16,7 +16,7 @@ async fn sell_no_liquidity() {
             res: json!({
                 "status": 1,
                 "error_code": 80005,
-                "message": "Insufficient liquidity; transaction cannot be completed at this time.",
+                "msg": "Insufficient liquidity; transaction cannot be completed at this time.",
                 "data": null
             }),
         },

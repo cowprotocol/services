@@ -10,9 +10,11 @@ use {
         extract::State,
         routing::{get, post},
     },
+    observe::tracing::distributed::axum::{make_span, record_trace_id},
     serde_json::{Value, json},
     std::{future::Future, net::SocketAddr, sync::Arc},
-    tower_http::limit::RequestBodyLimitLayer,
+    tower::ServiceBuilder,
+    tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer},
 };
 
 const REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
@@ -44,7 +46,14 @@ impl Api {
             .route("/solve", post(solve))
             .with_state(self.solver)
             .layer(RequestBodyLimitLayer::new(REQUEST_BODY_LIMIT))
-            .layer(axum::extract::DefaultBodyLimit::disable());
+            .layer(axum::extract::DefaultBodyLimit::disable())
+            // Takes the request id and trace context of the driver, so the
+            // logs of a solve can be matched to the driver's logs.
+            .layer(
+                ServiceBuilder::new()
+                    .layer(TraceLayer::new_for_http().make_span_with(make_span))
+                    .map_request(record_trace_id),
+            );
 
         // Build the routes once: serving the `Router` itself deep-clones every
         // route, middleware included, per accepted connection.

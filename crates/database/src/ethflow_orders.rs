@@ -144,10 +144,21 @@ pub async fn refundable_orders(
     // table order_quotes contains entries with buy_amount = 0 (see
     // https://github.com/cowprotocol/services/pull/1767#issuecomment-1680825756)
 
-    let creation_filter = max_lookback_time
+    let (creation_filter, valid_to_filter) = max_lookback_time
         .map(|window| {
             let created_after = (chrono::Utc::now() - window).format("%Y-%m-%d %H:%M:%S");
-            format!("AND o.creation_timestamp >= '{created_after}'")
+            (
+                format!("AND o.creation_timestamp >= '{created_after}'"),
+                // To speed up the query we also limit the number of
+                // orders to analyze by requiring the orders to expire
+                // after the start of the lookback window.
+                // The invariant that only orders with a reasonable
+                // total validity are eligible for refunds are still
+                // enforced by the hardcoded part of the query below.
+                format!(
+                    "AND eo.valid_to >= extract(epoch FROM '{created_after}'::timestamptz)::bigint"
+                ),
+            )
         })
         .unwrap_or_default();
 
@@ -162,6 +173,7 @@ JOIN order_quotes oq ON oq.order_uid = eo.uid
     AND o.sell_amount = oq.sell_amount
     AND (1.0 - o.buy_amount / GREATEST(oq.buy_amount,1)) >= $3
 WHERE eo.valid_to < $1
+    {valid_to_filter}
     AND eo.valid_to - extract(epoch FROM o.creation_timestamp)::int > $2
     AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.order_uid = eo.uid)
     AND NOT EXISTS (SELECT 1 FROM ethflow_refunds o_ref WHERE o_ref.order_uid = eo.uid)

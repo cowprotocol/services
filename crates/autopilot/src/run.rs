@@ -38,7 +38,6 @@ use {
     futures::channel::mpsc,
     http_client::HttpClientFactory,
     model::DomainSeparator,
-    num::ToPrimitive,
     observe::{config::EventBusConfig, metrics::LivenessChecking},
     price_estimation::{
         config::price_estimation::BalanceOverridesConfigExt,
@@ -305,9 +304,10 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         block_stream: eth.current_block().clone(),
     });
 
+    let price_estimation = Arc::new(config.price_estimation);
     let mut price_estimator_factory = PriceEstimatorFactory::new(
-        &config.price_estimation,
-        &config.native_price_estimation.shared,
+        price_estimation.clone(),
+        config.native_price_estimation.shared.clone(),
         factory::Network {
             web3: web3.clone(),
             simulation_web3,
@@ -380,23 +380,21 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         )
     };
 
-    let price_estimator = price_estimator_factory
-        .price_estimator(
-            &config
-                .order_quoting
-                .price_estimation_drivers
-                .iter()
-                .map(
-                    |price_estimator_driver| configs::native_price_estimators::ExternalSolver {
-                        name: price_estimator_driver.name.clone(),
-                        url: price_estimator_driver.url.clone(),
-                    },
-                )
-                .collect::<Vec<_>>(),
-            api_native_price_estimator.clone(),
-            gas_price_estimator.clone(),
-        )
-        .unwrap();
+    let price_estimator = price_estimator_factory.price_estimator(
+        &config
+            .order_quoting
+            .price_estimation_drivers
+            .iter()
+            .map(
+                |price_estimator_driver| configs::native_price_estimators::ExternalSolver {
+                    name: price_estimator_driver.name.clone(),
+                    url: price_estimator_driver.url.clone(),
+                },
+            )
+            .collect::<Vec<_>>(),
+        api_native_price_estimator.clone(),
+        gas_price_estimator.clone(),
+    );
 
     let skip_event_sync_start = if config.ethflow.skip_event_sync {
         Some(
@@ -440,6 +438,12 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         skip_event_sync_start,
     );
 
+    let usd_reference_token = shared::fee_engine::UsdReferenceToken::fetch(
+        &config.fee_engine,
+        token_info_fetcher.as_ref(),
+    )
+    .await
+    .expect("fee engine USD reference token must load");
     let quoter = Arc::new(OrderQuoter::new(
         price_estimator,
         api_native_price_estimator.clone(),
@@ -463,24 +467,12 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
             )
             .unwrap(),
         },
-        config.price_estimation.quote_timeout,
-        config.price_estimation.max_quote_timeout,
+        price_estimation.quote_timeout,
+        price_estimation.max_quote_timeout,
+        usd_reference_token.address,
     ));
 
-    let banned_users =
-        Arc::new(order_validation::banned::Users::new(
-            config.banned_users.hermod.clone().map(|hermod| {
-                order_validation::banned::HermodConfig {
-                    url: hermod.url,
-                    hmac_key: hermod.hmac_key.into_inner(),
-                    api_key: hermod.api_key.map(|key| key.into_inner()),
-                    refresh_interval: hermod.refresh_interval,
-                    max_idle: hermod.max_idle,
-                }
-            }),
-            config.banned_users.addresses,
-            config.banned_users.max_cache_size.get().to_u64().unwrap(),
-        ));
+    let banned_users = Arc::new(order_validation::banned::Users::new(config.banned_users));
 
     // New-order notifications from the DB fan out to two subscribers: the run
     // loop wakes on any new order to consider it for the next auction cycle,
@@ -507,6 +499,8 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     let protocol_fees = Arc::new(
         fee_engine::FeeEngineFees::new(
             &config.fee_engine,
+            usd_reference_token,
+            chain,
             *eth.contracts().weth().address(),
             &config.surplus_capturing_jit_order_owners,
             config.run_loop.canonical_batch_interval.is_some(),
@@ -539,7 +533,7 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
     let api_task = tokio::spawn(infra::api::serve(
         config.api_address,
         api_native_price_estimator,
-        config.price_estimation.quote_timeout,
+        price_estimation.quote_timeout,
         api_shutdown_receiver,
     ));
 

@@ -33,7 +33,7 @@ use {
     crate::{
         boundary,
         domain,
-        fee_engine::FeeEngineFees,
+        fee_engine::{FeeEngineFees, warn_skipped_rules},
         infra::{
             self,
             persistence::{FastPathOrder, FastPathPromotion, StagedFastPathCompetition, dto},
@@ -46,10 +46,13 @@ use {
     bigdecimal::BigDecimal,
     chrono::{DateTime, Utc},
     database::byte_array::ByteArray,
+    eth_domain_types as eth,
+    fee_engine::NativePrices,
     futures::{StreamExt, channel::mpsc},
     model::order::OrderKind,
     number::conversions::u256_to_big_decimal,
     price_estimation::native::to_normalized_price,
+    shared::fee_engine::auction_native_price,
     std::{
         collections::{BTreeMap, HashMap},
         sync::Arc,
@@ -216,11 +219,27 @@ impl FastPathHandler {
     ) -> Result<FastPathSettleAttempt, PreflightError> {
         let staged = pending.staged.ok_or(PreflightError::NoStagedData)?;
 
+        let prices = &staged.data.native_prices;
+        let native_prices = NativePrices {
+            sell_token: prices
+                .get(&pending.model_order.data.sell_token)
+                .map(auction_native_price),
+            buy_token: prices
+                .get(&pending.model_order.data.buy_token)
+                .map(auction_native_price),
+            usd: staged.data.usd_token_price.as_ref().map(|price| {
+                self.protocol_fees
+                    .usd_reference_token()
+                    .usd_native_price(price)
+            }),
+        };
         // Volume-only: fast-path settles at the quoted price, so any
         // policy that requires a surplus baseline doesn't apply.
-        let volume_fee_policies: Vec<_> = self
-            .protocol_fees
-            .auction_fees(&pending.model_order, None, Utc::now())
+        let (fee_policies, skipped) =
+            self.protocol_fees
+                .auction_fees(&pending.model_order, None, native_prices, Utc::now());
+        warn_skipped_rules(skipped);
+        let volume_fee_policies: Vec<_> = fee_policies
             .into_iter()
             .filter(|fee| matches!(fee.policy, domain::fee::Policy::Volume { .. }))
             .collect();
@@ -464,12 +483,15 @@ impl FastPathHandler {
                 solutions: solution_rows,
                 fee_policies: volume_fee_policies.clone(),
                 reference_score,
-                penalty_cap_native,
+                penalty_cap_native: penalty_cap_native
+                    .map(|cap| u256_to_big_decimal(&cap.0))
+                    .unwrap_or_default(),
             })
             .await
             .map_err(PreflightError::PersistFailed)?;
 
-        let order = boundary::order::to_domain(&order, volume_fee_policies, None, None);
+        let order =
+            boundary::order::to_domain(&order, volume_fee_policies, None, penalty_cap_native);
         Ok(FinalOrderExecution {
             order,
             limit_sell,
@@ -478,15 +500,13 @@ impl FastPathHandler {
     }
 
     /// The CIP-87 penalty cap for a fast-path order: the same cap a regular
-    /// auction would assign, or 0 when the calculator is disabled.
+    /// auction would assign, or `None` when the calculator is disabled.
     fn penalty_cap_native(
         &self,
         order: &model::order::Order,
         native_prices: &HashMap<Address, U256>,
-    ) -> BigDecimal {
-        let Some(calculator) = self.penalty_cap_calculator.as_ref() else {
-            return 0.into();
-        };
+    ) -> Option<eth::Ether> {
+        let calculator = self.penalty_cap_calculator.as_ref()?;
         let mut prices: BTreeMap<Address, U256> = native_prices
             .iter()
             .map(|(token, price)| (*token, *price))
@@ -497,7 +517,7 @@ impl FastPathHandler {
         prices
             .entry(*self.eth.contracts().weth().address())
             .or_insert_with(|| to_normalized_price(1.0).expect("1.0 is a valid native price"));
-        u256_to_big_decimal(&calculator.calculate(order, &prices).0)
+        Some(calculator.calculate(order, &prices))
     }
 
     /// Computes timestamp and number of the last block the order may be

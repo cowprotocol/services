@@ -14,7 +14,8 @@ pub struct Args {
     #[clap(
         long,
         env,
-        default_value = "warn,driver=debug,driver::infra::solver=trace,shared=debug,solver=debug"
+        default_value = "warn,driver=debug,driver::infra::solver=trace,shared=debug,solver=debug,\
+                         observe=info"
     )]
     pub log: String,
 
@@ -35,14 +36,6 @@ pub struct Args {
     /// The node RPC API endpoint.
     #[clap(long, env)]
     pub ethrpc: Url,
-
-    /// The amount of RPC calls to pack into a single RPC request.
-    #[clap(long, env, default_value = "20")]
-    pub ethrpc_max_batch_size: usize,
-
-    /// The maximum number of concurrent requests to the RPC node.
-    #[clap(long, env, default_value = "10")]
-    pub ethrpc_max_concurrent_requests: usize,
 
     /// Path to the driver configuration file. This file should be in TOML
     /// format. For an example see

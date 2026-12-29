@@ -237,6 +237,13 @@ pub struct QuoteData {
     /// exactly `sell_amount` were traded.
     pub quoted_buy_amount: U256,
     pub fee_parameters: FeeParameters,
+    /// The native price of the buy token, like
+    /// `FeeParameters::sell_token_price` for the sell token. `None` for a
+    /// quote stored before the database kept it.
+    pub buy_token_price: Option<f64>,
+    /// The native price of the USD reference token. `None` when the quoter
+    /// had no price for it or the quote was stored before the database kept it.
+    pub usd_token_price: Option<f64>,
     pub kind: OrderKind,
     pub expiration: DateTime<Utc>,
     /// Since different quote kinds have different expirations,
@@ -302,6 +309,9 @@ pub struct QuoteCompetitionMetadata {
     pub gas_price: f64,
     pub buy_token_price: f64,
     pub sell_token_price: f64,
+    /// The native price of the USD reference token. `None` when the quoter
+    /// had no price for it.
+    pub usd_token_price: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -353,6 +363,8 @@ impl QuoteCompetition {
                 gas_price: self.metadata.gas_price,
                 sell_token_price: self.metadata.sell_token_price,
             },
+            buy_token_price: Some(self.metadata.buy_token_price),
+            usd_token_price: self.metadata.usd_token_price,
             kind: self.request.kind,
             expiration: self.metadata.expiration,
             quote_kind: self.request.quote_kind.clone(),
@@ -403,6 +415,8 @@ impl TryFrom<QuoteRow> for QuoteData {
                 gas_price: row.gas_price,
                 sell_token_price: row.sell_token_price,
             },
+            buy_token_price: row.buy_token_price,
+            usd_token_price: row.usd_token_price,
             kind: order_kind_from(row.order_kind),
             expiration: row.expiration_timestamp,
             quote_kind: row.quote_kind,
@@ -609,9 +623,13 @@ pub struct OrderQuoter {
     default_quote_timeout: std::time::Duration,
     max_quote_timeout: std::time::Duration,
     streaming_price_estimator: Option<Arc<dyn StreamingPriceEstimating>>,
+    /// The token whose native price each quote keeps as the price of USD,
+    /// e.g. USDC.
+    usd_reference_token: Address,
 }
 
 impl OrderQuoter {
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         price_estimator: Arc<dyn CompetitionPriceEstimating>,
         native_price_estimator: Arc<dyn NativePriceEstimating>,
@@ -620,6 +638,7 @@ impl OrderQuoter {
         validity: Validity,
         default_quote_timeout: std::time::Duration,
         max_quote_timeout: std::time::Duration,
+        usd_reference_token: Address,
     ) -> Self {
         assert!(
             max_quote_timeout >= default_quote_timeout,
@@ -635,7 +654,21 @@ impl OrderQuoter {
             default_quote_timeout,
             max_quote_timeout,
             streaming_price_estimator: None,
+            usd_reference_token,
         }
+    }
+
+    /// The native price of the USD reference token. A quote does not fail
+    /// without it: `None` when the estimate fails.
+    async fn usd_token_price(&self, timeout: std::time::Duration) -> Option<f64> {
+        let token = self.usd_reference_token;
+        self.native_price_estimator
+            .estimate_native_price(token, timeout)
+            .await
+            .inspect_err(
+                |err| tracing::warn!(?err, %token, "no native price for the USD reference token"),
+            )
+            .ok()
     }
 
     pub fn with_streaming_estimator(
@@ -687,7 +720,13 @@ impl OrderQuoter {
 
         let trade_query =
             Arc::new(parameters.to_price_query(self.default_quote_timeout, self.max_quote_timeout));
-        let (effective_gas_price, trade_estimates, sell_token_price, buy_token_price) = futures::try_join!(
+        let (
+            effective_gas_price,
+            trade_estimates,
+            sell_token_price,
+            buy_token_price,
+            usd_token_price,
+        ) = futures::try_join!(
             self.gas_estimator
                 .effective_gas_price()
                 .map_err(|err| CalculateQuoteError::from((
@@ -703,6 +742,7 @@ impl OrderQuoter {
             self.native_price_estimator
                 .estimate_native_price(parameters.buy_token, trade_query.timeout)
                 .map_err(|err| (EstimatorKind::NativeBuy, err).into()),
+            async { Ok(self.usd_token_price(trade_query.timeout).await) },
         )?;
 
         let quote_id = self.quote_id_for(trade_estimates.best()).await?;
@@ -712,6 +752,7 @@ impl OrderQuoter {
             effective_gas_price,
             sell_token_price,
             buy_token_price,
+            usd_token_price,
             expiration,
             quote_id,
         )
@@ -825,7 +866,7 @@ impl StreamingQuoting for OrderQuoter {
         let trade_query =
             Arc::new(parameters.to_price_query(self.default_quote_timeout, self.max_quote_timeout));
 
-        let (effective_gas_price, sell_token_price, buy_token_price) = futures::try_join!(
+        let (effective_gas_price, sell_token_price, buy_token_price, usd_token_price) = futures::try_join!(
             self.gas_estimator
                 .effective_gas_price()
                 .map_err(|err| CalculateQuoteError::from((
@@ -842,6 +883,7 @@ impl StreamingQuoting for OrderQuoter {
             self.native_price_estimator
                 .estimate_native_price(parameters.buy_token, trade_query.timeout)
                 .map_err(|err| CalculateQuoteError::from((EstimatorKind::NativeBuy, err))),
+            async { Ok(self.usd_token_price(trade_query.timeout).await) },
         )?;
 
         let expiration = self.quote_expiration(&parameters);
@@ -892,6 +934,7 @@ impl StreamingQuoting for OrderQuoter {
                     effective_gas_price,
                     sell_token_price,
                     buy_token_price,
+                    usd_token_price,
                     expiration,
                     quote_id,
                 ) {
@@ -966,12 +1009,14 @@ pub fn quote_kind_from_signing_scheme(scheme: &QuoteSigningScheme) -> QuoteKind 
 /// fee would consume the entire requested `SellAmount::BeforeFee` amount, so
 /// the returned competition is guaranteed to produce a usable `Quote` via
 /// `QuoteCompetition::to_final_quote`.
+#[expect(clippy::too_many_arguments)]
 fn assemble_quote_data(
     parameters: &QuoteParameters,
     estimates: RankedEstimates,
     effective_gas_price: u128,
     sell_token_price: f64,
     buy_token_price: f64,
+    usd_token_price: Option<f64>,
     expiration: DateTime<Utc>,
     quote_id: QuoteId,
 ) -> Result<QuoteCompetition, CalculateQuoteError> {
@@ -1036,6 +1081,7 @@ fn assemble_quote_data(
             gas_price: effective_gas_price as f64,
             buy_token_price,
             sell_token_price,
+            usd_token_price,
         },
     );
 
@@ -1242,6 +1288,12 @@ mod tests {
                 move |q, _| *q == buy_token
             })
             .returning(|_, _| async { Ok(0.2) }.boxed());
+        // The quote also keeps the price of the USD reference token.
+        let usd_token = Address::repeat_byte(4);
+        native_price_estimator
+            .expect_estimate_native_price()
+            .withf(move |q, _| *q == usd_token)
+            .returning(|_, _| async { Ok(0.4) }.boxed());
 
         let gas_estimator = FakeGasPriceEstimator::new(gas_price);
 
@@ -1275,6 +1327,7 @@ mod tests {
                     gas_price: 2.,
                     buy_token_price: 0.2,
                     sell_token_price: 0.2,
+                    usd_token_price: Some(0.4),
                 },
             )))
             .returning(|_| Ok(1337));
@@ -1289,6 +1342,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: usd_token,
         };
 
         let competition = quoter.calculate_quote(parameters.clone()).await.unwrap();
@@ -1310,6 +1364,8 @@ mod tests {
                         gas_price: 2.,
                         sell_token_price: 0.2,
                     },
+                    buy_token_price: Some(0.2),
+                    usd_token_price: Some(0.4),
                     kind: OrderKind::Sell,
                     expiration: now + chrono::Duration::seconds(60i64),
                     quote_kind: QuoteKind::Standard,
@@ -1438,6 +1494,7 @@ mod tests {
                     gas_price: 2.,
                     buy_token_price: 0.2,
                     sell_token_price: 0.2,
+                    usd_token_price: Some(0.2),
                 },
             )))
             .returning(|_| Ok(1337));
@@ -1452,6 +1509,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: parameters.sell_token,
         };
 
         let competition = quoter.calculate_quote(parameters.clone()).await.unwrap();
@@ -1473,6 +1531,8 @@ mod tests {
                         gas_price: 2.,
                         sell_token_price: 0.2,
                     },
+                    buy_token_price: Some(0.2),
+                    usd_token_price: Some(0.2),
                     kind: OrderKind::Sell,
                     expiration: now + chrono::Duration::seconds(60i64),
                     quote_kind: QuoteKind::Standard,
@@ -1596,6 +1656,7 @@ mod tests {
                     gas_price: 2.,
                     buy_token_price: 0.2,
                     sell_token_price: 0.2,
+                    usd_token_price: Some(0.2),
                 },
             )))
             .returning(|_| Ok(1337));
@@ -1610,6 +1671,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: parameters.sell_token,
         };
 
         let competition = quoter.calculate_quote(parameters.clone()).await.unwrap();
@@ -1631,6 +1693,8 @@ mod tests {
                         gas_price: 2.,
                         sell_token_price: 0.2,
                     },
+                    buy_token_price: Some(0.2),
+                    usd_token_price: Some(0.2),
                     kind: OrderKind::Buy,
                     expiration: now + chrono::Duration::seconds(60i64),
                     quote_kind: QuoteKind::Standard,
@@ -1717,6 +1781,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: parameters.sell_token,
         };
 
         assert!(matches!(
@@ -1797,6 +1862,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: parameters.sell_token,
         };
 
         assert!(matches!(
@@ -1838,6 +1904,8 @@ mod tests {
                 gas_price: 2.,
                 sell_token_price: 0.2,
             },
+            buy_token_price: Some(0.2),
+            usd_token_price: None,
             kind: OrderKind::Sell,
             expiration: now + chrono::Duration::seconds(10),
             quote_kind: QuoteKind::Standard,
@@ -1865,6 +1933,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert_eq!(
@@ -1912,6 +1981,8 @@ mod tests {
                 gas_price: 2.,
                 sell_token_price: 0.2,
             },
+            buy_token_price: Some(0.2),
+            usd_token_price: None,
             kind: OrderKind::Sell,
             expiration: now + chrono::Duration::seconds(10),
             quote_kind: QuoteKind::Standard,
@@ -1939,6 +2010,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert_eq!(
@@ -1982,6 +2054,8 @@ mod tests {
                 gas_price: 2.,
                 sell_token_price: 0.2,
             },
+            buy_token_price: Some(0.2),
+            usd_token_price: None,
             kind: OrderKind::Buy,
             expiration: now + chrono::Duration::seconds(10),
             quote_kind: QuoteKind::Standard,
@@ -2009,6 +2083,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert_eq!(
@@ -2067,6 +2142,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert!(matches!(
@@ -2099,6 +2175,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: Address::ZERO,
         };
 
         assert!(matches!(
@@ -2262,6 +2339,7 @@ mod tests {
             2,
             0.5,
             0.5,
+            None,
             expiration,
             1337,
         )
@@ -2322,6 +2400,7 @@ mod tests {
             2,
             0.5,
             0.5,
+            None,
             expiration,
             1337,
         )
@@ -2359,6 +2438,9 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: Some(Arc::new(streaming_estimator)),
+            // The sell token of the streaming tests: their native price mocks
+            // give its price.
+            usd_reference_token: Address::repeat_byte(1),
         }
     }
 
@@ -2521,6 +2603,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quote_keeps_the_usd_reference_token_price() {
+        let params = default_streaming_params();
+        let usd_token = Address::repeat_byte(3);
+        // The first quote of a quoter whose estimator gives `price` for the
+        // USD reference token.
+        let usd_token_price = async |price: Result<f64, PriceEstimationError>| {
+            let mut native_price_estimator = MockNativePriceEstimating::new();
+            setup_native_price_mock(
+                &mut native_price_estimator,
+                params.sell_token,
+                params.buy_token,
+            );
+            native_price_estimator
+                .expect_estimate_native_price()
+                .withf(move |token, _| *token == usd_token)
+                .returning(move |_, _| std::future::ready(price.clone()).boxed());
+            let mut streaming_estimator = price_estimation::MockStreamingPriceEstimating::new();
+            streaming_estimator.expect_estimate_stream().returning(|_| {
+                stream::iter([Ok(price_estimation::Estimate {
+                    out_amount: AlloyU256::from(400),
+                    gas: 10,
+                    solver: Address::repeat_byte(1),
+                    verified: false,
+                    supports_fast_path: false,
+                    quote_id: Some(1337),
+                    execution: Default::default(),
+                })])
+                .boxed()
+            });
+            let gas_price = alloy::eips::eip1559::Eip1559Estimation {
+                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: 0,
+            };
+            let mut quoter = make_streaming_quoter(
+                streaming_estimator,
+                native_price_estimator,
+                gas_price,
+                Utc::now(),
+            );
+            quoter.usd_reference_token = usd_token;
+            let mut stream = quoter.calculate_quote_stream(params.clone()).await.unwrap();
+            let quote = stream.next().await.unwrap().unwrap();
+            quote.data.usd_token_price
+        };
+
+        assert_eq!(usd_token_price(Ok(0.25)).await, Some(0.25));
+        // A quote does not fail without the price of USD.
+        assert_eq!(
+            usd_token_price(Err(PriceEstimationError::NoLiquidity)).await,
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn streaming_returns_error_when_estimator_not_configured() {
         let params = default_streaming_params();
         let now = Utc::now();
@@ -2536,6 +2672,7 @@ mod tests {
             default_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             max_quote_timeout: HEALTHY_PRICE_ESTIMATION_TIME,
             streaming_price_estimator: None,
+            usd_reference_token: Address::ZERO,
         };
 
         let result = quoter.calculate_quote_stream(params).await;
@@ -2760,6 +2897,27 @@ mod tests {
         // verification gas is added on top.
         let quote = competition(true).to_final_quote(&parameters);
         assert_eq!(quote.fee_amount, U256::from(130_000));
+    }
+
+    #[test]
+    fn stored_quote_keeps_its_native_prices() {
+        let competition = QuoteCompetition::new(
+            QuoteRequest::default(),
+            QuoteResponse::default(),
+            [],
+            QuoteCompetitionMetadata {
+                sell_token_price: 0.2,
+                buy_token_price: 0.4,
+                usd_token_price: Some(0.6),
+                ..Default::default()
+            },
+        );
+        let row = crate::event_storing_helpers::create_quote_row(&competition).unwrap();
+        let stored = QuoteData::try_from(row).unwrap();
+        assert_eq!(stored, competition.to_quote_data());
+        assert_eq!(stored.fee_parameters.sell_token_price, 0.2);
+        assert_eq!(stored.buy_token_price, Some(0.4));
+        assert_eq!(stored.usd_token_price, Some(0.6));
     }
 
     /// Storage mock that only hands out quote ids, for tests that never get

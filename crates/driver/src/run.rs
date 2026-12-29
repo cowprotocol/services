@@ -67,7 +67,7 @@ async fn run_with(args: cli::Args, addr_sender: Option<oneshot::Sender<SocketAdd
     // file.
     let chain = chain.expect("connect ethereum RPC and read a supported chain ID");
     let config = config::file::load(chain, &args.config).await;
-    let ethrpc = ethrpc(&args, config.ethrpc_timeout).await;
+    let ethrpc = ethrpc(&args, &config.ethrpc).await;
 
     let version = observe::version::git_version();
 
@@ -177,12 +177,13 @@ fn simulator(
     simulator
 }
 
-async fn ethrpc(args: &cli::Args, timeout: Duration) -> blockchain::Rpc {
+async fn ethrpc(args: &cli::Args, config: &configs::shared::EthRpcConfig) -> blockchain::Rpc {
     let args = blockchain::RpcArgs {
         url: args.ethrpc.clone(),
-        max_batch_size: args.ethrpc_max_batch_size,
-        max_concurrent_requests: args.ethrpc_max_concurrent_requests,
-        timeout,
+        max_batch_size: config.max_batch_size,
+        max_concurrent_requests: config.max_concurrent_requests,
+        batch_delay: config.batch_delay,
+        timeout: config.timeout,
     };
     blockchain::Rpc::try_new(args)
         .await

@@ -1,13 +1,14 @@
 use {
     crate::boundary,
     alloy::primitives::{Address, U256},
+    arc_swap::ArcSwap,
     configs::autopilot::penalty_cap::{PenaltyCapConfig, PenaltyFactor},
     eth_domain_types as eth,
     model::order::{BUY_ETH_ADDRESS, OrderKind},
     num::ToPrimitive,
     std::{
         collections::{BTreeMap, HashSet},
-        sync::Mutex,
+        sync::Arc,
     },
 };
 
@@ -32,7 +33,8 @@ pub struct PenaltyCapCalculator {
     native_token: Address,
     /// Most recently fetched native price of the USD reference token,
     /// normalized like auction prices (native token wei per 10^18 atoms).
-    usd_reference_price: Mutex<U256>,
+    /// A read does not write shared memory, so parallel reads stay fast.
+    usd_reference_price: ArcSwap<U256>,
 }
 
 struct Override {
@@ -68,7 +70,7 @@ impl PenaltyCapCalculator {
             ),
             usd_reference_token: config.usd_reference_token,
             native_token,
-            usd_reference_price: Mutex::new(initial_usd_reference_price),
+            usd_reference_price: ArcSwap::from_pointee(initial_usd_reference_price),
         }
     }
 
@@ -79,7 +81,7 @@ impl PenaltyCapCalculator {
     /// Sets the latest native price of the USD reference token. Staleness
     /// (i.e. this not being called) is monitored via the last update metric.
     pub fn set_usd_price(&self, price: U256) {
-        *self.usd_reference_price.lock().unwrap() = price;
+        self.usd_reference_price.store(Arc::new(price));
         Metrics::get()
             .usd_price_last_update
             .set(chrono::Utc::now().timestamp());
@@ -145,7 +147,7 @@ impl PenaltyCapCalculator {
     /// known price of the reference token.
     /// Returns `U256::MAX` if `absolute_cap_atoms * price` overflows.
     fn absolute_cap_in_native(&self) -> U256 {
-        let price = *self.usd_reference_price.lock().unwrap();
+        let price = **self.usd_reference_price.load();
         self.absolute_cap_atoms
             .checked_mul(price)
             .map(|cap| cap / WAD)

@@ -6,12 +6,7 @@
 
 use {
     cow_settlement_interface::token_program::TokenProgram,
-    solana_sdk::{
-        account::{Account, from_account},
-        pubkey::Pubkey,
-        rent::Rent,
-        sysvar,
-    },
+    solana_sdk::{account::Account, pubkey::Pubkey, rent::Rent, sysvar},
     solana_system_interface::program::ID as SYSTEM_PROGRAM_ID,
     solana_token::ata_len,
     spl_token_2022_interface::{
@@ -51,7 +46,7 @@ impl AccountsSnapshot {
     pub fn rent(&self) -> Rent {
         self.accounts
             .get(&sysvar::rent::ID)
-            .and_then(from_account::<Rent, _>)
+            .and_then(|account| account.deserialize_data::<Rent>().ok())
             .unwrap_or_default()
     }
 

@@ -144,6 +144,7 @@ impl Observer {
                         Ok(None)
                     }
                     settlement::transaction::Error::MissingAuctionId
+                    | settlement::transaction::Error::InvalidTradeIndex
                     | settlement::transaction::Error::Decoding(_)
                     | settlement::transaction::Error::SignatureRecover(_)
                     | settlement::transaction::Error::OrderUidRecover(_)

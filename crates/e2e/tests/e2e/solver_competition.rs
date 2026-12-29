@@ -11,6 +11,7 @@ use {
     },
     e2e::setup::{colocation::SolverEngine, mock::Mock, *},
     ethrpc::alloy::{CallBuilderExt, EvmProviderExt},
+    futures::FutureExt,
     model::{
         order::{OrderCreation, OrderCreationAppData, OrderKind},
         signature::EcdsaSigningScheme,
@@ -19,7 +20,7 @@ use {
     reqwest::StatusCode,
     shared::web3::Web3,
     solvers_dto::solution::Solution,
-    std::{collections::HashMap, str::FromStr},
+    std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration},
     url::Url,
 };
 
@@ -45,6 +46,12 @@ async fn local_node_store_filtered_solutions() {
 #[ignore]
 async fn local_node_cannot_replace_order_bid_on_by_non_winning_solution() {
     run_test(cannot_replace_order_bid_on_by_non_winning_solution).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn local_node_deny_listed_solver_does_not_delay_auction() {
+    run_test(deny_listed_solver_does_not_delay_auction).await;
 }
 
 async fn solver_competition(web3: Web3) {
@@ -368,6 +375,126 @@ async fn wrong_solution_submission_address(web3: Web3) {
         solver.address()
     );
     assert_eq!(competition.solutions.len(), 1);
+}
+
+async fn deny_listed_solver_does_not_delay_auction(web3: Web3) {
+    let mut onchain = OnchainComponents::deploy(web3).await;
+
+    let [solver, deny_listed_solver_account] = onchain.make_solvers(1u64.eth()).await;
+    let [trader] = onchain.make_accounts(1u64.eth()).await;
+    let [token_a] = onchain
+        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
+        .await;
+
+    token_a.mint(trader.address(), 10u64.eth()).await;
+    token_a
+        .approve(onchain.contracts().allowance, 10u64.eth())
+        .from(trader.address())
+        .send_and_watch()
+        .await
+        .unwrap();
+
+    onchain
+        .set_solver_allowed(deny_listed_solver_account.address(), false)
+        .await;
+
+    // The deny-listed solver never responds, so its driver only gives up close
+    // to the solve deadline.
+    let deny_listed_solver = Mock::new().await;
+    deny_listed_solver.configure_solution_async(Arc::new(|| {
+        futures::future::pending::<Option<Solution>>().boxed()
+    }));
+
+    colocation::start_driver(
+        onchain.contracts(),
+        vec![
+            colocation::start_baseline_solver(
+                "test_solver".into(),
+                solver.clone(),
+                *onchain.contracts().weth.address(),
+                vec![],
+                1,
+                true,
+            )
+            .await,
+            SolverEngine {
+                name: "deny_listed_solver".into(),
+                account: deny_listed_solver_account.clone(),
+                endpoint: deny_listed_solver.url.clone(),
+                base_tokens: vec![],
+                merge_solutions: true,
+                solver_fee_bps: 0,
+                absolute_slippage: None,
+                submission_keys: vec![],
+            },
+        ],
+        colocation::LiquidityProvider::UniswapV2,
+    );
+
+    let mut services = Services::new(&onchain).await;
+    services.min_solve_deadline = Duration::from_secs(60);
+    // A driver that found a solution keeps re-simulating it until the deadline
+    // before responding, so `test_solver` would hold up every auction by
+    // itself. It only serves quotes and native prices here.
+    services
+        .start_autopilot(Configuration {
+            drivers: vec![Solver::test(
+                "deny_listed_solver",
+                deny_listed_solver_account.address(),
+            )],
+            order_quoting: OrderQuoting::test_with_drivers(vec![ExternalSolver::new(
+                "test_solver",
+                "http://localhost:11088/test_solver",
+            )]),
+            ..Configuration::test_no_drivers()
+        })
+        .await;
+    services
+        .start_api(configs::orderbook::Configuration {
+            order_quoting: OrderQuoting::test_with_drivers(vec![ExternalSolver::new(
+                "test_solver",
+                "http://localhost:11088/test_solver",
+            )]),
+            ..configs::orderbook::Configuration::test_default()
+        })
+        .await;
+
+    let order = OrderCreation {
+        sell_token: *token_a.address(),
+        sell_amount: 10u64.eth(),
+        buy_token: *onchain.contracts().weth.address(),
+        buy_amount: 5u64.eth(),
+        valid_to: model::time::now_in_epoch_seconds() + 300,
+        kind: OrderKind::Sell,
+        ..Default::default()
+    }
+    .sign(
+        EcdsaSigningScheme::Eip712,
+        &onchain.contracts().domain_separator,
+        &trader.signer,
+    );
+    services.create_order(&order).await.unwrap();
+
+    tracing::info!("waiting for an auction with the order");
+    wait_for_condition(TIMEOUT, || async {
+        onchain.mint_block().await;
+        services.get_auction().await.auction.orders.len() == 1
+    })
+    .await
+    .unwrap();
+    let auction_id = services.get_auction().await.id;
+
+    // The run loop only cuts the next auction after it finished solving the
+    // previous one. With the solve deadline far beyond `TIMEOUT` a new auction
+    // only shows up in time if the run loop stopped waiting for the deny-listed
+    // solver as soon as the authenticator rejected it.
+    tracing::info!(auction_id, "waiting for the next auction");
+    wait_for_condition(TIMEOUT, || async {
+        onchain.mint_block().await;
+        services.get_auction().await.id > auction_id
+    })
+    .await
+    .unwrap();
 }
 
 async fn store_filtered_solutions(web3: Web3) {

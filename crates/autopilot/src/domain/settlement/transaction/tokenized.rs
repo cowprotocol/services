@@ -12,7 +12,8 @@ use {
 /// Recover order uid from order data and signature
 pub fn order_uid(
     trade: &GPv2Settlement::GPv2Trade::Data,
-    tokens: &[alloy::primitives::Address],
+    sell_token: alloy::primitives::Address,
+    buy_token: alloy::primitives::Address,
     domain_separator: &eth::DomainSeparator,
 ) -> Result<domain::OrderUid, error::Uid> {
     let flags = TradeFlags(trade.flags);
@@ -21,10 +22,8 @@ pub fn order_uid(
             .map_err(error::Uid::Signature)?;
 
     let order = model::order::OrderData {
-        sell_token: tokens
-            [usize::try_from(trade.sellTokenIndex).expect("SC was able to look up this index")],
-        buy_token: tokens
-            [usize::try_from(trade.buyTokenIndex).expect("SC was able to look up this index")],
+        sell_token,
+        buy_token,
         receiver: eth_domain_types::Receiver::new(trade.receiver),
         sell_amount: trade.sellAmount,
         buy_amount: trade.buyAmount,

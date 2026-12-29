@@ -39,7 +39,8 @@ spl-token-2022-interface = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "signal", "time"] }
 toml = { workspace = true }
-tower-http = { workspace = true, features = ["limit"] }
+tower = { workspace = true }
+tower-http = { workspace = true, features = ["limit", "trace"] }
 tracing = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 

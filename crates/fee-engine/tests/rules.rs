@@ -28,6 +28,7 @@ fn rule(name: &str, when: &str, fee: &str) -> RuleDefinition {
         name: name.to_owned(),
         when: when.to_owned(),
         fee: fee.to_owned(),
+        specific_to: Vec::new(),
     }
 }
 
@@ -80,16 +81,12 @@ fn order(owner: Address, sell: Address, buy: Address) -> Order {
 
 /// The names of the matched rules, and the fees of the first.
 fn matched(evaluation: Evaluation<'_>) -> (Vec<String>, Vec<Fee>) {
-    let names = evaluation
-        .matched
+    let matches: Vec<_> = evaluation.collect();
+    let names = matches
         .iter()
         .map(|Match { rule, .. }| rule.name().to_owned())
         .collect();
-    let Match { fees, .. } = evaluation
-        .matched
-        .into_iter()
-        .next()
-        .expect("expected a match");
+    let Match { fees, .. } = matches.into_iter().next().expect("expected a match");
     (names, fees)
 }
 
@@ -105,6 +102,8 @@ fn reports_the_matching_rules_per_order() {
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
+        native_prices: Default::default(),
+        volatility_bps: None,
     }));
     assert_eq!(
         rule,
@@ -124,6 +123,8 @@ fn reports_the_matching_rules_per_order() {
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
+        native_prices: Default::default(),
+        volatility_bps: None,
     }));
     assert_eq!(rule, ["Stablecoin swaps", "Default"]);
     assert_eq!(
@@ -139,6 +140,8 @@ fn reports_the_matching_rules_per_order() {
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
+        native_prices: Default::default(),
+        volatility_bps: None,
     }));
     assert_eq!(rule, ["Default"]);
     assert_eq!(
@@ -155,6 +158,8 @@ fn reports_the_matching_rules_per_order() {
         partner_fees: &[],
         in_market: false,
         canonical_batches: false,
+        native_prices: Default::default(),
+        volatility_bps: None,
     }));
     assert_eq!(rule, ["JIT makers", "Stablecoin swaps", "Default"]);
     assert_eq!(fees, vec![]);
@@ -176,8 +181,10 @@ fn no_matching_rule_means_no_fee() {
                 partner_fees: &[],
                 in_market: false,
                 canonical_batches: false,
+                native_prices: Default::default(),
+                volatility_bps: None,
             })
-            .matched
-            .is_empty()
+            .next()
+            .is_none()
     );
 }

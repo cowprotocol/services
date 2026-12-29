@@ -87,10 +87,8 @@ async fn register(
     }
 }
 
-/// The hash a valid document is named by. Valid is a JSON object of at most
-/// `size_limit` bytes. The protocol `metadata` is not parsed: the EVM schema
-/// types its hooks, partner fees, and signer as EVM addresses, and no Solana
-/// component reads it.
+/// The hash a valid document is named by. Valid is at most `size_limit` bytes
+/// and passes [`app_data::solana::parse`].
 pub fn validate(document: &str, size_limit: usize) -> Result<AppDataHash, String> {
     if document.len() > size_limit {
         return Err(format!(
@@ -98,8 +96,7 @@ pub fn validate(document: &str, size_limit: usize) -> Result<AppDataHash, String
             document.len()
         ));
     }
-    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(document)
-        .map_err(|err| format!("app data is not a JSON object: {err}"))?;
+    app_data::solana::parse(document.as_bytes()).map_err(|err| err.to_string())?;
     Ok(AppDataHash(hash_full_app_data(document.as_bytes())))
 }
 
@@ -189,5 +186,76 @@ impl From<Error> for error::Reply {
                 ),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, solana_sdk::pubkey::Pubkey};
+
+    const SIZE_LIMIT: usize = 8192;
+
+    fn with_partner_fee(partner_fee: &str) -> String {
+        format!(r#"{{"metadata":{{"partnerFee":{partner_fee}}}}}"#)
+    }
+
+    #[test]
+    fn a_partner_fee_names_a_solana_recipient() {
+        let recipient = Pubkey::new_unique();
+        for partner_fee in [
+            format!(r#"{{"bps":50,"recipient":"{recipient}"}}"#),
+            format!(
+                r#"[{{"volumeBps":50,"recipient":"{recipient}"}},
+                    {{"surplusBps":100,"maxVolumeBps":10,"recipient":"{recipient}"}},
+                    {{"priceImprovementBps":100,"maxVolumeBps":10,"recipient":"{recipient}"}}]"#
+            ),
+        ] {
+            let document = with_partner_fee(&partner_fee);
+            assert_eq!(
+                validate(&document, SIZE_LIMIT),
+                Ok(AppDataHash(hash_full_app_data(document.as_bytes()))),
+                "{partner_fee}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_partner_fee_is_refused() {
+        let recipient = Pubkey::new_unique();
+        for partner_fee in [
+            // The recipient form of the EVM schema.
+            r#"{"bps":50,"recipient":"0x0202020202020202020202020202020202020202"}"#.to_owned(),
+            r#"{"bps":50,"recipient":"abc"}"#.to_owned(),
+            r#"{"bps":50}"#.to_owned(),
+            format!(r#"{{"recipient":"{recipient}"}}"#),
+            format!(r#"{{"bps":0.5,"recipient":"{recipient}"}}"#),
+            format!(r#"[{{"bps":50,"recipient":"{recipient}"}},{{"bps":50}}]"#),
+            "null".to_owned(),
+        ] {
+            let err = validate(&with_partner_fee(&partner_fee), SIZE_LIMIT).unwrap_err();
+            assert!(
+                err.starts_with("app data has an invalid partner fee"),
+                "{partner_fee}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_metadata_that_is_not_an_object_is_refused() {
+        for metadata in [r#""x""#, "7", "true", "[]"] {
+            let err = validate(&format!(r#"{{"metadata":{metadata}}}"#), SIZE_LIMIT).unwrap_err();
+            assert_eq!(
+                err, "app data `metadata` is not a JSON object",
+                "{metadata}"
+            );
+        }
+        // `null` reads as no `metadata`, as on EVM.
+        assert!(validate(r#"{"metadata":null}"#, SIZE_LIMIT).is_ok());
+    }
+
+    #[test]
+    fn the_rest_of_the_metadata_is_not_read() {
+        let document = r#"{"metadata":{"signer":"not an address","hooks":7}}"#;
+        assert!(validate(document, SIZE_LIMIT).is_ok());
     }
 }

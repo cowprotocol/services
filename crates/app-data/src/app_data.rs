@@ -9,6 +9,7 @@ use {
     serde_with::serde_as,
     std::{
         fmt::{self, Display},
+        marker::PhantomData,
         slice::Iter,
     },
 };
@@ -104,12 +105,14 @@ pub struct ReplacedOrder {
     pub uid: OrderUid,
 }
 
+/// A fee an integrator asks for, paid to `recipient`. Generic over the
+/// recipient because its address form is the chain's.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[cfg_attr(any(test, feature = "test_helpers"), derive(Serialize))]
-pub struct PartnerFee {
+pub struct PartnerFee<Recipient = Address> {
     #[serde(flatten)]
     pub policy: FeePolicy,
-    pub recipient: Address,
+    pub recipient: Recipient,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -498,12 +501,15 @@ impl WrapperCache {
         if let Some(cached) = self.0.get(hash) {
             return cached;
         }
-        let result = document.is_some_and(|doc| {
-            serde_json::from_str::<Root>(doc)
-                .ok()
-                .and_then(|root| root.metadata)
-                .is_some_and(|m| !m.wrappers.is_empty())
-        });
+        // Without the document nothing is known about the hash yet, so don't
+        // cache: the document may be uploaded later.
+        let Some(doc) = document else {
+            return false;
+        };
+        let result = serde_json::from_str::<Root>(doc)
+            .ok()
+            .and_then(|root| root.metadata)
+            .is_some_and(|m| !m.wrappers.is_empty());
         self.0.insert(*hash, result);
         result
     }
@@ -582,29 +588,35 @@ impl<'de> Deserialize<'de> for OrderUid {
 }
 
 /// A list containing all the partner fees
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(
     any(test, feature = "test_helpers"),
     derive(Serialize),
     serde(transparent)
 )]
-pub struct PartnerFees(Vec<PartnerFee>);
+pub struct PartnerFees<Recipient = Address>(pub(crate) Vec<PartnerFee<Recipient>>);
 
-impl PartnerFees {
-    pub fn iter(&self) -> Iter<'_, PartnerFee> {
+impl<Recipient> PartnerFees<Recipient> {
+    pub fn iter(&self) -> Iter<'_, PartnerFee<Recipient>> {
         self.0.iter()
     }
 }
 
-impl<'de> Deserialize<'de> for PartnerFees {
+impl<Recipient> Default for PartnerFees<Recipient> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, Recipient: Deserialize<'de>> Deserialize<'de> for PartnerFees<Recipient> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        struct PartnerFeesVisitor;
+        struct PartnerFeesVisitor<Recipient>(PhantomData<Recipient>);
 
-        impl<'de> de::Visitor<'de> for PartnerFeesVisitor {
-            type Value = PartnerFees;
+        impl<'de, Recipient: Deserialize<'de>> de::Visitor<'de> for PartnerFeesVisitor<Recipient> {
+            type Value = PartnerFees<Recipient>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a single partner fee object or an array of partner fees")
@@ -622,13 +634,14 @@ impl<'de> Deserialize<'de> for PartnerFees {
             where
                 A: de::SeqAccess<'de>,
             {
-                let fees =
-                    Vec::<PartnerFee>::deserialize(de::value::SeqAccessDeserializer::new(seq))?;
+                let fees = Vec::<PartnerFee<Recipient>>::deserialize(
+                    de::value::SeqAccessDeserializer::new(seq),
+                )?;
                 Ok(PartnerFees(fees))
             }
         }
 
-        deserializer.deserialize_any(PartnerFeesVisitor)
+        deserializer.deserialize_any(PartnerFeesVisitor(PhantomData))
     }
 }
 
@@ -1108,5 +1121,17 @@ mod tests {
                 "{conflicting}: {err}",
             );
         }
+    }
+
+    #[test]
+    fn missing_document_does_not_poison_the_cache() {
+        let cache = WrapperCache::new(100);
+        let h = AppDataHash([1; 32]);
+        let doc = r#"{"metadata": {"wrappers": [{"address": "0x0000000000000000000000000000000000000001", "data": "0x"}]}}"#;
+        assert!(!cache.has_wrappers(&h, None));
+        assert!(
+            cache.has_wrappers(&h, Some(doc)),
+            "cache returned false for a document that has wrappers"
+        );
     }
 }

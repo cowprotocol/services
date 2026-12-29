@@ -3,4 +3,8 @@
 
 pub mod wrappers;
 
-pub use banned_users as banned;
+/// Banned user detection for EVM addresses.
+pub mod banned {
+    /// The banned EVM addresses.
+    pub type Users = banned_users::Users<alloy_primitives::Address>;
+}

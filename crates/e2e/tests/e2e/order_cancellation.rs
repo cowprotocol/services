@@ -217,11 +217,18 @@ async fn order_cancellation(web3: Web3) {
         assert_eq!(events.first().unwrap().label, OrderEventLabel::Created);
     }
     for uid in &order_uids {
-        let order_status = services.get_order_status(uid).await.unwrap();
-        assert!(matches!(
-            order_status,
-            orderbook::dto::order::Status::Active
-        ));
+        // The autopilot writes the `Ready` order event in a background task
+        // after it cuts the auction, so wait for the status to become `Active`
+        // instead of asserting it immediately.
+        wait_for_condition(TIMEOUT, || async {
+            onchain.mint_block().await;
+            matches!(
+                services.get_order_status(uid).await.unwrap(),
+                orderbook::dto::order::Status::Active
+            )
+        })
+        .await
+        .unwrap();
     }
 
     // Cancel one of them.

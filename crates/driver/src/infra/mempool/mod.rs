@@ -15,8 +15,8 @@ use {
     anyhow::Context,
     dashmap::DashMap,
     eth_domain_types as eth,
+    observe::redact::PartiallyRedactedUrl,
     std::sync::Arc,
-    url::Url,
 };
 
 #[derive(Debug, Clone)]
@@ -26,7 +26,7 @@ pub struct Config {
     /// Optional block number to use when fetching nonces. If None, uses the
     /// web3 lib's default behavior, which is `latest`.
     pub nonce_block_number: Option<BlockNumberOrTag>,
-    pub url: Url,
+    pub url: PartiallyRedactedUrl,
     pub name: String,
     pub revert_protection: RevertProtection,
 }

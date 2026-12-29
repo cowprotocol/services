@@ -5,4 +5,5 @@ disallowed-methods = [
 await-holding-invalid-types = [
   "tracing::span::Entered",
   "tracing::span::EnteredSpan",
+  { path = "tokio::sync::watch::Ref", reason = "It holds the channel's read lock, and a sender blocks its runtime thread until that lock is free." },
 ]

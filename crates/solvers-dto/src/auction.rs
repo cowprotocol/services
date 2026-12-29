@@ -7,13 +7,14 @@ use {
     serde::{Deserialize, Serialize},
     serde_with::{DisplayFromStr, serde_as},
     std::{
+        borrow::Cow,
         collections::{BTreeMap, HashMap},
         sync::Arc,
     },
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "RawAuction", into = "RawAuction")]
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "RawAuction<'static>")]
 pub struct Auction {
     pub id: Id,
     pub tokens: HashMap<Address, Token>,
@@ -22,6 +23,34 @@ pub struct Auction {
     pub effective_gas_price: U256,
     pub deadline: chrono::DateTime<chrono::Utc>,
     pub surplus_capturing_jit_order_owners: Vec<Address>,
+}
+
+impl Serialize for Auction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (id, quote_id, fast_path, price_quality) = match self.id {
+            Id::Auction(id) => (Some(id), None, false, None),
+            Id::Quote {
+                id,
+                fast_path,
+                price_quality,
+            } => (None, Some(id), fast_path, Some(price_quality)),
+        };
+        RawAuction {
+            id,
+            quote_id,
+            fast_path,
+            price_quality,
+            tokens: Cow::Borrowed(&self.tokens),
+            orders: Cow::Borrowed(&self.orders),
+            liquidity: Cow::Borrowed(&self.liquidity),
+            effective_gas_price: self.effective_gas_price,
+            deadline: self.deadline,
+            surplus_capturing_jit_order_owners: Cow::Borrowed(
+                &self.surplus_capturing_jit_order_owners,
+            ),
+        }
+        .serialize(serializer)
+    }
 }
 
 /// Whether a `/solve` request is a competition auction or a quote. The variants
@@ -62,11 +91,12 @@ impl Id {
 }
 
 /// The wire form of [`Auction`]. `id` is `null` for quotes, which is how
-/// solvers tell a quote from an auction.
+/// solvers tell a quote from an auction. The collections borrow from the
+/// [`Auction`] when it is serialized, so that no clone is made.
 #[serde_as]
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawAuction {
+struct RawAuction<'a> {
     #[serde_as(as = "Option<DisplayFromStr>")]
     id: Option<i64>,
     #[serde_as(as = "Option<DisplayFromStr>")]
@@ -76,19 +106,19 @@ struct RawAuction {
     fast_path: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     price_quality: Option<PriceQuality>,
-    tokens: HashMap<Address, Token>,
-    orders: Vec<Order>,
-    liquidity: Vec<Liquidity>,
+    tokens: Cow<'a, HashMap<Address, Token>>,
+    orders: Cow<'a, [Order]>,
+    liquidity: Cow<'a, [Liquidity]>,
     #[serde_as(as = "HexOrDecimalU256")]
     effective_gas_price: U256,
     deadline: chrono::DateTime<chrono::Utc>,
-    surplus_capturing_jit_order_owners: Vec<Address>,
+    surplus_capturing_jit_order_owners: Cow<'a, [Address]>,
 }
 
-impl TryFrom<RawAuction> for Auction {
+impl TryFrom<RawAuction<'static>> for Auction {
     type Error = &'static str;
 
-    fn try_from(raw: RawAuction) -> Result<Self, Self::Error> {
+    fn try_from(raw: RawAuction<'static>) -> Result<Self, Self::Error> {
         let id = match (raw.id, raw.quote_id) {
             (Some(_), Some(_)) => return Err("`id` and `quoteId` are mutually exclusive"),
             (None, None) => return Err("either `id` or `quoteId` must be set"),
@@ -107,38 +137,13 @@ impl TryFrom<RawAuction> for Auction {
         };
         Ok(Auction {
             id,
-            tokens: raw.tokens,
-            orders: raw.orders,
-            liquidity: raw.liquidity,
+            tokens: raw.tokens.into_owned(),
+            orders: raw.orders.into_owned(),
+            liquidity: raw.liquidity.into_owned(),
             effective_gas_price: raw.effective_gas_price,
             deadline: raw.deadline,
-            surplus_capturing_jit_order_owners: raw.surplus_capturing_jit_order_owners,
+            surplus_capturing_jit_order_owners: raw.surplus_capturing_jit_order_owners.into_owned(),
         })
-    }
-}
-
-impl From<Auction> for RawAuction {
-    fn from(auction: Auction) -> Self {
-        let (id, quote_id, fast_path, price_quality) = match auction.id {
-            Id::Auction(id) => (Some(id), None, false, None),
-            Id::Quote {
-                id,
-                fast_path,
-                price_quality,
-            } => (None, Some(id), fast_path, Some(price_quality)),
-        };
-        RawAuction {
-            id,
-            quote_id,
-            fast_path,
-            price_quality,
-            tokens: auction.tokens,
-            orders: auction.orders,
-            liquidity: auction.liquidity,
-            effective_gas_price: auction.effective_gas_price,
-            deadline: auction.deadline,
-            surplus_capturing_jit_order_owners: auction.surplus_capturing_jit_order_owners,
-        }
     }
 }
 

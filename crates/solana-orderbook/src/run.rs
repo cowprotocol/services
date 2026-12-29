@@ -52,6 +52,10 @@ fn serve_probes(pool: PgPool, api_address: SocketAddr) -> JoinHandle<()> {
     )
 }
 
+/// The chain id of Solana in the event bus subjects. Solana has none, so this
+/// is the one the frontend gives it.
+const SOLANA_CHAIN_ID: u64 = 1_000_000_001;
+
 /// Fails the liveness probe when the database is unreachable.
 struct Liveness {
     pool: PgPool,
@@ -85,6 +89,14 @@ pub async fn run(args: Args) {
     let config = config::load(&args.config).await;
 
     infra_observe::init(config.observe_config());
+    if let Some(event_bus) = &config.event_bus {
+        observe::event_bus::init(observe::config::EventBusConfig {
+            url: event_bus.url.clone(),
+            stream_name: event_bus.channel.clone(),
+            chain_id: SOLANA_CHAIN_ID,
+        })
+        .await;
+    }
 
     let version = observe::version::git_version();
     // Secrets stay out of the log through the config types' redacting Debug
@@ -112,6 +124,7 @@ pub async fn run(args: Args) {
             max_priority_fee_lamports: sponsoring.max_priority_fee_lamports,
             mints: solana_token::MintVerdicts::default(),
             blockhash_catch_up: Duration::from_secs(2),
+            refuse_unfunded_orders: sponsoring.refuse_unfunded_orders,
         }
     });
     let verifier = config.quote_verification.as_ref().map(|verification| {
@@ -151,6 +164,11 @@ pub async fn run(args: Args) {
         sponsoring,
         verifier,
         app_data_size_limit: config.app_data_size_limit,
+        banned_users: Arc::new(banned_users::Users::new(config.banned_users)),
+        on_chain_quote_interval: config
+            .on_chain_quotes
+            .as_ref()
+            .map(|quotes| quotes.poll_interval),
     };
     let (listener, _addr) = api.bind().await.expect("failed to bind HTTP server");
     let serve = api.serve(listener, shutdown_token.clone());

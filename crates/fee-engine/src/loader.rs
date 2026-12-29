@@ -1,6 +1,9 @@
 //! A [`RuleSet`] from a TOML rules file or from the tables of one.
 
-use crate::{CompileError, RuleDefinition, RuleSet, RuleSetDefinition, SampleOrderError};
+use {
+    crate::{CompileError, RuleDefinition, RuleSet, RuleSetDefinition, SampleOrderError},
+    chain::Chain,
+};
 
 /// Why a rules file was refused.
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +41,27 @@ pub struct RulesToml {
 }
 
 impl RulesToml {
+    /// Checks the shape of the tables and keeps the rules for `chain`. It also
+    /// gives the rules for other chains. A malformed rule is named by its
+    /// number.
+    pub fn into_definition(
+        self,
+        chain: Chain,
+    ) -> Result<(RuleSetDefinition, Vec<RuleDefinition>), LoadError> {
+        Ok(RuleSetDefinition::new(
+            self.lists
+                .map(toml::Value::try_into)
+                .transpose()?
+                .unwrap_or_default(),
+            self.rules
+                .map(rule_definitions)
+                .transpose()?
+                .unwrap_or_default(),
+            self.partner_fees.map(toml::Value::try_into).transpose()?,
+            chain,
+        ))
+    }
+
     /// Adds a list whose values the host knows, such as the chain's wrapped
     /// native token. The tables may not define it.
     pub fn add_host_list(
@@ -60,28 +84,29 @@ impl RulesToml {
     }
 }
 
-/// Parses a whole rules file, then loads it as [`load_rules_toml`] does.
+/// Parses a whole rules file and loads it with every rule, for any chain.
 pub fn load_rules_from_str(source: &str) -> Result<RuleSet, LoadError> {
-    load_rule_set_definition(toml::from_str(source)?)
+    load_rule_set(toml::from_str(source)?)
 }
 
-/// Checks the shape of the tables, compiles the rules and validates them on
-/// a sample order. Any failure refuses the whole set.
+/// Loads the tables as [`RulesToml::into_definition`] and [`load_rule_set`] do.
+/// It also gives the rules for other chains, which it does not compile.
 pub fn load_rules_toml(
-    RulesToml {
-        lists,
-        rules,
-        partner_fees,
-    }: RulesToml,
-) -> Result<RuleSet, LoadError> {
-    load_rule_set_definition(RuleSetDefinition {
-        lists: lists
-            .map(toml::Value::try_into)
-            .transpose()?
-            .unwrap_or_default(),
-        rules: rules.map(rule_definitions).transpose()?.unwrap_or_default(),
-        partner_fees: partner_fees.map(toml::Value::try_into).transpose()?,
-    })
+    tables: RulesToml,
+    chain: Chain,
+) -> Result<(RuleSet, Vec<RuleDefinition>), LoadError> {
+    let (definition, dropped) = tables.into_definition(chain)?;
+    Ok((load_rule_set(definition)?, dropped))
+}
+
+/// Compiles the rules and validates them on a sample order. Any failure
+/// refuses the whole set.
+fn load_rule_set(definition: RuleSetDefinition) -> Result<RuleSet, LoadError> {
+    let rules = RuleSet::new(definition)?;
+    rules
+        .validate_on_sample_order()
+        .map_err(LoadError::SampleOrder)?;
+    Ok(rules)
 }
 
 /// Deserializes each rule on its own on purpose, for better diagnostics: a
@@ -99,12 +124,4 @@ fn rule_definitions(rules: toml::Value) -> Result<Vec<RuleDefinition>, LoadError
             })
         })
         .collect()
-}
-
-fn load_rule_set_definition(definition: RuleSetDefinition) -> Result<RuleSet, LoadError> {
-    let rules = RuleSet::new(definition)?;
-    rules
-        .validate_on_sample_order()
-        .map_err(LoadError::SampleOrder)?;
-    Ok(rules)
 }

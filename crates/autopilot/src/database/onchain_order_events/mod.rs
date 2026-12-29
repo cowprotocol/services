@@ -46,6 +46,7 @@ use {
         signature::SigningScheme,
     },
     number::conversions::u256_to_big_decimal,
+    observe::tracing::distributed::request_id,
     shared::{
         db_order_conversions::{
             buy_token_destination_into,
@@ -65,6 +66,7 @@ use {
         collections::{HashMap, HashSet},
         sync::Arc,
     },
+    tracing::Instrument,
 };
 
 pub struct OnchainOrderParser<EventData: Send + Sync, EventRow: Send + Sync> {
@@ -513,7 +515,17 @@ where
             // Orders that sign a fee upfront (the former market orders) are no
             // longer supported, so don't bother quoting them.
             let quote_result = if order_data.fee_amount.is_zero() {
-                get_quote(quoter, order_data, signing_scheme, &quote_id).await
+                // Its own request id, so the quote events and the driver
+                // logs of one order can be matched. The order uid is on each
+                // log too, so the id can be found from the order.
+                let span = tracing::info_span!(
+                    request_id::SPAN_NAME,
+                    { request_id::REQUEST_ID.span_field } = request_id::generate(),
+                    %order_uid,
+                );
+                get_quote(quoter, order_data, signing_scheme, &quote_id)
+                    .instrument(span)
+                    .await
             } else {
                 Err(OnchainOrderPlacementError::NonZeroFee)
             };
@@ -715,9 +727,9 @@ fn extract_order_data_from_onchain_order_placement_event(
 
 /// Populates all app-data-derived order fields before the orders are
 /// persisted. Must run before the orders
-/// are inserted (it mutates them). Orders whose app-data is unknown are
-/// left unchanged. Orders whose app-data is unparseable or names a wrapper
-/// that can't be trusted to settle the order are marked invalid.
+/// are inserted (it mutates them). Orders whose app-data is unknown,
+/// unparseable or names a wrapper that can't be trusted to settle the order
+/// are marked invalid.
 ///
 /// In more detail:
 ///
@@ -744,7 +756,19 @@ async fn handle_app_data(
             .await
             .context("failed to fetch appdata")?;
         let Some(appdata_json) = appdata_json else {
-            tracing::debug!(order = ?order.uid, "appdata for order is unknown");
+            // The zero hash stands for empty app-data. Any other unknown
+            // app-data can't be applied, and an on-chain order can't be
+            // rejected at placement, so mark it invalid.
+            if order.app_data.0 != [0; 32] {
+                tracing::debug!(order = ?order.uid, "marking order invalid: unknown appdata");
+                database::onchain_broadcasted_orders::set_placement_error(
+                    db,
+                    &order.uid,
+                    OnchainOrderPlacementError::InvalidOrderData,
+                )
+                .await
+                .context("failed to mark order invalid")?;
+            }
             continue;
         };
         let Ok(parsed) = app_data::parse(&appdata_json) else {

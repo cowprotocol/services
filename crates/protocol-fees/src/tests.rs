@@ -7,6 +7,7 @@ use {
         Order,
         Quote,
         Side,
+        adjust_quote_to_order_limits,
         apply_protocol_fees,
         fee_before_settlement,
         fee_shares_before_settlement,
@@ -127,6 +128,52 @@ fn price_improvement_fee_is_over_the_better_of_quote_and_limit() {
     .unwrap();
     assert_eq!(fee, 50);
     assert_eq!(fill.executed_buy, 1_950);
+}
+
+fn quote(sell_amount: u64, buy_amount: u64, fee: u64) -> Quote<Solana> {
+    Quote {
+        sell_amount,
+        buy_amount,
+        fee,
+        solver: Pubkey([9; 32]),
+    }
+}
+
+/// Net of its fee the quote buys 17,143 for 21,000, or 16,326 for the order's
+/// 20,000, short of the order's 19,000 limit, which stays.
+#[test]
+fn a_sell_quote_worse_than_the_limit_keeps_the_limit() {
+    let order = fill(Side::Sell, 20_000, 19_000, 20_000, 19_000);
+    let limits = adjust_quote_to_order_limits(&order, &quote(21_000, 18_000, 1_000)).unwrap();
+    assert_eq!((limits.sell, limits.buy), (20_000, 19_000));
+}
+
+/// With its fee the quote sells 22,000 for 18,000, or 23,222 for the order's
+/// 19,000, over the order's 20,000 limit, which stays.
+#[test]
+fn a_buy_quote_worse_than_the_limit_keeps_the_limit() {
+    let order = fill(Side::Buy, 20_000, 19_000, 20_000, 19_000);
+    let limits = adjust_quote_to_order_limits(&order, &quote(21_000, 18_000, 1_000)).unwrap();
+    assert_eq!((limits.sell, limits.buy), (20_000, 19_000));
+}
+
+/// The quote's 2,000 sell token fee is worth 5,000 at its rate, so net of it
+/// the quote buys 20,000 for the order's 10,000, which replaces the order's
+/// 10,000 limit.
+#[test]
+fn a_sell_quote_better_than_the_limit_replaces_it_net_of_its_fee() {
+    let order = fill(Side::Sell, 10_000, 10_000, 10_000, 10_000);
+    let limits = adjust_quote_to_order_limits(&order, &quote(10_000, 25_000, 2_000)).unwrap();
+    assert_eq!((limits.sell, limits.buy), (10_000, 20_000));
+}
+
+/// With its fee the quote sells 18,000 for the order's 10,000, which replaces
+/// the order's 20,000 limit.
+#[test]
+fn a_buy_quote_better_than_the_limit_replaces_it_with_its_fee() {
+    let order = fill(Side::Buy, 20_000, 10_000, 20_000, 10_000);
+    let limits = adjust_quote_to_order_limits(&order, &quote(17_000, 10_000, 1_000)).unwrap();
+    assert_eq!((limits.sell, limits.buy), (18_000, 10_000));
 }
 
 /// The volume fee lands the fill on its limit, so the surplus policy after it

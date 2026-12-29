@@ -30,6 +30,7 @@ use {
         collections::{HashMap, HashSet},
         net::SocketAddr,
         sync::{Arc, Mutex},
+        time::Duration,
     },
 };
 
@@ -421,6 +422,7 @@ impl Solver {
             url,
             max_batch_size: 20,
             max_concurrent_requests: 10,
+            batch_delay: Duration::ZERO,
             timeout: ethrpc::DEFAULT_TIMEOUT,
         })
         .await

@@ -3,7 +3,13 @@
 
 use {
     crate::{
-        domain::{arbitrator::SolanaArbitrator, cycle::SolanaCycle, fee::ProtocolFees},
+        domain::{
+            arbitrator::SolanaArbitrator,
+            auction::Auction,
+            cycle::SolanaCycle,
+            fee::ProtocolFees,
+            penalty_cap::PenaltyCapCalculator,
+        },
         infra::{
             competition::DriverCompetition,
             driver::{Driver, dto},
@@ -11,7 +17,7 @@ use {
             observation::SettlementWindows,
             observer::CompetitionObserver,
             prices::NativePrices,
-            provider::DbAuctionProvider,
+            provider::{BannedUsers, DbAuctionProvider},
         },
         run::Liveness,
         run_loop::{
@@ -118,9 +124,10 @@ pub(crate) fn token_account_json(mint: [u8; 32]) -> serde_json::Value {
 pub(crate) const STATE_PDA: [u8; 32] = [0xDE; 32];
 
 /// A canned `getMultipleAccounts` entry: an initialized account of the
-/// classic SPL token program holding `amount` of `mint`, with `approved` of it
-/// delegated to `delegate` when given.
+/// classic SPL token program owned by `owner`, holding `amount` of `mint`, with
+/// `approved` of it delegated to `delegate` when given.
 pub(crate) fn sell_token_account_json(
+    owner: [u8; 32],
     mint: [u8; 32],
     amount: u64,
     approved: Option<u64>,
@@ -129,6 +136,7 @@ pub(crate) fn sell_token_account_json(
     let mut data = vec![0; TokenAccount::LEN];
     TokenAccount {
         mint: solana_sdk::pubkey::Pubkey::new_from_array(mint),
+        owner: solana_sdk::pubkey::Pubkey::new_from_array(owner),
         amount,
         delegate: approved
             .map(|_| solana_sdk::pubkey::Pubkey::new_from_array(delegate))
@@ -155,7 +163,7 @@ fn mock_rpc() -> SolanaRPC {
         "context": {"slot": 1u64, "apiVersion": "2.0.0"},
         "value": [
             token_account_json([0xAB; 32]),
-            sell_token_account_json([0xAA; 32], 1_000, Some(1_000), STATE_PDA),
+            sell_token_account_json([0xAA; 32], [0xAA; 32], 1_000, Some(1_000), STATE_PDA),
             mint_account_json(9),
             mint_account_json(9),
         ],
@@ -163,10 +171,17 @@ fn mock_rpc() -> SolanaRPC {
     SolanaRPC::new_mock_with_mocks(Mocks::from([(RpcRequest::GetMultipleAccounts, response)]))
 }
 
+/// The penalty cap USD reference token, outside the seeded order's pair.
+const USD_REFERENCE_TOKEN: [u8; 32] = [0xAC; 32];
+
 /// Native prices for the seeded order's pair, at the denominator so scores
-/// stay raw surplus.
-fn test_prices() -> [(solana_sdk::pubkey::Pubkey, Option<u64>); 2] {
+/// stay raw surplus, and for the USD reference token at two lamports an atom.
+fn test_prices() -> [(solana_sdk::pubkey::Pubkey, Option<u64>); 3] {
     [
+        (
+            solana_sdk::pubkey::Pubkey::new_from_array(USD_REFERENCE_TOKEN),
+            Some(2_000_000_000),
+        ),
         (
             solana_sdk::pubkey::Pubkey::new_from_array([0xAA; 32]),
             Some(1_000_000_000),
@@ -218,13 +233,39 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
     let uid = [0x11; 32];
     let tip = 500_u64;
     seed_open_order(&pool, uid, i64::try_from(tip).unwrap()).await;
+    // The order's app data asks for a 1% partner fee.
+    let app_data = ByteArray([0xDA; 32]);
+    sqlx::query("UPDATE solana.orders SET app_data = $1 WHERE uid = $2")
+        .bind(app_data)
+        .bind(ByteArray(uid))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO solana.app_data (contract_app_data, full_app_data) VALUES ($1, $2) ON \
+         CONFLICT DO NOTHING",
+    )
+    .bind(app_data)
+    .bind(
+        format!(
+            r#"{{"metadata":{{"partnerFee":{{"bps":100,"recipient":"{}"}}}}}}"#,
+            solana_sdk::pubkey::Pubkey::new_from_array([0xFA; 32])
+        )
+        .into_bytes(),
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // Selling 1000 for at least 500 and receiving 600 clears the limit by
-    // 100. The surplus policy implies a fee of another 100, so the solution
-    // scores 200 and wins.
+    // 100. The 1% partner fee took 6 off the 606 bought before it. The
+    // surplus policy took half of what cleared the limit before both fees,
+    // another 106, so the solution scores 212 and wins.
     let fees = ProtocolFees::new(
         toml::from_str(
             r#"
+            max-partner-fee = 0.01
+
             [[policies]]
             kind.surplus = { factor = 0.5, max-volume-factor = 0.9 }
             order-class = "any"
@@ -232,6 +273,21 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         )
         .unwrap(),
     );
+    // Half the order's 1000 lamports of sell volume is 500, over the bound
+    // of 100 reference atoms. The bound is 200 lamports only at the price
+    // the cut fetches, the calculator starts at half of it.
+    let penalty_cap_config = crate::infra::config::PenaltyCap {
+        default_factor: 0.5.try_into().unwrap(),
+        absolute_cap_usd: 100.,
+        usd_reference_token: solana_sdk::pubkey::Pubkey::new_from_array(USD_REFERENCE_TOKEN),
+        overrides: Vec::new(),
+    };
+    let penalty_caps = Arc::new(PenaltyCapCalculator::new(
+        &penalty_cap_config,
+        Pubkey([0xFE; 32]),
+        0,
+        1_000_000_000,
+    ));
     let solution = dto::Solution {
         solution_id: 7,
         solver: Pubkey([0xCC; 32]),
@@ -256,6 +312,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
     let driver = Arc::new(Driver::new(
         "mock".to_string(),
         &Url::parse(&format!("http://{addr}")).unwrap(),
+        Pubkey([0xCC; 32]),
     ));
 
     // Stage probes: pinpoint the failing phase before driving the loop.
@@ -268,11 +325,18 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
             NativePrices::seeded(test_prices()),
             solana_sdk::pubkey::Pubkey::new_from_array(STATE_PDA),
             fees.clone(),
+            Arc::new(BannedUsers::none()),
+            Some(Arc::clone(&penalty_caps)),
         );
         let NextAuction::Auction(auction) = provider.cut_auction(&tip).await else {
             panic!("auction cut");
         };
         assert_eq!(auction.orders.len(), 1, "open order in the auction");
+        assert_eq!(
+            auction.orders[0].penalty_cap,
+            Some(200),
+            "cap bound by the USD price the cut fetched"
+        );
         let competition =
             DriverCompetition::new(vec![Arc::clone(&driver)], Duration::from_secs(6), true);
         let solutions = competition.solve(&auction).await;
@@ -280,18 +344,25 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         let solve = solved.recv().await.unwrap();
         assert_eq!(
             solve.orders[0].protocol_fees,
-            vec![dto::FeePolicy::Surplus {
-                factor: 0.5,
-                max_volume_factor: 0.9,
-            }],
-            "policy forwarded to the driver"
+            vec![
+                dto::FeePolicy::Surplus {
+                    factor: 0.5,
+                    max_volume_factor: 0.9,
+                    origin: dto::Origin::Protocol,
+                },
+                dto::FeePolicy::Volume {
+                    factor: 0.01,
+                    origin: dto::Origin::Partner,
+                },
+            ],
+            "policies forwarded to the driver, with their origin"
         );
         let ranking = SolanaArbitrator::new(1, wrapped_native).arbitrate(solutions, &auction);
         assert_eq!(ranking.winner_count(), 1, "solution won");
     }
 
     let (slots, slot_watch) = watch::channel(tip);
-    let windows = SettlementWindows::new(pool.clone(), slot_watch, 150);
+    let windows = SettlementWindows::new(pool.clone(), slot_watch);
     let mut auction_loop = AuctionLoop::new(
         Box::new(FixedTrigger(tip)),
         Box::new(DbAuctionProvider::new(
@@ -302,6 +373,8 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
             NativePrices::seeded(test_prices()),
             solana_sdk::pubkey::Pubkey::new_from_array(STATE_PDA),
             fees.clone(),
+            Arc::new(BannedUsers::none()),
+            Some(Arc::clone(&penalty_caps)),
         )),
         Box::new(DriverCompetition::new(
             vec![Arc::clone(&driver)],
@@ -347,7 +420,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(caps, [0]);
+    assert_eq!(caps, [200]);
     let (solution_uid, solver_id, is_winner, filtered_out, score): (i64, i64, bool, bool, String) =
         sqlx::query_as(
             "SELECT uid, id, is_winner, filtered_out, score::text FROM solana.proposed_solutions",
@@ -363,7 +436,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
             filtered_out,
             score.as_str()
         ),
-        (0, 7, true, false, "200")
+        (0, 7, true, false, "212")
     );
     // The sole winner's reference score: the winners' total without it, zero.
     let (reference_solver, reference_score): (Vec<u8>, String) =
@@ -390,17 +463,38 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         ),
         ("1000", "600", Some("25"))
     );
-    // The traded order's policy is stored in the EVM columns.
-    let (kind, factor, cap): (String, f64, f64) = sqlx::query_as(
-        "SELECT kind::text, surplus_factor, surplus_max_volume_factor FROM solana.fee_policies \
-         WHERE auction_id = $1 AND order_uid = $2",
+    // The traded order's policies are stored in the EVM columns, with their
+    // origin.
+    type Policy = (String, Option<f64>, Option<f64>, Option<f64>, String);
+    let policies: Vec<Policy> = sqlx::query_as(
+        "SELECT kind::text, surplus_factor, surplus_max_volume_factor, volume_factor, \
+         origin::text FROM solana.fee_policies WHERE auction_id = $1 AND order_uid = $2 ORDER BY \
+         application_order",
     )
     .bind(settle.auction_id)
     .bind(ByteArray(uid))
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!((kind.as_str(), factor, cap), ("surplus", 0.5, 0.9));
+    assert_eq!(
+        policies,
+        vec![
+            (
+                "surplus".to_string(),
+                Some(0.5),
+                Some(0.9),
+                None,
+                "protocol".to_string()
+            ),
+            (
+                "volume".to_string(),
+                None,
+                None,
+                Some(0.01),
+                "partner".to_string()
+            ),
+        ]
+    );
     let window_uid: i64 =
         sqlx::query_scalar("SELECT solution_uid FROM solana.settlement_executions")
             .fetch_one(&pool)
@@ -420,13 +514,21 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         NativePrices::seeded(test_prices()),
         solana_sdk::pubkey::Pubkey::new_from_array(STATE_PDA),
         fees,
+        Arc::new(BannedUsers::none()),
+        Some(Arc::clone(&penalty_caps)),
     );
+    penalty_caps.set_usd_price(1_000_000_000);
     assert!(
         matches!(
             held_provider.cut_auction(&(tip + 25)).await,
             NextAuction::Empty
         ),
         "in-flight order excluded from the cut"
+    );
+    assert_eq!(
+        penalty_caps.absolute_cap(),
+        200,
+        "a cut without orders still refreshes the USD price"
     );
     // The dispatch task times the window out once the tip reaches the
     // deadline and the indexer has processed it. The same watermark releases
@@ -506,6 +608,8 @@ async fn solana_db_cut_holds_an_order_until_its_quote_grace_period_passes() {
             NativePrices::seeded(test_prices()),
             solana_sdk::pubkey::Pubkey::new_from_array(STATE_PDA),
             ProtocolFees::default(),
+            Arc::new(BannedUsers::none()),
+            None,
         )
     };
     assert!(
@@ -522,4 +626,31 @@ async fn solana_db_cut_holds_an_order_until_its_quote_grace_period_passes() {
         ),
         "order cut once the grace period passed"
     );
+}
+
+#[tokio::test]
+async fn a_driver_address_drops_solutions_under_other_keys() {
+    let (solves, _solved) = mpsc::unbounded_channel();
+    let (settles, _settled) = mpsc::unbounded_channel();
+    let addr = spawn_mock_driver(MockDriverState {
+        solution: dto::Solution {
+            solution_id: 1,
+            solver: Pubkey([0xCC; 32]),
+            orders: HashMap::new(),
+        },
+        solves,
+        settles,
+    })
+    .await;
+    let url = Url::parse(&format!("http://{addr}")).unwrap();
+    let auction = Auction {
+        id: 1,
+        orders: vec![],
+        native_prices: HashMap::new(),
+    };
+    for (address, kept) in [(Pubkey([0xCC; 32]), 1), (Pubkey([0xDD; 32]), 0)] {
+        let driver = Arc::new(Driver::new("mock".to_string(), &url, address));
+        let competition = DriverCompetition::new(vec![driver], Duration::from_secs(6), true);
+        assert_eq!(competition.solve(&auction).await.len(), kept, "{address:?}");
+    }
 }

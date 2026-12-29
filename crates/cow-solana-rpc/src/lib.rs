@@ -7,7 +7,7 @@ use {
     futures::{TryFutureExt, future},
     itertools::Itertools,
     serde::{Deserialize, Deserializer},
-    solana_account_decoder_client_types::UiAccount,
+    solana_account_decoder_client_types::{UiAccount, UiAccountEncoding, UiDataSliceConfig},
     solana_rpc_client::{
         http_sender::HttpSender,
         nonblocking::rpc_client::RpcClient,
@@ -15,7 +15,17 @@ use {
         rpc_sender::{RpcSender, RpcTransportStats},
     },
     solana_rpc_client_api::{
-        config::{RpcBlockConfig, RpcSendTransactionConfig, RpcSimulateTransactionConfig},
+        client_error::reqwest::{
+            self,
+            header::{HeaderName, HeaderValue, InvalidHeaderValue},
+        },
+        config::{
+            RpcAccountInfoConfig,
+            RpcBlockConfig,
+            RpcSendTransactionConfig,
+            RpcSimulateTransactionAccountsConfig,
+            RpcSimulateTransactionConfig,
+        },
         request::{MAX_MULTIPLE_ACCOUNTS, RpcError},
         response::RpcBlockhash,
     },
@@ -53,6 +63,11 @@ pub const SIMULATE_BUNDLE: RpcRequest = RpcRequest::Custom {
     method: "simulateBundle",
 };
 
+/// The `sendBundle` request of a block engine or a relay in front of one.
+pub const SEND_BUNDLE: RpcRequest = RpcRequest::Custom {
+    method: "sendBundle",
+};
+
 /// The newest transaction version requested back from the node, which fails
 /// a request that would encode a newer one. The driver settles with v1.
 const MAX_SUPPORTED_TRANSACTION_VERSION: u8 = 1;
@@ -83,6 +98,40 @@ impl SolanaRPC {
                 RpcClientConfig::with_commitment(commitment),
             ),
         }
+    }
+
+    /// Creates a client like [`Self::new_with_timeout_and_commitment`] that
+    /// sends `api_key` in the `X-Api-Key` header of every request. The key goes
+    /// in a header rather than the URL because transport errors print the URL.
+    pub fn new_with_api_key(
+        url: &Url,
+        request_timeout: Duration,
+        commitment: CommitmentConfig,
+        component: &str,
+        api_key: &str,
+    ) -> Result<Self, InvalidHeaderValue> {
+        let mut api_key = HeaderValue::from_str(api_key)?;
+        api_key.set_sensitive(true);
+        let mut headers = HttpSender::default_headers();
+        headers.insert(HeaderName::from_static("x-api-key"), api_key);
+        // Same client as `HttpSender::new_with_timeout` builds, plus the
+        // header. It must come from the reqwest version `HttpSender` uses,
+        // which `solana-rpc-client-api` re-exports.
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .timeout(request_timeout)
+            .pool_idle_timeout(request_timeout)
+            .build()
+            .expect("build rpc client");
+        Ok(Self {
+            inner: RpcClient::new_sender(
+                InstrumentedSender {
+                    inner: HttpSender::new_with_client(url, client),
+                    component: component.to_owned(),
+                },
+                RpcClientConfig::with_commitment(commitment),
+            ),
+        })
     }
 
     /// Creates a client backed by a mocked sender, for tests. The `url` is
@@ -130,6 +179,15 @@ impl SolanaRPC {
         }
     }
 
+    /// The host of the client's URL. `None` for a mocked client, whose URL is
+    /// a mock directive.
+    pub fn host(&self) -> Option<String> {
+        Url::parse(&self.inner.url())
+            .ok()?
+            .host_str()
+            .map(str::to_owned)
+    }
+
     /// Fetch accounts by key. Accounts that do not exist are absent from the
     /// map. Duplicate keys are fetched once, and batches above the server's
     /// per-request cap are split into parallel requests.
@@ -146,6 +204,39 @@ impl SolanaRPC {
                         .into_iter()
                         .zip(chunk)
                         .filter_map(|(account, key)| Some((*key, account?)))
+                        .collect::<Vec<_>>()
+                })
+        }))
+        .await?;
+        Ok(fetched.into_iter().flatten().collect())
+    }
+
+    /// The owner of each account at `keys`, without the account data.
+    /// Accounts that do not exist are absent from the map. Duplicate keys are
+    /// fetched once, and batches above the server's per-request cap are split
+    /// into parallel requests.
+    pub async fn account_owners(
+        &self,
+        keys: impl IntoIterator<Item = Pubkey>,
+    ) -> Result<HashMap<Pubkey, Pubkey>, Error> {
+        let unique: Vec<Pubkey> = keys.into_iter().unique().collect();
+        let config = RpcAccountInfoConfig {
+            encoding: Some(UiAccountEncoding::Base64),
+            data_slice: Some(UiDataSliceConfig {
+                offset: 0,
+                length: 0,
+            }),
+            ..RpcAccountInfoConfig::default()
+        };
+        let fetched = future::try_join_all(unique.chunks(MAX_MULTIPLE_ACCOUNTS).map(|chunk| {
+            self.inner
+                .get_multiple_ui_accounts_with_config(chunk, config.clone())
+                .map_ok(move |accounts| {
+                    accounts
+                        .value
+                        .into_iter()
+                        .zip(chunk)
+                        .filter_map(|(account, key)| Some((*key, account?.owner.parse().ok()?)))
                         .collect::<Vec<_>>()
                 })
         }))
@@ -285,6 +376,7 @@ impl SolanaRPC {
                     ),
                     commitment: Some(CommitmentConfig::confirmed()),
                     max_supported_transaction_version: Some(MAX_SUPPORTED_TRANSACTION_VERSION),
+                    min_context_slot: None,
                 },
             )
             .await
@@ -302,10 +394,12 @@ impl SolanaRPC {
 
     /// Simulate a transaction on the confirmed bank with its signatures
     /// unverified and its blockhash replaced by the node's latest, so an
-    /// unsigned transaction still simulates.
+    /// unsigned transaction still simulates. The result reports `accounts`
+    /// as the transaction leaves them, in order, a missing one as `None`.
     pub async fn simulate_unsigned_transaction(
         &self,
         transaction: &VersionedTransaction,
+        accounts: &[Pubkey],
     ) -> Result<Response<RpcSimulateTransactionResult>, Error> {
         self.inner
             .simulate_transaction_with_config(
@@ -314,6 +408,12 @@ impl SolanaRPC {
                     sig_verify: false,
                     replace_recent_blockhash: true,
                     commitment: Some(CommitmentConfig::confirmed()),
+                    accounts: (!accounts.is_empty()).then(|| {
+                        RpcSimulateTransactionAccountsConfig {
+                            encoding: Some(UiAccountEncoding::Base64),
+                            addresses: accounts.iter().map(ToString::to_string).collect(),
+                        }
+                    }),
                     ..Default::default()
                 },
             )
@@ -344,14 +444,7 @@ impl SolanaRPC {
         transactions: &[VersionedTransaction],
         accounts: &[Vec<Pubkey>],
     ) -> Result<Response<Vec<RpcSimulateBundleTransactionResult>>, Error> {
-        let encoded = transactions
-            .iter()
-            .map(|transaction| {
-                wincode::serialize(transaction)
-                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| ErrorKind::Custom(format!("serialize transaction: {err}")))?;
+        let encoded = encode_transactions(transactions)?;
         // The account config lists are mandatory: one entry per transaction.
         let accounts: Vec<serde_json::Value> = (0..encoded.len())
             .map(|index| match accounts.get(index) {
@@ -386,6 +479,20 @@ impl SolanaRPC {
             context: response.context,
             value: response.value.transaction_results,
         })
+    }
+
+    /// Send the signed transactions as one bundle and return the endpoint's
+    /// bundle id. A bundle's transactions land in order in one slot, or none of
+    /// them land. The bundle id only means the endpoint accepted the bundle.
+    /// Whether it landed shows in its transactions' signature statuses. A
+    /// regular node doesn't serve `sendBundle` and answers with an error.
+    pub async fn send_bundle(
+        &self,
+        transactions: &[VersionedTransaction],
+    ) -> Result<String, Error> {
+        let encoded = encode_transactions(transactions)?;
+        let params = serde_json::json!([encoded, { "encoding": "base64" }]);
+        self.inner.send(SEND_BUNDLE, params).await
     }
 
     /// The addresses of `mint`'s largest token accounts, up to 20, largest
@@ -696,6 +803,19 @@ pub struct LatestBlockhash {
     pub slot: u64,
 }
 
+/// Serialize each transaction and base64-encode it, as `sendBundle` and
+/// `simulateBundle` expect.
+fn encode_transactions(transactions: &[VersionedTransaction]) -> Result<Vec<String>, Error> {
+    transactions
+        .iter()
+        .map(|transaction| {
+            wincode::serialize(transaction)
+                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| ErrorKind::Custom(format!("serialize transaction: {err}")).into())
+}
+
 fn parse_hash(hash: &str) -> Result<Hash, Error> {
     hash.parse()
         .map_err(|_| ErrorKind::from(RpcError::ParseError("Hash".to_string())).into())
@@ -723,5 +843,17 @@ mod tests {
             metrics.requests_complete.with_label_values(&labels).get(),
             1
         );
+    }
+
+    #[test]
+    fn the_host_leaves_out_the_rest_of_the_url() {
+        let url = Url::parse("https://node.example:8899/path?api-key=secret").unwrap();
+        let client = SolanaRPC::new_with_timeout_and_commitment(
+            &url,
+            Duration::from_secs(1),
+            CommitmentConfig::confirmed(),
+            "test",
+        );
+        assert_eq!(client.host().as_deref(), Some("node.example"));
     }
 }

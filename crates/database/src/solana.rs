@@ -36,3 +36,12 @@ pub enum PolicyKind {
     Volume,
     PriceImprovement,
 }
+
+/// Who a fee policy is charged for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, sqlx::Type)]
+#[sqlx(type_name = "solana.PolicyOrigin")]
+#[sqlx(rename_all = "lowercase")]
+pub enum PolicyOrigin {
+    Protocol,
+    Partner,
+}

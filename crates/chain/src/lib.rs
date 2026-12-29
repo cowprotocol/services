@@ -4,8 +4,10 @@ use {
     std::{error::Error, fmt::Display, time::Duration},
 };
 
-/// Represents each available chain
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Represents each available chain. It parses from the name that
+/// [`Chain::as_str`] gives, e.g. `"arbitrum-one"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
+#[strum(serialize_all = "kebab-case")]
 #[repr(u64)]
 pub enum Chain {
     Mainnet = 1,
@@ -18,7 +20,6 @@ pub enum Chain {
     Avalanche = 43114,
     Optimism = 10,
     Polygon = 137,
-    Linea = 59144,
     Plasma = 9745,
     Ink = 57073,
     Robinhood = 4663,
@@ -45,7 +46,6 @@ impl Chain {
             Self::Avalanche => "Avalanche",
             Self::Optimism => "Optimism",
             Self::Polygon => "Polygon",
-            Self::Linea => "Linea",
             Self::Plasma => "Plasma",
             Self::Ink => "Ink",
             Self::Robinhood => "Robinhood Chain",
@@ -66,7 +66,6 @@ impl Chain {
             Self::Avalanche => "avalanche",
             Self::Optimism => "optimism",
             Self::Polygon => "polygon",
-            Self::Linea => "linea",
             Self::Plasma => "plasma",
             Self::Ink => "ink",
             Self::Robinhood => "robinhood",
@@ -81,7 +80,6 @@ impl Chain {
             | Self::ArbitrumOne
             | Self::Base
             | Self::Bnb
-            | Self::Linea
             | Self::Optimism
             | Self::Ink
             | Self::Robinhood => U256::from(10u128.pow(17)),
@@ -102,11 +100,10 @@ impl Chain {
             Self::ArbitrumOne => Duration::from_millis(250),
             Self::Base => Duration::from_millis(200),
             Self::Hardhat => Duration::from_millis(12_000), // Arbitrary reasonable value
-            Self::Bnb => Duration::from_millis(3_000),
-            Self::Avalanche => Duration::from_millis(2_000),
+            Self::Bnb => Duration::from_millis(450),
+            Self::Avalanche => Duration::from_millis(1_000),
             Self::Optimism => Duration::from_millis(2_000),
-            Self::Polygon => Duration::from_millis(2_000),
-            Self::Linea => Duration::from_millis(2_000),
+            Self::Polygon => Duration::from_millis(1_500),
             Self::Plasma => Duration::from_millis(1_000),
             Self::Ink => Duration::from_millis(1_000),
             Self::Robinhood => Duration::from_millis(100),
@@ -137,7 +134,6 @@ impl TryFrom<u64> for Chain {
             x if x == Self::Avalanche as u64 => Self::Avalanche,
             x if x == Self::Optimism as u64 => Self::Optimism,
             x if x == Self::Polygon as u64 => Self::Polygon,
-            x if x == Self::Linea as u64 => Self::Linea,
             x if x == Self::Plasma as u64 => Self::Plasma,
             x if x == Self::Ink as u64 => Self::Ink,
             x if x == Self::Robinhood as u64 => Self::Robinhood,
@@ -207,6 +203,17 @@ impl Error for ChainIdNotSupported {}
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn reads_the_name_it_gives() {
+        let ids = [
+            1, 100, 11155111, 42161, 8453, 31337, 56, 43114, 10, 137, 9745, 57073, 4663,
+        ];
+        for chain in ids.map(|id| Chain::try_from(id).unwrap()) {
+            assert_eq!(chain.as_str().parse::<Chain>().unwrap(), chain);
+        }
+        assert!("xdai".parse::<Chain>().is_err());
+    }
 
     #[test]
     fn test_blocks_in() {

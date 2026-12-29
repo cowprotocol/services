@@ -1,5 +1,6 @@
 use {
     crate::simulation_builder::{
+        AccessLists,
         AccountOverrideRequest,
         Block,
         BuildError,
@@ -8,21 +9,26 @@ use {
         MergeConflict,
         Order,
         PriceEncoding,
+        SettlementSimulator,
         SimulationBuilder,
         Solver,
         WrapperConfig,
     },
     alloy_primitives::{Address, B256, Bytes, U256, b256, keccak256},
-    alloy_rpc_types::state::{AccountOverride, StateOverride},
+    alloy_provider::Provider,
+    alloy_rpc_types::{
+        TransactionRequest,
+        state::{AccountOverride, StateOverride},
+    },
     alloy_sol_types::SolCall,
     app_data::AppDataHash,
     balance_overrides::{ApprovalOverrideRequest, BalanceOverrideRequest, StateOverriding},
     contracts::GPv2Settlement,
     derive_more::Debug,
-    eth_domain_types::Receiver,
+    eth_domain_types::{AccessList, Receiver},
     model::{
         interaction::InteractionData,
-        order::{BuyTokenDestination, OrderData, OrderKind, SellTokenSource},
+        order::{BUY_ETH_ADDRESS, BuyTokenDestination, OrderData, OrderKind, SellTokenSource},
         signature::{Signature, SigningScheme},
     },
     number::serialization::HexOrDecimalU256,
@@ -525,15 +531,108 @@ pub(crate) async fn finish_simulation_builder(
     )
     .await;
 
-    Ok(EthCallInputs {
+    let mut inputs = EthCallInputs {
         from,
         to,
         calldata,
         state_overrides,
+        access_list: AccessList::default(),
         block,
         simulator: builder.simulator,
         failed_state_overrides: state_override_errors,
-    })
+    };
+    match builder.access_lists {
+        None => {}
+        Some(AccessLists::EthTransfers) => {
+            inputs.access_list =
+                eth_payout_access_list(&builder.orders, &inputs.simulator, block).await;
+        }
+        Some(AccessLists::Full) => {
+            let result = if inputs.simulator.0.chain_id == chain::Chain::Avalanche.id() {
+                Err(anyhow::anyhow!(
+                    "no avalanche client supports state overrides for eth_createAccessList"
+                ))
+            } else {
+                inputs.add_full_access_list().await
+            };
+
+            if let Err(err) = result {
+                tracing::warn!(?err, "failed to compute full access list");
+                // Smart contract wallets still need the ETH payout access
+                // lists to receive native ETH.
+                if inputs.access_list.is_empty() {
+                    inputs.access_list =
+                        eth_payout_access_list(&builder.orders, &inputs.simulator, block).await;
+                }
+            }
+        }
+    }
+    Ok(inputs)
+}
+
+/// The settlement contract pays out native ETH with Solidity's `transfer`,
+/// which forwards only 2300 gas to the receiver. That isn't enough for smart
+/// contract wallets (e.g. Safe proxies or EIP-7702 delegated accounts) to
+/// access cold state in their `receive`, unless the transaction's access list
+/// warms it up. The driver attaches such access lists to the settlements it
+/// submits, so the simulation needs them as well.
+async fn eth_payout_access_list(
+    orders: &[Order],
+    simulator: &SettlementSimulator,
+    block: u64,
+) -> AccessList {
+    let futures = orders
+        .iter()
+        .filter(|order| order.data.buy_token == BUY_ETH_ADDRESS)
+        .map(|order| order.data.receiver.resolve(order.owner))
+        .map(|receiver| async move {
+            eth_transfer_access_list(simulator, receiver, block)
+                .await
+                .inspect_err(|err| {
+                    tracing::debug!(?err, ?receiver, "failed to compute ETH payout access list")
+                })
+                .ok()
+        });
+
+    let access_lists = futures::future::join_all(futures).await;
+
+    access_lists
+        .into_iter()
+        .flatten()
+        .fold(AccessList::default(), AccessList::merge)
+}
+
+async fn eth_transfer_access_list(
+    simulator: &SettlementSimulator,
+    receiver: Address,
+    block: u64,
+) -> anyhow::Result<AccessList> {
+    // Geth based nodes (e.g. Avalanche, Linea, Arbitrum) charge the sender for
+    // gas in `eth_createAccessList`, and the settlement contract doesn't hold
+    // enough native tokens on every chain. Unlike in an `eth_call` we can't
+    // fund it with a state override because Avalanche doesn't support them
+    // here. That's why the call comes from the wrapped native token, which
+    // holds plenty. Caveats of sending from a different address:
+    // - A `receive` depending on the sender can behave differently, e.g. a
+    //   wallet only accepting ETH from the settlement contract reverts and gets
+    //   no access list.
+    // - The sender never ends up in the access list, so a `receive` touching
+    //   the wrapped native token still accesses it cold.
+    // A call without value runs the same `receive` logic. A `receive` needing
+    // more gas than this couldn't run within the 2300 gas stipend anyway.
+    let tx = TransactionRequest::default()
+        .from(simulator.0.native_token)
+        .to(receiver)
+        .gas_limit(100_000);
+    let result = simulator
+        .0
+        .provider
+        .create_access_list(&tx)
+        .number(block)
+        .await?
+        .ensure_ok()
+        .map_err(|err| anyhow::anyhow!(err))?;
+    Ok(result.access_list.into())
 }
 
 /// Computes the exact amount the order should be filled with

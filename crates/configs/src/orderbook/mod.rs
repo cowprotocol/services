@@ -1,7 +1,7 @@
 use {
     crate::{
-        banned_users::BannedUsersConfig,
         database::DatabasePoolConfig,
+        dynamic::DynamicConfig,
         fee_engine::FeeEngineConfig,
         fee_factor::FeeFactor,
         http_client::HttpClient,
@@ -81,14 +81,12 @@ pub struct Configuration {
     /// Configuration for the banned users mechanism,
     /// such as their addresses and the size of the banned user's cache.
     #[serde(default)]
-    pub banned_users: BannedUsersConfig,
+    pub banned_users: banned_users::Config<Address>,
 
     /// Configuration for the IPFS gateway, supports token authentication.
     pub ipfs: Option<IpfsConfig>,
 
-    /// Protocol fee rules and the partner fee cap. Absent, no quote or
-    /// fast-path order pays a volume fee.
-    #[serde(default)]
+    /// Protocol fee rules, the partner fee cap and the USD reference token.
     pub fee_engine: FeeEngineConfig,
 
     /// Maximum allowed size (in bytes) for order app-data.
@@ -144,6 +142,12 @@ pub struct Configuration {
     /// auction's submission deadline block has been reached.
     #[serde(default)]
     pub hide_competition_before_deadline: bool,
+
+    /// Where to read overrides of this configuration while the service runs,
+    /// and what each may change. They are applied in this order. Without one
+    /// only this configuration applies.
+    #[serde(default)]
+    pub dynamic_config: Vec<DynamicConfig>,
 }
 
 impl Configuration {
@@ -162,8 +166,19 @@ impl Configuration {
         }
     }
 
+    /// Renders the configuration from parsed TOML, for example a static
+    /// configuration that an override was merged into.
+    pub fn from_table(table: toml::Table) -> anyhow::Result<Self> {
+        table.try_into::<Self>()?.validate()
+    }
+
     pub fn validate(self) -> anyhow::Result<Self> {
         self.shared.validate()?;
+        // Also when an override replaces the list of drivers.
+        anyhow::ensure!(
+            !self.order_quoting.price_estimation_drivers.is_empty(),
+            "the orderbook needs a price-estimation-driver that is not suspended"
+        );
         Ok(self)
     }
 }
@@ -221,7 +236,7 @@ pub mod test_util {
                 order_validation: Default::default(),
                 banned_users: Default::default(),
                 ipfs: Default::default(),
-                fee_engine: Default::default(),
+                fee_engine: super::FeeEngineConfig::test_default(),
                 app_data_size_limit: default_app_data_size_limit(),
                 app_data_cache_max_bytes: default_app_data_cache_max_bytes(),
                 active_order_competition_threshold: default_active_order_competition_threshold(),
@@ -237,6 +252,7 @@ pub mod test_util {
                 order_simulation_timeout: Duration::from_secs(2),
                 order_simulation_ignore_legacy_checks_for_lenders: Default::default(),
                 hide_competition_before_deadline: false,
+                dynamic_config: vec![],
             }
         }
     }
@@ -287,6 +303,9 @@ mod tests {
         [order-quoting]
         price-estimation-drivers = []
 
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
         [fee-engine.partner-fees]
         max-volume-bps = 500
 
@@ -299,6 +318,10 @@ mod tests {
         let config: Configuration = toml::from_str(toml).unwrap();
 
         let fee_engine = config.fee_engine;
+        assert_eq!(
+            fee_engine.usd_reference_token,
+            alloy_primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+        );
         assert_eq!(fee_engine.rules.unwrap().as_array().unwrap().len(), 1);
         assert_eq!(
             fee_engine.partner_fees.unwrap()["max-volume-bps"].as_integer(),
@@ -346,6 +369,9 @@ mod tests {
 
         [order-quoting]
         price-estimation-drivers = []
+
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
         "#;
         let config: Configuration = toml::from_str(toml).unwrap();
 
@@ -375,6 +401,150 @@ mod tests {
     }
 
     #[test]
+    fn deserialize_dynamic_config() {
+        let toml = r#"
+        unsupported-tokens = ["0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"]
+        order-simulation-timeout = "3s"
+
+        [order-validation]
+        max-order-validity-period = "30d"
+        same-tokens-policy = "allow-sell"
+
+        [ipfs]
+        gateway = "https://gateway.pinata.cloud/ipfs/"
+        auth-token = "my-secret-key"
+
+        [native-price-estimation]
+        estimators = [[{type = "CoinGecko"}]]
+
+        [order-quoting]
+        price-estimation-drivers = [{ name = "a", url = "http://a:8080" }]
+
+        [fee-engine]
+        usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+
+        [[dynamic-config]]
+        name = "quoter-suspensions"
+        source = { s3 = { bucket = "some-bucket", key = "overrides/prod_mainnet.toml" } }
+        poll-interval = "30s"
+        allowed-paths = ["order-quoting.price-estimation-drivers.*.suspended"]
+        "#;
+        let config: Configuration = toml::from_str(toml).unwrap();
+
+        let [dynamic_config] = config.dynamic_config.as_slice() else {
+            panic!("one dynamic config");
+        };
+        assert_eq!(
+            dynamic_config.source,
+            crate::dynamic::Source::S3 {
+                bucket: "some-bucket".to_string(),
+                key: "overrides/prod_mainnet.toml".to_string(),
+            }
+        );
+        assert_eq!(dynamic_config.poll_interval, Duration::from_secs(30));
+
+        // An override is merged into the parsed file, so the configuration
+        // has to come out of that the way it comes out of the file.
+        let rendered = Configuration::from_table(toml::from_str(toml).unwrap()).unwrap();
+        assert_eq!(format!("{rendered:?}"), format!("{config:?}"));
+    }
+
+    #[test]
+    fn an_override_takes_drivers_out_of_the_configuration() {
+        use crate::dynamic::{AllowList, merge};
+
+        let base: toml::Table = toml::from_str(
+            r#"
+            [native-price-estimation]
+            estimators = [[{type = "CoinGecko"}]]
+
+            [order-quoting]
+            price-estimation-drivers = [
+                { name = "a", url = "http://a:8080" },
+                { name = "b", url = "http://b:8080" },
+                { name = "c", url = "http://c:8080" },
+            ]
+
+            [fee-engine]
+            usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            "#,
+        )
+        .unwrap();
+        let allowed = AllowList::from(["order-quoting.price-estimation-drivers.*.suspended"]);
+        let drivers = |overrides: &str| {
+            let overrides: toml::Table = toml::from_str(overrides).unwrap();
+            let merged = merge(&base, &overrides, &allowed).unwrap();
+            Configuration::from_table(merged.config).map(|config| {
+                let drivers = config.order_quoting.price_estimation_drivers;
+                let names: Vec<_> = drivers.into_iter().map(|driver| driver.name).collect();
+                names.join(",")
+            })
+        };
+
+        assert_eq!(drivers("").unwrap(), "a,b,c");
+        assert_eq!(
+            drivers(
+                r#"
+                [[order-quoting.price-estimation-drivers]]
+                name = "b"
+                suspended = true
+                "#
+            )
+            .unwrap(),
+            "a,c"
+        );
+        assert_eq!(
+            drivers(
+                r#"
+                [[order-quoting.price-estimation-drivers]]
+                name = "b"
+                suspended = true
+
+                [[order-quoting.price-estimation-drivers]]
+                name = "c"
+                suspended = true
+                "#
+            )
+            .unwrap(),
+            "a"
+        );
+        assert!(
+            drivers(
+                r#"
+                [[order-quoting.price-estimation-drivers]]
+                name = "a"
+                suspended = true
+
+                [[order-quoting.price-estimation-drivers]]
+                name = "b"
+                suspended = true
+
+                [[order-quoting.price-estimation-drivers]]
+                name = "c"
+                suspended = true
+                "#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn needs_a_quote_driver() {
+        let config = r#"
+            [native-price-estimation]
+            estimators = [[{type = "CoinGecko"}]]
+
+            [order-quoting]
+            price-estimation-drivers = []
+
+            [fee-engine]
+            usd-reference-token = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        "#;
+        let err = Configuration::from_table(toml::from_str(config).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("price-estimation-driver"), "{err}");
+    }
+
+    #[test]
     fn roundtrip_serialization() {
         let config = Configuration {
             shared: Default::default(),
@@ -394,7 +564,7 @@ mod tests {
             app_data_size_limit: 4096,
             app_data_cache_max_bytes: 1_048_576,
             active_order_competition_threshold: 10,
-            fee_engine: Default::default(),
+            fee_engine: FeeEngineConfig::test_default(),
             unsupported_tokens: vec![
                 "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
                     .parse()
@@ -416,6 +586,7 @@ mod tests {
             order_simulation_ignore_legacy_checks_for_lenders: HashSet::from([address!(
                 "87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
             )]),
+            dynamic_config: vec![],
         };
 
         let serialized = toml::to_string_pretty(&config).unwrap();
