@@ -538,6 +538,7 @@ pub(crate) async fn finish_simulation_builder(
         state_overrides,
         access_list: AccessList::default(),
         block,
+        block_timestamp,
         simulator: builder.simulator,
         failed_state_overrides: state_override_errors,
     };

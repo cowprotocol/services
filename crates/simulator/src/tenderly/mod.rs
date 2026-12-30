@@ -79,6 +79,7 @@ impl Tenderly {
                 &tx,
                 overrides.unwrap_or_default(),
                 block,
+                None,
             )?
         };
 
@@ -179,11 +180,14 @@ fn shared_simulation_url(dashboard: &Url, id: &str) -> String {
     crate::utils::join_url(dashboard, &format!("shared/simulation/{id}")).to_string()
 }
 
+/// `block_timestamp` is the timestamp of `block`, if known. See
+/// [`dto::Request::block_header`].
 pub fn prepare_request(
     chain_id: String,
     tx: &TransactionRequest,
     overrides: StateOverride,
     block: BlockNo,
+    block_timestamp: Option<u64>,
 ) -> Result<dto::Request, Error> {
     Ok(dto::Request {
         // By default, tenderly simulates the given transaction as if it
@@ -192,10 +196,10 @@ pub fn prepare_request(
         // This could be achieved in tenderly with `transaction_index: -1` but
         // this is extremely costly to simulate which is why we craft the
         // request to simulate the tx on the very first index of the **next**
-        // block. In practice the different will be that tenderly's simulation
-        // will already use the block number and timestamp of the **next** block
-        // that would be mined which is arguably more correct than the original
-        // simulation.
+        // block. In practice the difference will be that tenderly's simulation
+        // will already use the block number of the **next** block that would be
+        // mined which is arguably more correct than the original simulation.
+        // The same goes for the timestamp unless `block_timestamp` is set.
         block_number: Some(block.0 + 1),
         transaction_index: Some(0),
         network_id: chain_id,
@@ -216,6 +220,7 @@ pub fn prepare_request(
                 .collect::<Result<_>>()?,
         ),
         access_list: tx.access_list.as_ref().map(Into::into),
+        block_header: block_timestamp.map(dto::BlockHeader::with_timestamp),
         ..Default::default()
     })
 }
@@ -227,11 +232,12 @@ pub fn log_simulation_command(
     tx: &TransactionRequest,
     overrides: StateOverride,
     block: BlockNo,
+    block_timestamp: Option<u64>,
 ) -> Result<()> {
     let request = dto::Request {
         save: Some(true),
         save_if_fails: Some(true),
-        ..prepare_request(chain_id.to_string(), tx, overrides, block)?
+        ..prepare_request(chain_id.to_string(), tx, overrides, block, block_timestamp)?
     };
     tracing::debug!("{}", simulation_command(&request)?);
     Ok(())
@@ -242,10 +248,10 @@ pub fn log_simulation_command(
 fn simulation_command(request: &dto::Request) -> Result<String> {
     let body = serde_json::to_string(request)?;
     Ok(format!(
-        "resimulate by setting TENDERLY_API_KEY and TENDERLY_PROJECT (e.g. \
+        "resimulate by setting TENDERLY_API_KEY and TENDERLY_API_BASE (e.g. \
          api.tenderly.co/api/v1/account/<user>/project/<project>) environment variables and \
          running: curl -X POST -H \"X-ACCESS-KEY: $TENDERLY_API_KEY\" -H \"Content-Type: \
-         application/json\" --data '{body}' https://$TENDERLY_PROJECT/simulate | jq -r \
+         application/json\" --data '{body}' https://$TENDERLY_API_BASE/simulate | jq -r \
          \".simulation.id\""
     ))
 }
@@ -349,18 +355,29 @@ mod tests {
                 ..Default::default()
             },
         )]);
-        let request =
-            prepare_request("1".into(), &Default::default(), overrides, 10.into()).unwrap();
+        let request = prepare_request(
+            "1".into(),
+            &Default::default(),
+            overrides,
+            10.into(),
+            Some(255),
+        )
+        .unwrap();
 
         let command = simulation_command(&request).unwrap();
         assert!(command.starts_with("resimulate by setting TENDERLY_API_KEY"));
         let (_, data) = command.split_once("--data '").unwrap();
         let (body, _) = data.split_once("' https:").unwrap();
-        let parsed: dto::Request = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed.block_number, Some(11));
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["block_number"], 11);
+        // the simulation runs with the timestamp of block 10
         assert_eq!(
-            parsed.state_objects.unwrap()[&account].balance,
-            Some(alloy_primitives::U256::ONE)
+            parsed["block_header"],
+            serde_json::json!({ "timestamp": "0xff" })
+        );
+        assert_eq!(
+            parsed["state_objects"][format!("{account:?}")],
+            serde_json::json!({ "nonce": 1, "balance": "0x1" })
         );
     }
 }

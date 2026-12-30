@@ -53,6 +53,28 @@ pub struct Request {
     /// EIP-2930 access list used by the transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_list: Option<AccessList>,
+    /// Overrides for the header of the simulated block. We simulate in the
+    /// block after the one our node used, but pAMMs reject quotes that are not
+    /// stamped with the timestamp of the current block. So replaying a
+    /// simulation needs the timestamp the node used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_header: Option<BlockHeader>,
+}
+
+/// Overrides for the block header. Fields that are not set keep the values of
+/// the block the simulation runs in.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BlockHeader {
+    /// Unix timestamp in seconds, serialized as hex.
+    pub timestamp: U256,
+}
+
+impl BlockHeader {
+    pub fn with_timestamp(timestamp: u64) -> Self {
+        Self {
+            timestamp: U256::from(timestamp),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -136,6 +158,10 @@ impl From<AccessList> for eth::AccessList {
 /// balance, or state. https://docs.tenderly.co/reference/api#/operations/simulateTransaction#response-body:~:text=null%2C%22uncles%22%3Anull%7D-,state_objects,-dictionary%5Bstring%2C%20object
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct StateObject {
+    /// Fake nonce to set for the account before executing the call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<u64>,
+
     /// Fake balance to set for the account before executing the call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance: Option<alloy_primitives::U256>,
@@ -160,11 +186,9 @@ impl TryFrom<alloy_rpc_types::eth::state::AccountOverride> for StateObject {
             value.state.is_none(),
             "full state overrides not supported on Tenderly",
         );
-        // Nonce overrides are not supported either but they get dropped instead
-        // because pAMM overrides always carry them and contract nonces only
-        // matter for CREATE.
 
         Ok(StateObject {
+            nonce: value.nonce,
             balance: value.balance,
             code: value.code,
             storage: value.state_diff,
@@ -212,7 +236,7 @@ mod tests {
     use {super::*, alloy_rpc_types::eth::state::AccountOverride};
 
     #[test]
-    fn drops_nonce_but_keeps_other_overrides() {
+    fn converts_account_override() {
         let slot = B256::repeat_byte(1);
         let object = StateObject::try_from(AccountOverride {
             nonce: Some(1),
@@ -224,6 +248,7 @@ mod tests {
         assert_eq!(
             object,
             StateObject {
+                nonce: Some(1),
                 balance: Some(U256::ONE),
                 code: None,
                 storage: Some(B256Map::from_iter([(slot, slot)])),

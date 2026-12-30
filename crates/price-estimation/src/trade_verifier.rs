@@ -46,6 +46,7 @@ use {
     },
     std::{
         collections::{HashMap, HashSet},
+        hash::{DefaultHasher, Hash, Hasher},
         num::NonZeroU32,
     },
     tracing::instrument,
@@ -231,6 +232,7 @@ impl TradeVerifier {
             tx_request: call.into_transaction_request(),
             state_overrides: settle_call.state_overrides,
             block: settle_call.block,
+            block_timestamp: settle_call.block_timestamp,
             tokens,
             settle_calldata: settle_call.calldata,
         })
@@ -657,12 +659,16 @@ impl TradeVerifying for TradeVerifier {
         // command if the trade had some interactions and it didn't pass
         // verification
         if trade.has_execution_plan()
-            && rand::random_ratio(1, self.replay_log_interval.get())
+            && should_log_replay(
+                observe::request_id::from_current_span().as_deref(),
+                self.replay_log_interval,
+            )
             && let Err(log_err) = tenderly::log_simulation_command(
                 self.simulator.chain_id(),
                 &swap_call.tx_request,
                 swap_call.state_overrides,
                 swap_call.block.into(),
+                swap_call.block_timestamp,
             )
         {
             tracing::debug!(?log_err, "could not log tenderly simulation command");
@@ -694,6 +700,18 @@ impl TradeVerifying for TradeVerifier {
     }
 }
 
+/// Picks 1 in `interval` requests. The decision only depends on the request id
+/// so that either all or none of the failed estimates of a quote get logged and
+/// can be compared with each other. Without a request id it's random.
+fn should_log_replay(request_id: Option<&str>, interval: NonZeroU32) -> bool {
+    let Some(request_id) = request_id else {
+        return rand::random_ratio(1, interval.get());
+    };
+    let mut hasher = DefaultHasher::new();
+    request_id.hash(&mut hasher);
+    hasher.finish().is_multiple_of(u64::from(interval.get()))
+}
+
 /// Contains information to execute the simulation request, interpret the result
 /// and construct a tenderly simulation from it for debugging.
 struct SwapCall {
@@ -701,6 +719,8 @@ struct SwapCall {
     state_overrides: StateOverride,
     /// Block number used for both execution and Tenderly logging.
     block: u64,
+    /// Timestamp of `block` if known.
+    block_timestamp: Option<u64>,
     /// Token list passed to `Solver::swap` for balance-change tracking.
     tokens: Vec<Address>,
     /// Calldata of the `settle()` call we are analysing. Note that this is
@@ -981,6 +1001,25 @@ fn give_slightly_more(needed: U256) -> U256 {
 #[cfg(test)]
 mod tests {
     use {super::*, U256, maplit::hashmap, std::str::FromStr};
+
+    #[test]
+    fn samples_replay_logs_per_request() {
+        let ten = NonZeroU32::new(10).unwrap();
+        let picked = |interval| {
+            (0..10_000)
+                .map(|id| format!("{id:032x}"))
+                .filter(|id| {
+                    let log = should_log_replay(Some(id), interval);
+                    // all estimates of a request get the same answer
+                    assert_eq!(log, should_log_replay(Some(id), interval));
+                    log
+                })
+                .count()
+        };
+        assert_eq!(picked(NonZeroU32::MIN), 10_000);
+        assert!((800..1_200).contains(&picked(ten)));
+        assert!(should_log_replay(None, NonZeroU32::MIN));
+    }
 
     #[test]
     fn spardose_amount_applies_1pct_overshoot() {

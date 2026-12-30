@@ -118,10 +118,10 @@ pub struct PriceEstimation {
     #[serde(default)]
     pub state_override_stream: Option<crate::simulator::StateOverrideStream>,
 
-    /// With a `state_override_stream` only 1 in this many failed quotes,
-    /// picked at random, gets the command to replay its simulation logged.
-    /// The streamed overrides make those logs very large. Without a stream
-    /// every failed quote gets logged.
+    /// With a `state_override_stream` only 1 in this many quote requests gets
+    /// the commands to replay its failed simulations logged, for all solvers
+    /// that failed. The streamed overrides make those logs very large. Without
+    /// a stream every failed simulation gets logged.
     #[serde(default = "default_quote_replay_log_interval")]
     pub quote_replay_log_interval: NonZeroU32,
 

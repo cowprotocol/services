@@ -146,7 +146,7 @@ container:="mainnet-api-prod"
   AND parsed.spans.estimator.name:="<EST>"
 ```
 
-On mainnet only 1 in 10 failed estimates logs this command (`quote-replay-log-interval` in `[price-estimation]`), so a missing line doesn't mean that the verification passed. If it is missing, look for another failed quote of the same estimator and token pair.
+On mainnet only 1 in 10 quote requests logs these commands (`quote-replay-log-interval` in `[price-estimation]`), but then for every estimator that failed. A missing line doesn't mean that the verification passed. If they are missing, look for another failed quote of the same token pair.
 
 The `_msg` is a `curl` command with a `--data '<JSON>'` payload (20–90 KB: calldata + state overrides). When the MCP response exceeds ~25k tokens it auto-saves under `.claude/projects/.../tool-results/`; note the path.
 
