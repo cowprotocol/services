@@ -845,8 +845,17 @@ pub fn solvable_orders(
     /// - ethflow specific invalidation conditions
     const OPEN_ORDERS: &str = r#"
     WITH live_orders AS MATERIALIZED (
-        SELECT o.*
+        SELECT o.*, ta.sum_buy, ta.sum_sell, ta.sum_fee
         FROM   orders o
+        -- One index lookup per order. Postgres overestimates how many orders
+        -- are live, so for a plain join it reads the whole index on `trades`.
+        CROSS JOIN LATERAL (
+            SELECT SUM(t.buy_amount) AS sum_buy,
+                SUM(t.sell_amount) AS sum_sell,
+                SUM(t.fee_amount) AS sum_fee
+            FROM trades t
+            WHERE t.order_uid = o.uid
+        ) ta
         WHERE  o.cancellation_timestamp IS NULL
             AND o.true_valid_to >= $1
             AND (o.valid_from IS NULL OR o.valid_from <= $2)
@@ -865,15 +874,8 @@ pub fn solvable_orders(
             AND NOT EXISTS (SELECT 1 FROM onchain_order_invalidations oi WHERE oi.uid = o.uid)
             AND NOT EXISTS (SELECT 1 FROM onchain_placed_orders op WHERE op.uid = o.uid AND op.placement_error IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM ethflow_refunds r WHERE r.order_uid = o.uid)
-    ),
-    trades_agg AS (
-        SELECT t.order_uid,
-            SUM(t.buy_amount) AS sum_buy,
-            SUM(t.sell_amount) AS sum_sell,
-            SUM(t.fee_amount) AS sum_fee
-        FROM trades t
-        JOIN live_orders lo ON lo.uid = t.order_uid
-        GROUP BY t.order_uid
+            AND ((o.kind = 'sell' AND COALESCE(ta.sum_sell, 0) < o.sell_amount) OR
+                 (o.kind = 'buy'  AND COALESCE(ta.sum_buy, 0)  < o.buy_amount))
     )
     SELECT
         lo.uid,
@@ -900,9 +902,9 @@ pub fn solvable_orders(
         FALSE AS is_liquidity_order,
         lo.true_valid_to,
 
-        COALESCE(ta.sum_buy, 0) AS sum_buy,
-        COALESCE(ta.sum_sell, 0) AS sum_sell,
-        COALESCE(ta.sum_fee, 0) AS sum_fee,
+        COALESCE(lo.sum_buy, 0) AS sum_buy,
+        COALESCE(lo.sum_sell, 0) AS sum_sell,
+        COALESCE(lo.sum_fee, 0) AS sum_fee,
         false AS invalidated,
         (lo.signing_scheme = 'presign' AND COALESCE(pe.unsigned, TRUE)) AS presignature_pending,
         ARRAY(
@@ -949,12 +951,10 @@ pub fn solvable_orders(
         SELECT SUM(executed_fee) AS executed_fee,
                (ARRAY_AGG(executed_fee_token))[1] AS executed_fee_token
         FROM   order_execution
-        WHERE  order_uid = lo.uid
+        -- Orders without trades have no fees to look up.
+        WHERE  order_uid = lo.uid AND lo.sum_sell IS NOT NULL
     ) fee_agg ON TRUE
     LEFT JOIN app_data ad ON ad.contract_app_data = lo.app_data
-    LEFT JOIN trades_agg ta ON  ta.order_uid = lo.uid
-    WHERE ((lo.kind = 'sell' AND COALESCE(ta.sum_sell,0) < lo.sell_amount) OR
-           (lo.kind = 'buy'  AND COALESCE(ta.sum_buy ,0) < lo.buy_amount))
     "#;
 
     sqlx::query_as(OPEN_ORDERS)
@@ -2183,6 +2183,78 @@ mod tests {
             .unwrap();
 
         assert!(get_full_order(&mut db, 2).await.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_solvable_orders_with_trades() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        let sell_token = ByteArray([1u8; 20]);
+        let fee_token = ByteArray([2u8; 20]);
+        // Sell and buy amount of each trade. Every order sells 10 for 100.
+        let orders = [
+            (1, OrderKind::Sell, vec![(4, 60), (4, 60)]),
+            (2, OrderKind::Sell, vec![(4, 60), (6, 60)]),
+            (3, OrderKind::Buy, vec![(4, 40), (4, 40)]),
+            (4, OrderKind::Buy, vec![(4, 40), (4, 60)]),
+            (5, OrderKind::Sell, vec![]),
+        ];
+        for (id, kind, trades) in orders {
+            let uid = ByteArray([id; 56]);
+            let order = Order {
+                uid,
+                kind,
+                sell_token,
+                sell_amount: 10.into(),
+                buy_amount: 100.into(),
+                ..Default::default()
+            };
+            insert_order(&mut db, &order).await.unwrap();
+            for (index, (sell_amount, buy_amount)) in (0..).zip(trades) {
+                let event_index = EventIndex {
+                    block_number: id.into(),
+                    log_index: index,
+                };
+                let trade = Trade {
+                    order_uid: uid,
+                    sell_amount_including_fee: sell_amount.into(),
+                    buy_amount: buy_amount.into(),
+                    fee_amount: 1.into(),
+                };
+                crate::events::insert_trade(&mut db, &event_index, &trade)
+                    .await
+                    .unwrap();
+                let fee = Asset {
+                    amount: 3.into(),
+                    token: fee_token,
+                };
+                crate::order_execution::save(&mut db, &uid, index, id.into(), fee, &[])
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let solvable: HashSet<_> = solvable_orders(&mut db, 0, i64::MAX)
+            .map_ok(|o| {
+                let sums = [o.sum_sell, o.sum_buy, o.sum_fee, o.executed_fee];
+                (o.uid, sums, o.executed_fee_token)
+            })
+            .try_collect()
+            .await
+            .unwrap();
+        // The filled orders 2 and 4 are missing.
+        let sums = |sums: [i32; 4]| sums.map(BigDecimal::from);
+        assert_eq!(
+            solvable,
+            hashset![
+                (ByteArray([1; 56]), sums([8, 120, 2, 6]), fee_token),
+                (ByteArray([3; 56]), sums([8, 80, 2, 6]), fee_token),
+                (ByteArray([5; 56]), sums([0, 0, 0, 0]), sell_token),
+            ]
+        );
     }
 
     #[tokio::test]
