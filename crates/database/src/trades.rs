@@ -160,21 +160,20 @@ pub fn trades_by_owner<'a>(
     //
     // The first branch walks the owner's trades from the newest one via the
     // `trades_owner_covering` index and stops after `limit + offset` trades
-    // with a known order. The `UNION ALL` inside `EXISTS` keeps the planner
-    // from turning the check into a join, which could read the owner's whole
-    // history for every page. `jit_orders` comes first because it's much
-    // smaller than `orders`, so a lookup that finds nothing there is cheap.
+    // with a known order. It joins the order tables, because Postgres can't run
+    // a correlated `EXISTS` in parallel workers, and deep pages of big wallets
+    // are slow without them. The `CASE` skips the lookup in `orders` when
+    // `jit_orders` has the order. The `DISTINCT` is needed because `jit_orders`
+    // can have several rows with the same uid.
     const QUERY: &str = const_format::concatcp!(
         r#"
 WITH candidates AS (
-    (SELECT t.block_number, t.log_index
+    (SELECT DISTINCT t.block_number, t.log_index
      FROM trades t
+     LEFT JOIN jit_orders j ON j.uid = t.order_uid
+     LEFT JOIN orders o ON o.uid = CASE WHEN j.uid IS NULL THEN t.order_uid END
      WHERE substring(t.order_uid, 33, 20) = $1
-     AND EXISTS (
-        SELECT 1 FROM jit_orders j WHERE j.uid = t.order_uid
-        UNION ALL
-        SELECT 1 FROM orders o WHERE o.uid = t.order_uid
-     )
+     AND (j.uid IS NOT NULL OR o.uid IS NOT NULL)
      ORDER BY t.block_number DESC, t.log_index DESC
      LIMIT $2 + $3)
     UNION ALL
@@ -197,6 +196,10 @@ page AS (
     );
 
     sqlx::query_as(QUERY)
+        // The best plan depends on how many trades the owner has. A cached
+        // prepared statement can end up with one generic plan for every owner,
+        // so this one is planned on each call.
+        .persistent(false)
         .bind(owner)
         .bind(limit)
         .bind(offset)
