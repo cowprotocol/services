@@ -20,9 +20,16 @@ pub enum RefundStatus {
     /// Order is still active and eligible for refund, with the given owner
     /// address.
     NotYetRefunded(Address),
-    /// Order is invalid (never created, already freed, or owner cannot receive
-    /// ETH).
+    /// Order is invalid (never created or already freed).
     Invalid,
+}
+
+/// Outcome of simulating the refund of a single order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefundSimulation {
+    Succeeds,
+    /// The refund reverts for the given reason.
+    Reverts(String),
 }
 
 impl From<CoWSwapEthFlow::CoWSwapEthFlow::ordersReturn> for RefundStatus {
@@ -57,9 +64,6 @@ pub trait ChainRead: Send + Sync {
     /// Returns the current block's timestamp.
     async fn current_block_timestamp(&self) -> Result<u32>;
 
-    /// Returns `true` if `address` can receive ETH
-    async fn can_receive_eth(&self, address: Address) -> bool;
-
     /// Returns the configured EthFlow contract addresses.
     fn ethflow_addresses(&self) -> Vec<Address>;
 
@@ -69,6 +73,19 @@ pub trait ChainRead: Send + Sync {
         ethflow_address: Address,
         order_hash: B256,
     ) -> Result<RefundStatus>;
+
+    /// Simulates refunding `order` on its own, sent from the refunder's
+    /// account, against the latest block.
+    ///
+    /// The refund reverts if it would revert in a batch (e.g. because the owner
+    /// rejects the ETH) or would not refund the order (e.g. because `order`
+    /// doesn't match an open order). Errors only if the simulation itself
+    /// fails.
+    async fn simulate_refund(
+        &self,
+        ethflow_address: Address,
+        order: &EthFlowOrder::Data,
+    ) -> Result<RefundSimulation>;
 }
 
 /// Blockchain write operations.
@@ -92,7 +109,7 @@ pub mod test {
         fn with_block_timestamp(&mut self, timestamp: u32) -> &mut Self;
         fn with_ethflow_addresses(&mut self, addresses: Vec<Address>) -> &mut Self;
         fn with_order_status(&mut self, status: RefundStatus) -> &mut Self;
-        fn receiving_eth(&mut self) -> &mut Self;
+        fn refund_simulation_succeeds(&mut self) -> &mut Self;
     }
 
     impl MockChainReadExt for MockChainRead {
@@ -114,8 +131,9 @@ pub mod test {
             self
         }
 
-        fn receiving_eth(&mut self) -> &mut Self {
-            self.expect_can_receive_eth().returning(|_| true);
+        fn refund_simulation_succeeds(&mut self) -> &mut Self {
+            self.expect_simulate_refund()
+                .returning(|_, _| Ok(RefundSimulation::Succeeds));
             self
         }
     }
