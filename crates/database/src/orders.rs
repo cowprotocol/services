@@ -922,8 +922,9 @@ pub fn solvable_orders(
         ed.ethflow_data,
         opo.onchain_user,
         NULL AS onchain_placement_error,
-        COALESCE(fee_agg.executed_fee,0)        AS executed_fee,
-        COALESCE(fee_agg.executed_fee_token, lo.sell_token) AS executed_fee_token,
+        -- The autopilot doesn't use the fees, so they aren't looked up.
+        0::numeric AS executed_fee,
+        lo.sell_token AS executed_fee_token,
         ad.full_app_data,
         NULL::numeric AS gas_cost
     FROM live_orders lo
@@ -942,18 +943,11 @@ pub fn solvable_orders(
         LIMIT  1
         ) opo ON TRUE
     LEFT JOIN LATERAL (
-        SELECT ROW(tx_hash, eo.valid_to) AS ethflow_data
-        FROM   ethflow_orders  eo
-        LEFT JOIN ethflow_refunds r ON r.order_uid = eo.uid
+        -- Refunded orders are filtered out above, so there is no refund hash.
+        SELECT ROW(NULL::bytea, eo.valid_to) AS ethflow_data
+        FROM   ethflow_orders eo
         WHERE  eo.uid = lo.uid
         ) ed ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT SUM(executed_fee) AS executed_fee,
-               (ARRAY_AGG(executed_fee_token))[1] AS executed_fee_token
-        FROM   order_execution
-        -- Orders without trades have no fees to look up.
-        WHERE  order_uid = lo.uid AND lo.sum_sell IS NOT NULL
-    ) fee_agg ON TRUE
     LEFT JOIN app_data ad ON ad.contract_app_data = lo.app_data
     "#;
 
@@ -1060,8 +1054,9 @@ SELECT
     ed.ethflow_data,
     opo.onchain_user,
     opo.onchain_placement_error,
-    COALESCE(fee_agg.executed_fee,0)        AS executed_fee,
-    COALESCE(fee_agg.executed_fee_token, so.sell_token) AS executed_fee_token,
+    -- The autopilot doesn't use the fees, so they aren't looked up.
+    0::numeric AS executed_fee,
+    so.sell_token AS executed_fee_token,
     ad.full_app_data,
     NULL::numeric AS gas_cost
 FROM selected_orders so
@@ -1086,12 +1081,6 @@ LEFT JOIN LATERAL (
     LEFT JOIN ethflow_refunds r ON r.order_uid = eo.uid
     WHERE  eo.uid = so.uid
     ) ed ON TRUE
-LEFT JOIN LATERAL (
-    SELECT SUM(executed_fee) AS executed_fee,
-           (ARRAY_AGG(executed_fee_token))[1] AS executed_fee_token
-    FROM   order_execution
-    WHERE  order_uid = so.uid
-) fee_agg ON TRUE
 LEFT JOIN app_data ad ON ad.contract_app_data = so.app_data
 LEFT JOIN trades_agg ta ON  ta.order_uid = so.uid
 "#;
@@ -1355,7 +1344,11 @@ mod tests {
         let mut db = db.begin().await.unwrap();
         crate::clear_DANGER_(&mut db).await.unwrap();
 
-        let order = Order::default();
+        let order = Order {
+            sell_amount: 1.into(),
+            buy_amount: 1.into(),
+            ..Default::default()
+        };
         let user_valid_to = 4i64;
         insert_or_overwrite_ethflow_order(
             &mut db,
@@ -1367,6 +1360,13 @@ mod tests {
         .await
         .unwrap();
         insert_order(&mut db, &order).await.unwrap();
+        let solvable: Vec<_> = solvable_orders(&mut db, 0, i64::MAX)
+            .map_ok(|order| order.ethflow_data)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(solvable, [Some((None, user_valid_to))]);
+
         insert_refund_tx_hash(
             &mut db,
             &Refund {
@@ -1385,6 +1385,8 @@ mod tests {
             Some((Some(Default::default()), user_valid_to)),
             order_.ethflow_data
         );
+        // Refunded orders aren't solvable.
+        assert_eq!(solvable_orders(&mut db, 0, i64::MAX).count().await, 0);
     }
 
     #[tokio::test]
@@ -2192,8 +2194,6 @@ mod tests {
         let mut db = db.begin().await.unwrap();
         crate::clear_DANGER_(&mut db).await.unwrap();
 
-        let sell_token = ByteArray([1u8; 20]);
-        let fee_token = ByteArray([2u8; 20]);
         // Sell and buy amount of each trade. Every order sells 10 for 100.
         let orders = [
             (1, OrderKind::Sell, vec![(4, 60), (4, 60)]),
@@ -2207,7 +2207,6 @@ mod tests {
             let order = Order {
                 uid,
                 kind,
-                sell_token,
                 sell_amount: 10.into(),
                 buy_amount: 100.into(),
                 ..Default::default()
@@ -2227,32 +2226,22 @@ mod tests {
                 crate::events::insert_trade(&mut db, &event_index, &trade)
                     .await
                     .unwrap();
-                let fee = Asset {
-                    amount: 3.into(),
-                    token: fee_token,
-                };
-                crate::order_execution::save(&mut db, &uid, index, id.into(), fee, &[])
-                    .await
-                    .unwrap();
             }
         }
 
         let solvable: HashSet<_> = solvable_orders(&mut db, 0, i64::MAX)
-            .map_ok(|o| {
-                let sums = [o.sum_sell, o.sum_buy, o.sum_fee, o.executed_fee];
-                (o.uid, sums, o.executed_fee_token)
-            })
+            .map_ok(|o| (o.uid, [o.sum_sell, o.sum_buy, o.sum_fee]))
             .try_collect()
             .await
             .unwrap();
         // The filled orders 2 and 4 are missing.
-        let sums = |sums: [i32; 4]| sums.map(BigDecimal::from);
+        let sums = |sums: [i32; 3]| sums.map(BigDecimal::from);
         assert_eq!(
             solvable,
             hashset![
-                (ByteArray([1; 56]), sums([8, 120, 2, 6]), fee_token),
-                (ByteArray([3; 56]), sums([8, 80, 2, 6]), fee_token),
-                (ByteArray([5; 56]), sums([0, 0, 0, 0]), sell_token),
+                (ByteArray([1; 56]), sums([8, 120, 2])),
+                (ByteArray([3; 56]), sums([8, 80, 2])),
+                (ByteArray([5; 56]), sums([0, 0, 0])),
             ]
         );
     }
