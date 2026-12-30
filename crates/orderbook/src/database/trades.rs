@@ -71,8 +71,12 @@ impl TradeRetrievingPaginated for Postgres {
             anyhow::bail!("query response too large");
         }
 
+        let order_kinds = trades
+            .iter()
+            .filter_map(|t| Some((t.order_uid, t.order_kind?)))
+            .collect();
         let executed_protocol_fees = self
-            .executed_protocol_fees(&mut ex, auction_order_uids.as_slice())
+            .executed_protocol_fees(&mut ex, auction_order_uids.as_slice(), &order_kinds)
             .await?;
         let penalty_caps = {
             let _timer = super::Metrics::get()

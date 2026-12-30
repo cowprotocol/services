@@ -6,6 +6,7 @@ use {
         TransactionHash,
         auction::AuctionId,
         events::EventIndex,
+        orders::OrderKind,
     },
     bigdecimal::BigDecimal,
     sqlx::PgConnection,
@@ -26,6 +27,8 @@ pub struct TradesQueryRow {
     pub sell_token: Address,
     pub tx_hash: Option<TransactionHash>,
     pub auction_id: Option<AuctionId>,
+    /// `None` for JIT orders.
+    pub order_kind: Option<OrderKind>,
     /// Share of the settlement's gas cost in native token wei.
     /// [`attribute_gas_cost`] sets this value. It is `None` for settlements
     /// without attribution, and for all settlements from before this column.
@@ -48,6 +51,7 @@ SELECT
     COALESCE(orders.owner, jit.owner) AS owner,
     COALESCE(orders.buy_token, jit.buy_token) AS buy_token,
     COALESCE(orders.sell_token, jit.sell_token) AS sell_token,
+    orders.kind AS order_kind,
     trades.gas_cost,
     settlement.tx_hash,
     settlement.auction_id
@@ -417,7 +421,10 @@ mod tests {
             ..Default::default()
         };
         crate::orders::insert_order(ex, &order).await.unwrap();
-        add_trade(ex, owner, order_uid, event_index, tx_hash, auction_id).await
+        TradesQueryRow {
+            order_kind: Some(order.kind),
+            ..add_trade(ex, owner, order_uid, event_index, tx_hash, auction_id).await
+        }
     }
 
     async fn assert_trades(

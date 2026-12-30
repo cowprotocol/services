@@ -441,7 +441,9 @@ fee = "order.inMarket ? price_improvement(30, 9000) : surplus(30, 9000)"
         (&limit_surplus_order_uid, vec![FeePolicyOrigin::Protocol]),
         (
             &partner_fee_order_uid,
-            vec![FeePolicyOrigin::Protocol, FeePolicyOrigin::Partner],
+            // The partner's volume fee applies before the protocol's surplus
+            // fee.
+            vec![FeePolicyOrigin::Partner, FeePolicyOrigin::Protocol],
         ),
     ] {
         let origins: Vec<_> = crate::database::latest_fee_policies_of_order(services.db(), uid)

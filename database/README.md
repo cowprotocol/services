@@ -288,7 +288,7 @@ Column                               | Type                         | Nullable |
  surplus_factor                      | double precision             |          | percentage of the surplus for fee calculation; value is between 0 and 1
  surplus_max_volume_factor           | double precision             |          | cap for the fee as a percentage of the order volume; value is between 0 and 1
  volume_factor                       | double precision             |          | fee percentage of the order volume; value is between 0 and 1
- price_improvement_factor            | double precision             |          | percentage of the price improvement over the best quote received during order creation; value is between 0 and 1
+ price_improvement_factor            | double precision             |          | percentage of the price improvement over the best quote received during order creation, after the order's volume fees; value is between 0 and 1
  price_improvement_max_volume_factor | double precision             |          | cap for the fee as a percentage of the order volume; value is between 0 and 1
  origin                              | [PolicyOrigin](#policyorigin) |         | who the fee is charged for, defined in the PolicyOrigin enum; NULL for policies stored before this column was added
 
@@ -302,7 +302,7 @@ Indexes:
 
     Values:
     - `surplus`: The fee is based on the surplus achieved in the trade.
-    - `priceimprovement`: The fee is based on a better executed price than the top quote.
+    - `priceimprovement`: The fee is based on a better executed price than the top quote after the order's volume fees.
     - `volume`: The fee is based on the volume of the order.
 
 - #### PolicyOrigin

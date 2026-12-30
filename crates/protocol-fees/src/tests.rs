@@ -139,6 +139,80 @@ fn quote(sell_amount: u64, buy_amount: u64, fee: u64) -> Quote<Solana> {
     }
 }
 
+/// 5 ETH against 10,000 USDC with a network fee of 150,000 gas at 0.03 gwei,
+/// and volume fees of 2 bps and 1%.
+#[test]
+fn volume_fees_worsen_the_quote() {
+    let quote = quote(5_000_000_000_000_000_000, 10_000_000_000, 4_500_000_000_000);
+    let factors = [Some(0.0002), Some(0.01), None];
+    assert_eq!(
+        quote.after_volume_fees(Side::Sell, factors),
+        self::quote(5_000_000_000_000_000_000, 9_898_011_092, 0)
+    );
+    assert_eq!(
+        quote.after_volume_fees(Side::Buy, factors),
+        self::quote(5_051_014_545_909_000_000, 10_000_000_000, 0)
+    );
+}
+
+#[test]
+fn the_quote_stays_without_volume_fees_ahead_of_the_others() {
+    let quote = quote(1_000, 2_000, 10);
+    for factors in [
+        vec![],
+        vec![None],
+        vec![None, Some(0.0002)],
+        vec![None, Some(0.0002), Some(0.01), None],
+    ] {
+        for side in [Side::Sell, Side::Buy] {
+            assert_eq!(quote.after_volume_fees(side, factors.clone()), quote);
+        }
+    }
+}
+
+/// Volume fees of 2 bps and 1%, then price improvement fees of 50% and 99%,
+/// both measured against `quote` after the volume fees.
+fn volume_then_price_improvement(quote: Quote<Solana>, side: Side) -> [FeePolicy<Solana>; 4] {
+    let quote = quote.after_volume_fees(side, [Some(0.0002), Some(0.01), None, None]);
+    let price_improvement = |factor| FeePolicy::PriceImprovement {
+        factor,
+        max_volume_factor: 0.5,
+        quote,
+    };
+    [
+        FeePolicy::Volume { factor: 0.0002 },
+        FeePolicy::Volume { factor: 0.01 },
+        price_improvement(0.5),
+        price_improvement(0.99),
+    ]
+}
+
+/// The quote buys 10,000 USDC and the fill 10,010. Every fee takes its share
+/// and the trader keeps 0.5% of the improvement.
+#[test]
+fn every_price_improvement_fee_takes_its_share_after_volume_fees() {
+    let policies = volume_then_price_improvement(quote(1_000, 10_000_000_000, 0), Side::Sell);
+    let mut fill = fill(Side::Sell, 1_000, 1, 1_000, 10_010_000_000);
+    let fees = policies.map(|policy| apply_protocol_fees(&mut fill, &[policy]).unwrap());
+    assert_eq!(fees, [2_002_000, 100_079_980, 4_949_010, 4_899_519]);
+    assert_eq!(fill.executed_buy, 9_898_069_491);
+}
+
+#[test]
+fn a_fill_at_the_quote_pays_only_volume_fees() {
+    let (sell_amount, buy_amount) = (7_777_777, 12_345_678);
+    for (side, limit_sell, limit_buy) in [
+        (Side::Sell, sell_amount, 1),
+        (Side::Buy, 2 * sell_amount, buy_amount),
+    ] {
+        let policies = volume_then_price_improvement(quote(sell_amount, buy_amount, 0), side);
+        let mut fill = fill(side, limit_sell, limit_buy, sell_amount, buy_amount);
+        let fees = policies.map(|policy| apply_protocol_fees(&mut fill, &[policy]).unwrap());
+        assert!(fees[0] > 0 && fees[1] > 0, "{fees:?}");
+        assert_eq!(fees[2..], [0, 0]);
+    }
+}
+
 /// Net of its fee the quote buys 17,143 for 21,000, or 16,326 for the order's
 /// 20,000, short of the order's 19,000 limit, which stays.
 #[test]

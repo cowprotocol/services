@@ -1,7 +1,10 @@
 //! The fee policies an order of an auction is charged.
 
 use {
-    crate::{boundary, domain},
+    crate::{
+        boundary,
+        domain::{self, auction::order::Side},
+    },
     alloy::primitives::{Address, U256},
     configs::fee_factor::FeeFactor,
 };
@@ -39,8 +42,9 @@ pub enum Policy {
         max_volume_factor: FeeFactor,
     },
     /// A price improvement corresponds to a situation where the order is
-    /// executed at a better price than the top quote. The protocol fee in such
-    /// case is calculated from a cut of this price improvement.
+    /// executed at a better price than the top quote after the order's volume
+    /// fees. The protocol fee in such case is calculated from a cut of this
+    /// price improvement.
     PriceImprovement {
         factor: FeeFactor,
         max_volume_factor: FeeFactor,
@@ -89,6 +93,27 @@ impl Quote {
             buy_amount: value.buy_amount.0,
             fee: value.fee.0,
             solver: value.solver,
+        }
+    }
+
+    /// See [`protocol_fees::Quote::after_volume_fees`].
+    pub(crate) fn after_volume_fees(
+        self,
+        side: Side,
+        volume_factors: impl IntoIterator<Item = Option<f64>>,
+    ) -> Self {
+        let quote: protocol_fees::Quote = protocol_fees::Quote {
+            sell_amount: self.sell_amount,
+            buy_amount: self.buy_amount,
+            fee: self.fee,
+            solver: self.solver,
+        };
+        let quote = quote.after_volume_fees(side.into(), volume_factors);
+        Self {
+            sell_amount: quote.sell_amount,
+            buy_amount: quote.buy_amount,
+            fee: quote.fee,
+            solver: quote.solver,
         }
     }
 }

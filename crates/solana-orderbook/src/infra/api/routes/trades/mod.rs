@@ -88,12 +88,17 @@ pub async fn trades(
             .iter()
             .filter_map(|row| Some((row.auction_id?, row.order_uid)))
             .collect();
-        let mut fees: HashMap<_, Vec<dto::ExecutedProtocolFee>> = HashMap::new();
-        for fee in db::executed_protocol_fees(state.pool(), &executions).await? {
-            fees.entry((fee.auction_id, fee.order_uid))
+        let mut fee_rows: HashMap<_, Vec<_>> = HashMap::new();
+        for row in db::executed_protocol_fees(state.pool(), &executions).await? {
+            fee_rows
+                .entry((row.auction_id, row.order_uid))
                 .or_default()
-                .push(dto::ExecutedProtocolFee::try_from(fee)?);
+                .push(row);
         }
+        let fees = fee_rows
+            .into_iter()
+            .map(|(execution, rows)| Ok((execution, dto::executed_protocol_fees(rows)?)))
+            .collect::<anyhow::Result<HashMap<_, _>>>()?;
         let caps = db::penalty_caps(state.pool(), &executions).await?;
         anyhow::Ok(
             rows.into_iter()

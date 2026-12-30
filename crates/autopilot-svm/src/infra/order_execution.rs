@@ -279,7 +279,8 @@ fn fees(trade: &TradeRow, policies: &[PolicyRow]) -> Result<Vec<(Pubkey, u64)>> 
             trade.quote_execution_cost.as_ref(),
             trade.quote_solver,
         ),
-    );
+    )
+    .after_volume_fees(fill.side, policies.iter().map(|row| row.volume_factor));
     let policies = policies
         .iter()
         .map(|row| row.policy(quote))
@@ -526,6 +527,39 @@ mod tests {
             fees(&trade(Some((100, 140, 10))), &policies).unwrap(),
             vec![(Pubkey([3; 32]), 20)]
         );
+    }
+
+    /// The quote buys 130 for 100, net of its cost. An auction that took the
+    /// 10% volume fee first measured the improvement against the 117 left of
+    /// it. Older auctions took the volume fee last and measured against the
+    /// 130.
+    #[test]
+    fn the_quote_is_after_volume_fees_only_when_they_came_first() {
+        let row = |kind, price_improvement_factor, volume_factor| PolicyRow {
+            auction_id: 1,
+            order_uid: ByteArray([1; 32]),
+            kind,
+            surplus_factor: None,
+            surplus_max_volume_factor: None,
+            price_improvement_factor,
+            price_improvement_max_volume_factor: price_improvement_factor.map(|_| 0.9),
+            volume_factor,
+        };
+        let volume = || row(PolicyKind::Volume, None, Some(0.1));
+        let price_improvement = || row(PolicyKind::PriceImprovement, Some(0.5), None);
+        let amounts = |policies: [PolicyRow; 2]| {
+            fees(&trade(Some((100, 140, 10))), &policies)
+                .unwrap()
+                .into_iter()
+                .map(|(_, amount)| amount)
+                .collect::<Vec<_>>()
+        };
+        // The settled 150 is 33 over the 117, half of the improvement. The
+        // 183 before that fee are 90% of the volume.
+        assert_eq!(amounts([volume(), price_improvement()]), [20, 33]);
+        // The settled 150 is 90% of the volume before the last fee, 166. That
+        // is 36 over the 130, half of the improvement.
+        assert_eq!(amounts([price_improvement(), volume()]), [36, 16]);
     }
 
     /// An order `[n; 32]` of `kind` selling 10 of `[n + 0x10; 32]` for at

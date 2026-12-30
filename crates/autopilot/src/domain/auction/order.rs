@@ -75,6 +75,15 @@ pub enum Side {
     Sell,
 }
 
+impl From<Side> for protocol_fees::Side {
+    fn from(side: Side) -> Self {
+        match side {
+            Side::Buy => Self::Buy,
+            Side::Sell => Self::Sell,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Interaction {
     pub target: Address,

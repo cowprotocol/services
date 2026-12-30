@@ -258,9 +258,9 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
     .unwrap();
 
     // Selling 1000 for at least 500 and receiving 600 clears the limit by
-    // 100. The 1% partner fee took 6 off the 606 bought before it. The
-    // surplus policy took half of what cleared the limit before both fees,
-    // another 106, so the solution scores 212 and wins.
+    // 100. The surplus policy took half of what cleared the limit before it,
+    // another 100. The 1% partner fee came first and took 7 off the 707
+    // bought before both, so the solution scores 207 and wins.
     let fees = ProtocolFees::new(
         toml::from_str(
             r#"
@@ -345,14 +345,14 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         assert_eq!(
             solve.orders[0].protocol_fees,
             vec![
+                dto::FeePolicy::Volume {
+                    factor: 0.01,
+                    origin: dto::Origin::Partner,
+                },
                 dto::FeePolicy::Surplus {
                     factor: 0.5,
                     max_volume_factor: 0.9,
                     origin: dto::Origin::Protocol,
-                },
-                dto::FeePolicy::Volume {
-                    factor: 0.01,
-                    origin: dto::Origin::Partner,
                 },
             ],
             "policies forwarded to the driver, with their origin"
@@ -436,7 +436,7 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
             filtered_out,
             score.as_str()
         ),
-        (0, 7, true, false, "212")
+        (0, 7, true, false, "207")
     );
     // The sole winner's reference score: the winners' total without it, zero.
     let (reference_solver, reference_score): (Vec<u8>, String) =
@@ -480,18 +480,18 @@ async fn solana_db_mock_cycle_dispatches_the_settlement() {
         policies,
         vec![
             (
-                "surplus".to_string(),
-                Some(0.5),
-                Some(0.9),
-                None,
-                "protocol".to_string()
-            ),
-            (
                 "volume".to_string(),
                 None,
                 None,
                 Some(0.01),
                 "partner".to_string()
+            ),
+            (
+                "surplus".to_string(),
+                Some(0.5),
+                Some(0.9),
+                None,
+                "protocol".to_string()
             ),
         ]
     );
