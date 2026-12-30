@@ -96,10 +96,9 @@ pub async fn insert_onchain_order(
         INSERT INTO onchain_placed_orders
             (uid, sender, is_reorged, placement_error, block_number, log_index)
         VALUES ($1, $2, false, $3, $4, $5)
-        -- A rejected order counts as cancelled, which is final, so indexing it
-        -- again must not clear its placement error.
         ON CONFLICT (uid) DO UPDATE SET
-            is_reorged = false, sender = $2, block_number = $4, log_index = $5;
+            is_reorged = false, sender = $2, placement_error = $3,
+            block_number = $4, log_index = $5;
     "#;
     sqlx::query(QUERY)
         .bind(event.order_uid)
@@ -316,7 +315,7 @@ mod tests {
             placement_error: None,
         };
         // Now, we insert the order again and then it should no longer be
-        // reorged, but it stays rejected
+        // reorged or rejected
         append(&mut db, &[(event_index_2, reorged_order.clone())])
             .await
             .unwrap();
@@ -328,7 +327,7 @@ mod tests {
             uid: order_1.order_uid,
             sender: reorged_order.sender,
             is_reorged: false,
-            placement_error: order_1.placement_error,
+            placement_error: None,
             block_number: event_index_2.block_number,
             log_index: event_index_2.log_index,
         };
