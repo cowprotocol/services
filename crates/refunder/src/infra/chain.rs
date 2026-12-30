@@ -9,6 +9,14 @@ use {
     std::collections::HashMap,
 };
 
+/// Gas limit for simulating the refund of a single order.
+///
+/// A refund forwards all remaining gas to the order owner, so a malicious owner
+/// could make its refund arbitrarily expensive for the refunder. Honest refunds
+/// use 50k-75k gas. The rest is headroom, e.g. for smart contract wallets and
+/// for Arbitrum, where the limit also has to cover the L1 data fee.
+const REFUND_SIMULATION_GAS_LIMIT: u64 = 200_000;
+
 /// [`ChainRead`] implementation using Alloy.
 pub struct AlloyChain {
     provider: AlloyProvider,
@@ -75,6 +83,7 @@ impl ChainRead for AlloyChain {
             .contract(ethflow_address)?
             .invalidateOrder(order.clone())
             .from(self.refunder)
+            .gas(REFUND_SIMULATION_GAS_LIMIT)
             .call()
             .await;
         let err = match result {
