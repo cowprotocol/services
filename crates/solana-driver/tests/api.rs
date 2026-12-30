@@ -25,6 +25,7 @@ use {
         },
     },
     solana_sdk::{
+        account::Account,
         message::VersionedMessage,
         program_pack::Pack,
         pubkey::Pubkey,
@@ -33,7 +34,7 @@ use {
         transaction::VersionedTransaction,
     },
     solana_system_interface::instruction::transfer,
-    solana_testlib::{mint_account_json, multiple_accounts_json, temp_keypair},
+    solana_testlib::{account_json, mint_account_json, multiple_accounts_json, temp_keypair},
     solana_token::quote::QuoteOrder,
     spl_token_interface::native_mint,
     std::{
@@ -102,10 +103,15 @@ async fn blockchain_with_bundle_endpoints(
     endpoints: Vec<SolanaRPC>,
 ) -> Arc<Solana> {
     let mut mocks = mocks.into();
-    mocks.insert(
-        RpcRequest::GetMultipleAccounts,
-        multiple_accounts_json([mint_account_json(), mint_account_json()]),
-    );
+    // The mint lookup below runs first, ahead of the lookups `mocks` answers.
+    mocks
+        .0
+        .entry(RpcRequest::GetMultipleAccounts)
+        .or_default()
+        .push_front(multiple_accounts_json([
+            mint_account_json(),
+            mint_account_json(),
+        ]));
     let blockchain = Solana::new(SolanaRPC::new_mock_with_mocks_map(mocks), program_id())
         .with_bundle_endpoints(endpoints);
     blockchain
@@ -168,8 +174,17 @@ fn assert_tips(transaction: &VersionedTransaction, payer: Pubkey, lamports: u64)
     assert_eq!(last.data, tip.data);
 }
 
-/// A local `sendBundle` endpoint that accepts every bundle and records each
-/// request's API key and body.
+/// The transaction a JSON-RPC request carries base64-encoded.
+fn decoded(transaction: &serde_json::Value) -> VersionedTransaction {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(transaction.as_str().unwrap())
+        .unwrap();
+    wincode::deserialize(&bytes).unwrap()
+}
+
+/// A local bundle endpoint that records each request's API key and body. It
+/// accepts every bundle and answers a `sendTransaction` with the
+/// transaction's signature, as a node does.
 async fn spawn_bundle_endpoint() -> (url::Url, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&requests);
@@ -183,9 +198,15 @@ async fn spawn_bundle_endpoint() -> (url::Url, Arc<Mutex<Vec<(String, serde_json
                     .and_then(|key| key.to_str().ok())
                     .unwrap_or_default()
                     .to_owned();
+                let result = match request["method"].as_str() {
+                    Some("sendTransaction") => {
+                        decoded(&request["params"][0]).signatures[0].to_string()
+                    }
+                    _ => "bundle id".to_owned(),
+                };
                 let response = serde_json::json!({
                     "jsonrpc": "2.0",
-                    "result": "bundle id",
+                    "result": result,
                     "id": request["id"],
                 });
                 recorded.lock().unwrap().push((api_key, request));
@@ -1911,4 +1932,187 @@ async fn settle_sends_the_creation_and_the_tipping_settlement_as_one_bundle() {
     assert_eq!(bundled_creation, &creation);
     assert_tips(settlement, account, 1_000);
     assert_eq!(json["txSignature"], settlement.signatures[0].to_string());
+}
+
+/// With bundles on, a settlement that locks a vote account goes to the bundle
+/// endpoint through `sendTransaction` instead of `sendBundle`, and pays the
+/// tip. The node rejects every send, so the signature the driver returns can
+/// only come from the endpoint.
+#[tokio::test]
+async fn settle_sends_a_settlement_that_locks_a_vote_account_through_send_transaction() {
+    let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;
+    let (solver, account) = solver_with_keypair(engine).await;
+    let (endpoint, requests) = spawn_bundle_endpoint().await;
+    let endpoint = SolanaRPC::new_with_api_key(
+        &endpoint,
+        Duration::from_secs(10),
+        CommitmentConfig::confirmed(),
+        "bundle",
+        "secret",
+    )
+    .unwrap();
+    let vote_account = account_json(&Account {
+        owner: "Vote111111111111111111111111111111111111111"
+            .parse()
+            .unwrap(),
+        ..Account::default()
+    });
+    let absent = || multiple_accounts_json([]);
+    let mut mocks = MocksMap::from(simulation_mocks(100_000));
+    // `/solve` looks accounts up twice and `/settle` once, then `/settle`
+    // asks for the owners of the settlement's accounts.
+    for accounts in [
+        absent(),
+        absent(),
+        absent(),
+        multiple_accounts_json([vote_account]),
+    ] {
+        mocks.insert(RpcRequest::GetMultipleAccounts, accounts);
+    }
+    // A signature other than the transaction's own fails the send.
+    mocks.insert(
+        RpcRequest::SendTransaction,
+        serde_json::json!(Signature::default().to_string()),
+    );
+    let addr = spawn_api(Api {
+        addr: "0.0.0.0:0".parse().unwrap(),
+        blockchain: blockchain_with_bundle_endpoints(mocks, vec![endpoint]).await,
+        solvers: vec![solver],
+        priority_fee: priority_fee(),
+        bundles: Some(bundles(1_000)),
+    })
+    .await;
+
+    let body = call_solve(addr).await;
+    let solution_id = body["solutions"][0]["solutionId"].as_u64().unwrap();
+    let response = call_settle(addr, solution_id).await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let json: serde_json::Value = response.json().await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    let [(api_key, request)] = &requests[..] else {
+        panic!("expected one request");
+    };
+    assert_eq!(api_key, "secret");
+    assert_eq!(request["method"], "sendTransaction");
+    let settlement = decoded(&request["params"][0]);
+    assert_tips(&settlement, account, 1_000);
+    assert_eq!(json["txSignature"], settlement.signatures[0].to_string());
+}
+
+/// With bundles on, a settlement that locks a vote account lands its creation
+/// through the node before it is simulated, as with bundles off. The node
+/// rejects the creation at the first settle, which fails with
+/// `FailedToCreate` and leaves the solution in the cache. At the second
+/// settle the node takes the creation, and the bundle endpoint gets only the
+/// settlement, through `sendTransaction`.
+#[tokio::test]
+async fn settle_lands_the_creation_of_a_vote_account_settlement_through_the_node() {
+    let engine = spawn_mock_solver_engine(engine_response(&[(42, "2000")])).await;
+    let (solver, account) = solver_with_keypair(engine).await;
+    let (endpoint, requests) = spawn_bundle_endpoint().await;
+    let endpoint = SolanaRPC::new_with_api_key(
+        &endpoint,
+        Duration::from_secs(10),
+        CommitmentConfig::confirmed(),
+        "bundle",
+        "secret",
+    )
+    .unwrap();
+    let creation = VersionedTransaction {
+        signatures: vec![Signature::from([9; 64])],
+        message: Default::default(),
+    };
+    let passed = serde_json::json!({ "err": null, "logs": [], "unitsConsumed": 100_000 });
+    let absent = || (RpcRequest::GetMultipleAccounts, multiple_accounts_json([]));
+    let vote_account = || {
+        let account = account_json(&Account {
+            owner: "Vote111111111111111111111111111111111111111"
+                .parse()
+                .unwrap(),
+            ..Account::default()
+        });
+        (
+            RpcRequest::GetMultipleAccounts,
+            multiple_accounts_json([account]),
+        )
+    };
+    let unknown = || {
+        (
+            RpcRequest::GetSignatureStatuses,
+            serde_json::json!({ "context": { "slot": 1 }, "value": [null] }),
+        )
+    };
+    let mocks = MocksMap::from_iter([
+        // Only `/solve` simulates a bundle.
+        (
+            SIMULATE_BUNDLE,
+            serde_json::json!({
+                "context": { "slot": 1 },
+                "value": { "transactionResults": [passed, passed] },
+            }),
+        ),
+        // `/solve` looks accounts up three times.
+        absent(),
+        absent(),
+        absent(),
+        // Each `/settle` looks them up once, then asks for the owners of the
+        // settlement's accounts.
+        absent(),
+        vote_account(),
+        absent(),
+        vote_account(),
+        // The cluster doesn't know the creation: at the start of each settle,
+        // and after the first one's rejected send.
+        unknown(),
+        unknown(),
+        unknown(),
+        // The node rejects the creation once, then takes it. A signature other
+        // than the transaction's own fails the send.
+        (
+            RpcRequest::SendTransaction,
+            serde_json::json!(Signature::default().to_string()),
+        ),
+        (
+            RpcRequest::SendTransaction,
+            serde_json::json!(creation.signatures[0].to_string()),
+        ),
+    ]);
+    let addr = spawn_api(Api {
+        addr: "0.0.0.0:0".parse().unwrap(),
+        blockchain: blockchain_with_bundle_endpoints(mocks, vec![endpoint]).await,
+        solvers: vec![solver],
+        priority_fee: priority_fee(),
+        bundles: Some(bundles(1_000)),
+    })
+    .await;
+
+    let body = call_solve_with(addr, sponsored_solve_request()).await;
+    let solution_id = body["solutions"][0]["solutionId"].as_u64().unwrap();
+    let settle = || {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/mock/settle"))
+            .json(&serde_json::json!({
+                "auctionId": 7,
+                "solutionId": solution_id,
+                "submissionDeadlineSlot": 1_000_000,
+                "creations": [base64::engine::general_purpose::STANDARD
+                    .encode(wincode::serialize(&creation).unwrap())],
+            }))
+            .send()
+    };
+
+    let response = settle().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let json: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(json["kind"], "FailedToCreate");
+
+    assert_eq!(settle().await.unwrap().status(), reqwest::StatusCode::OK);
+    let requests = requests.lock().unwrap();
+    let [(_, request)] = &requests[..] else {
+        panic!("expected one request");
+    };
+    assert_eq!(request["method"], "sendTransaction");
+    assert_tips(&decoded(&request["params"][0]), account, 1_000);
 }

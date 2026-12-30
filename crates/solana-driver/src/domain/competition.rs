@@ -50,6 +50,9 @@ const MAX_TRANSACTION_ACCOUNTS: usize = 64;
 /// The most transactions one bundle can hold. Block engines take five, but a
 /// relay in front of one adds its own payment transaction.
 const MAX_BUNDLE_TRANSACTIONS: usize = 4;
+/// The vote program, the owner of every vote account. Block engines drop a
+/// bundle that locks a vote account, even read-only.
+const VOTE_PROGRAM: Pubkey = solana_sdk::pubkey!("Vote111111111111111111111111111111111111111");
 /// Reserved for the `/solve` response to reach the autopilot, which discards
 /// a late one. The EVM driver's `http-time-buffer` default.
 const HTTP_TIME_BUFFER: chrono::Duration = chrono::Duration::milliseconds(500);
@@ -818,7 +821,7 @@ impl Competition {
             .with_tip(self.tip());
 
         let compute_unit_limit = resolved.compute_unit_limit()?;
-        let (estimate, blockhash) = tokio::try_join!(
+        let (estimate, blockhash, locks_vote_account) = tokio::try_join!(
             self.estimate_priority_fee(&resolved, compute_unit_limit),
             async {
                 self.blockchain
@@ -826,7 +829,24 @@ impl Competition {
                     .await
                     .map_err(Error::Rpc)
             },
+            async {
+                Ok(match &self.bundles {
+                    Some(_) => self.locks_vote_account(&resolved.unsigned()?).await,
+                    None => false,
+                })
+            },
         )?;
+        // A bundle that locks a vote account would never land, so such a
+        // settlement goes out alone: its creations land first, through the
+        // RPC endpoint, as with bundles off.
+        let creations = if locks_vote_account {
+            tracing::info!("settlement locks a vote account, sending it without a bundle");
+            self.land_creations(&creations, submission_deadline_slot)
+                .await?;
+            Vec::new()
+        } else {
+            creations
+        };
         let transaction = resolved
             .encode(self.solver.signer(), blockhash, estimate)
             .await?;
@@ -866,13 +886,22 @@ impl Competition {
                 let landing_slot = slot
                     .saturating_add(bundles.landing_slots)
                     .min(submission_deadline_slot);
-                self.submit_bundle(
-                    &creations,
-                    &transaction,
-                    landing_slot,
-                    submission_deadline_slot,
-                )
-                .await?
+                if locks_vote_account {
+                    // Block engines would drop the bundle, but a plain
+                    // `sendTransaction` to the same endpoints goes out over
+                    // TPU, where a vote account doesn't matter. The settlement
+                    // keeps the tip the endpoints require.
+                    self.submit_without_bundle(&transaction, landing_slot, submission_deadline_slot)
+                        .await?
+                } else {
+                    self.submit_bundle(
+                        &creations,
+                        &transaction,
+                        landing_slot,
+                        submission_deadline_slot,
+                    )
+                    .await?
+                }
             }
             None => self.submit(&transaction, submission_deadline_slot).await?,
         };
@@ -1006,6 +1035,64 @@ impl Competition {
         sent
     }
 
+    /// Send the settlement to the bundle endpoints through `sendTransaction`
+    /// and wait for it to land, until the node reaches `landing_slot`. If no
+    /// endpoint takes it, or it hasn't landed by then, send it through the RPC
+    /// endpoint until `deadline_slot`. An endpoint can still land it during
+    /// that send, which [`Self::submit_after_bundle`] accounts for.
+    async fn submit_without_bundle(
+        &self,
+        settlement: &VersionedTransaction,
+        landing_slot: u64,
+        deadline_slot: u64,
+    ) -> Result<Signature, Error> {
+        let count = |outcome: &str| {
+            metrics()
+                .vote_account_sends
+                .with_label_values(&[outcome, self.solver.name()])
+                .inc()
+        };
+        let sent = self
+            .blockchain
+            .until_slot(
+                landing_slot,
+                self.blockchain.send_and_confirm_without_bundle(settlement),
+            )
+            .await;
+        match sent.map(|sent| sent.map_err(submission_error)) {
+            Some(Ok(signature)) => {
+                count("landed");
+                Ok(signature)
+            }
+            Some(Err(reverted @ Error::Reverted { .. })) => {
+                count("reverted");
+                Err(reverted)
+            }
+            // The landing window ends at the deadline, so the RPC endpoint
+            // gets no time.
+            None if landing_slot >= deadline_slot => {
+                count("not_landed");
+                tracing::warn!("settlement did not land by the deadline, it may still land");
+                Err(Error::DeadlineExceeded)
+            }
+            outcome => {
+                count(if outcome.is_some() {
+                    "failed"
+                } else {
+                    "not_landed"
+                });
+                tracing::warn!(
+                    ?outcome,
+                    landing_slot,
+                    "settlement did not land through `sendTransaction`, falling back to the RPC \
+                     endpoint"
+                );
+                self.submit_after_bundle(&[], settlement, deadline_slot)
+                    .await
+            }
+        }
+    }
+
     /// The creations to send in one bundle with the settlement. Creations that
     /// already landed are left out, since a bundle with an already processed
     /// transaction fails as a whole. With bundles off, or when the creations
@@ -1131,6 +1218,21 @@ impl Competition {
             "priority fee estimated"
         );
         Ok(estimate)
+    }
+
+    /// Whether the settlement locks a vote account. A failed lookup reads as
+    /// no, so the settlement still goes out as a bundle.
+    async fn locks_vote_account(&self, settlement: &VersionedTransaction) -> bool {
+        // The settlement is a v1 transaction, which has no lookup tables, so
+        // its static keys are all of its accounts.
+        let accounts = settlement.message.static_account_keys().iter().copied();
+        match self.blockchain.account_owners(accounts).await {
+            Ok(owners) => owners.values().any(|owner| *owner == VOTE_PROGRAM),
+            Err(err) => {
+                tracing::warn!(?err, "account owner lookup failed, keeping the bundle");
+                false
+            }
+        }
     }
 
     /// Simulate a settlement transaction before sending it. With `creations`,
@@ -1354,6 +1456,11 @@ struct Metrics {
     /// deadline, the driver falls back to the RPC endpoint.
     #[metric(labels("outcome", "solver"))]
     bundles: prometheus::IntCounterVec,
+    /// Settlements that lock a vote account, sent to the bundle endpoints
+    /// through `sendTransaction`, by outcome and solver. The outcomes mean the
+    /// same as for `bundles`.
+    #[metric(labels("outcome", "solver"))]
+    vote_account_sends: prometheus::IntCounterVec,
     /// Solve-time settlement simulations by outcome and solver.
     #[metric(labels("outcome", "solver"))]
     solve_simulations: prometheus::IntCounterVec,
@@ -1600,6 +1707,15 @@ mod tests {
         taken(&signed(0xff))
     }
 
+    /// How many of the mock solver's settlements sent through
+    /// `sendTransaction` ended in `outcome`.
+    fn vote_account_sends(outcome: &str) -> u64 {
+        metrics()
+            .vote_account_sends
+            .with_label_values(&[outcome, "mock"])
+            .get()
+    }
+
     /// A competition whose node answers from `rpc` and that sends settlements
     /// as bundles to `endpoints`.
     async fn competition(rpc: MocksMap, endpoints: Vec<SolanaRPC>) -> Competition {
@@ -1800,6 +1916,111 @@ mod tests {
                 .await,
             Err(Error::FailedToSubmit { .. })
         ));
+    }
+
+    /// No endpoint takes the settlement, so it counts as `failed` and goes
+    /// through the node right away, without waiting for the landing slot, and
+    /// lands at the first status check. The node gets exactly one send: its
+    /// second queued answer, a rejection, is still there afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_settlement_no_endpoint_takes_goes_through_the_rpc_endpoint_at_once() {
+        let settlement = signed(1);
+        let endpoint = SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter([refused()]));
+        let competition = competition(
+            MocksMap::from_iter([taken(&settlement), refused()]),
+            vec![endpoint],
+        )
+        .await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            competition
+                .submit_without_bundle(&settlement, 8, 100)
+                .await
+                .unwrap(),
+            settlement.signatures[0]
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(400));
+        assert_eq!(vote_account_sends("failed"), 1);
+        assert!(
+            competition
+                .blockchain
+                .send_and_confirm_transaction(&settlement)
+                .await
+                .is_err()
+        );
+    }
+
+    /// An endpoint takes the settlement, but the node reaches the landing slot
+    /// at its sixth slot read, 500ms in, after the only status check (at
+    /// 400ms) found nothing. So the settlement counts as `not_landed`, also
+    /// goes through the node and lands at the next status check, 400ms later.
+    /// The node gets exactly one send: its second queued answer, a rejection,
+    /// is still there afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_settlement_an_endpoint_does_not_land_in_time_goes_through_the_rpc_endpoint() {
+        let settlement = signed(1);
+        let slots = [0, 0, 0, 0, 0, 8].map(|slot| (RpcRequest::GetSlot, json!(slot)));
+        let rpc = MocksMap::from_iter(slots.into_iter().chain([
+            (RpcRequest::GetSignatureStatuses, statuses([json!(null)])),
+            taken(&settlement),
+            refused(),
+        ]));
+        let endpoint =
+            SolanaRPC::new_mock_with_mocks_map(MocksMap::from_iter([taken(&settlement)]));
+        let competition = competition(rpc, vec![endpoint]).await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            competition
+                .submit_without_bundle(&settlement, 8, 100)
+                .await
+                .unwrap(),
+            settlement.signatures[0]
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(900));
+        assert_eq!(vote_account_sends("not_landed"), 1);
+        assert!(
+            competition
+                .blockchain
+                .send_and_confirm_transaction(&settlement)
+                .await
+                .is_err()
+        );
+    }
+
+    /// A settlement locks a vote account if the vote program owns one of its
+    /// accounts. A failed lookup reads as no, which keeps the bundle.
+    #[tokio::test]
+    async fn spots_a_vote_account_among_the_settlement_accounts() {
+        let settlement = VersionedTransaction {
+            signatures: vec![Signature::from([1; 64])],
+            message: VersionedMessage::Legacy(solana_sdk::message::Message {
+                account_keys: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+                ..Default::default()
+            }),
+        };
+        let owned_by = |owners: [Pubkey; 2]| {
+            json!({
+                "context": { "slot": 1 },
+                "value": owners.map(|owner| json!({
+                    "lamports": 1,
+                    "data": ["", "base64"],
+                    "owner": owner.to_string(),
+                    "executable": false,
+                    "rentEpoch": 0,
+                    "space": 0,
+                })),
+            })
+        };
+        let locks = async |answer: serde_json::Value| {
+            let rpc = MocksMap::from_iter([(RpcRequest::GetMultipleAccounts, answer)]);
+            competition(rpc, vec![])
+                .await
+                .locks_vote_account(&settlement)
+                .await
+        };
+        assert!(locks(owned_by([Pubkey::new_unique(), VOTE_PROGRAM])).await);
+        assert!(!locks(owned_by([Pubkey::new_unique(), Pubkey::new_unique()])).await);
+        assert!(!locks(json!("not an account list")).await);
     }
 
     /// A creation that already landed stays out of the bundle, since a bundle
