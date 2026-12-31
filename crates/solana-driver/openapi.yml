@@ -395,7 +395,9 @@ components:
       required:
         - volume
     Quote:
-      description: The quote a price improvement policy measures the fill against.
+      description: |-
+        The quote a price improvement policy measures the fill against, after
+        the order's volume fees.
       type: object
       properties:
         sellAmount:

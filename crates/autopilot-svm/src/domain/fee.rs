@@ -1,7 +1,7 @@
 //! Which fee policies an order is charged: the protocol's and its partners'.
 
 use {
-    crate::domain::auction::Order,
+    crate::domain::auction::{Order, OrderKind},
     app_data::solana::ProtocolAppData,
     chain_types::solana::{Pubkey, Solana},
     chrono::{DateTime, Utc},
@@ -12,6 +12,7 @@ use {
         FeePolicyOrderClass,
     },
     fee_engine::{Fee, FeeFactor, PartnerFee},
+    protocol_fees::Side,
 };
 
 /// A fee policy as the driver applies it to a fill.
@@ -58,9 +59,11 @@ impl ProtocolFees {
         }
     }
 
-    /// The fee policies of `order` at `now`, in application order: the
-    /// protocol's, then the partner fees its app data asks for, capped
-    /// together at `max-partner-fee`.
+    /// The fee policies of `order` at `now`, in application order: the volume
+    /// fees, then the surplus and price improvement fees, each group with the
+    /// protocol's fees first. The partner fees are the ones its app data asks
+    /// for, capped together at `max-partner-fee`. All price improvement fees
+    /// share one reference, the order's quote after the volume fees.
     pub fn policies(&self, order: &Order, now: DateTime<Utc>) -> Vec<PolicyWithOrigin> {
         let quote = reference_quote(order.sell_amount, order.quote);
         let protocol = self
@@ -79,11 +82,27 @@ impl ProtocolFees {
                 policy: policy(fee, quote),
                 origin: Origin::Partner,
             });
-        protocol.chain(partner).collect()
+        let mut policies: Vec<_> = protocol.chain(partner).collect();
+        // The accounting finds the recipient of a partner fee by its position
+        // among the partner fees of its kind, so the sort has to be stable.
+        policies.sort_by_key(|fee| volume_factor(&fee.policy).is_none());
+        let side = match order.kind {
+            OrderKind::Sell => Side::Sell,
+            OrderKind::Buy => Side::Buy,
+        };
+        let reference =
+            quote.after_volume_fees(side, policies.iter().map(|fee| volume_factor(&fee.policy)));
+        for fee in &mut policies {
+            if let FeePolicy::PriceImprovement { quote, .. } = &mut fee.policy {
+                *quote = reference;
+            }
+        }
+        policies
     }
 
-    /// The protocol's policies that apply to `order` at `now`, in application
-    /// order.
+    /// The protocol's policies that apply to `order` at `now`, in config
+    /// order. A price improvement policy carries the order's quote before any
+    /// volume fee.
     fn protocol_policies(&self, order: &Order, now: DateTime<Utc>) -> Vec<FeePolicy> {
         let quote = reference_quote(order.sell_amount, order.quote);
         let in_market = in_market(order, &quote);
@@ -155,6 +174,13 @@ fn partner_fees(protocol: &ProtocolAppData) -> Vec<PartnerFee> {
         .collect()
 }
 
+fn volume_factor(policy: &FeePolicy) -> Option<f64> {
+    match policy {
+        FeePolicy::Volume { factor } => Some(*factor),
+        FeePolicy::Surplus { .. } | FeePolicy::PriceImprovement { .. } => None,
+    }
+}
+
 /// A capped partner fee as a policy. A price improvement fee measures the
 /// fill against `quote`.
 fn policy(fee: Fee, quote: Quote) -> FeePolicy {
@@ -204,7 +230,6 @@ fn in_market(order: &Order, quote: &Quote) -> bool {
 mod tests {
     use {
         super::*,
-        crate::domain::auction::OrderKind,
         chain_types::solana::{AppData, IntentHash},
     };
 
@@ -547,6 +572,65 @@ mod tests {
             fees.policies(&asking(&[ask]), now),
             charged(reference_quote(1_000, None))
         );
+    }
+
+    /// Whatever the order in the config and in the app data, and with one
+    /// reference for both price improvement fees: the quote less the 10% and
+    /// 1% volume fees for a sell order, plus them for a buy order.
+    #[test]
+    fn volume_fees_apply_before_price_improvement_fees() {
+        let fees = from_toml(
+            r#"
+            max-partner-fee = 0.05
+
+            [[policies]]
+            kind.price-improvement = { factor = 0.3, max-volume-factor = 0.01 }
+            order-class = "any"
+
+            [[policies]]
+            kind.volume = { factor = 0.1 }
+            order-class = "any"
+            "#,
+        );
+        for (kind, reference) in [
+            (OrderKind::Sell, quote(1_000, 1_782)),
+            (OrderKind::Buy, quote(1_111, 2_000)),
+        ] {
+            let order = Order {
+                kind,
+                quote: Some(quote(1_000, 2_000)),
+                ..asking(&[
+                    app_data::FeePolicy::PriceImprovement {
+                        bps: 5_000,
+                        max_volume_bps: 40,
+                    },
+                    app_data::FeePolicy::Volume { bps: 100 },
+                ])
+            };
+            assert_eq!(
+                fees.policies(&order, Utc::now()),
+                vec![
+                    PolicyWithOrigin {
+                        policy: FeePolicy::Volume { factor: 0.1 },
+                        origin: Origin::Protocol,
+                    },
+                    partner(FeePolicy::Volume { factor: 0.01 }),
+                    PolicyWithOrigin {
+                        policy: FeePolicy::PriceImprovement {
+                            factor: 0.3,
+                            max_volume_factor: 0.01,
+                            quote: reference,
+                        },
+                        origin: Origin::Protocol,
+                    },
+                    partner(FeePolicy::PriceImprovement {
+                        factor: 0.5,
+                        max_volume_factor: 0.004,
+                        quote: reference,
+                    }),
+                ]
+            );
+        }
     }
 
     #[test]

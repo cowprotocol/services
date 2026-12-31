@@ -5,7 +5,7 @@ of rules. For every order the engine gives an iterator over the rules whose
 `when` is true, in rule order, with their fees. It runs a rule only when the
 caller asks for the next match, so a caller that needs only the first match
 runs no rule after it. The partner fees of the order's app data are not
-rules: the engine returns them apart, capped, to follow the picked fees.
+rules: the engine returns them apart, capped, to charge with the picked fees.
 
 ## Rules
 
@@ -166,7 +166,7 @@ cost matters, put the condition in `when` and keep the `fee` constant.
 - `surplus(share, max_volume_bps)` — `share` percent of the surplus over the
   limit price, at most `max_volume_bps / 10000` of the volume.
 - `price_improvement(share, max_volume_bps)` — `share` percent of the
-  improvement over the quote, with the same cap.
+  improvement over the quote after volume fees, with the same cap.
 - `no_fee()` — no protocol fee.
 
 ```
@@ -414,7 +414,8 @@ when: order.appData.metadata.partnerFee.exists(fee, has(fee.volumeBps) && fee.vo
   held but whose `fee` failed is skipped, and the iteration goes on to the
   next rule. The caller decides how to log or count them.
 - `partner_fees`: the fees `OrderView::partner_fees` asks for, in app-data
-  order, also when no rule matched. The caller puts them after the fees of
-  the match it picks. They are capped by `max-volume-bps` as the autopilot
-  caps them; a fee past the cap stays, with a zero volume share or volume cap.
-  Without `[partner-fees]` the list is empty.
+  order, also when no rule matched. The caller charges them with the fees of
+  the match it picks: the autopilot takes all volume fees first, then the
+  others, each time the match's fees before the partner's. They are capped by
+  `max-volume-bps` as the autopilot caps them; a fee past the cap stays, with a
+  zero volume share or volume cap. Without `[partner-fees]` the list is empty.

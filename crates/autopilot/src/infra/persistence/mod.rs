@@ -473,10 +473,10 @@ impl Persistence {
                 .into_iter()
                 .map(|order| domain::OrderUid(order.0))
                 .collect();
-            let relevant_orders: HashSet<_> = trades
+            let relevant_orders: HashMap<_, _> = trades
                 .iter()
                 .filter(|t| auction_orders.contains(&t.uid))
-                .map(|t| t.uid)
+                .map(|t| (t.uid, t.side))
                 .collect();
 
             // get fee policies for all orders that were part of the competition
@@ -484,7 +484,7 @@ impl Persistence {
             let fee_policies = database::fee_policies::fetch_all(
                 &mut ex,
                 relevant_orders
-                    .iter()
+                    .keys()
                     .map(|o| (auction_id, ByteArray(o.0)))
                     .collect::<Vec<_>>()
                     .as_slice(),
@@ -515,16 +515,12 @@ impl Persistence {
 
             // compile order data
             let mut orders = HashMap::new();
-            for order in relevant_orders.iter() {
+            for (order, side) in &relevant_orders {
                 let order_policies = match fee_policies.get(order) {
-                    Some(policies) => policies
-                        .iter()
-                        .cloned()
-                        .map(|policy| {
-                            dto::fee_policy::try_into_domain(policy, quotes.get(order))
-                                .map_err(|err| error::Auction::InvalidFeePolicy(err, *order))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(policies) => {
+                        dto::fee_policy::try_into_domain(policies, quotes.get(order), *side)
+                            .map_err(|err| error::Auction::InvalidFeePolicy(err, *order))?
+                    }
                     None => vec![],
                 };
                 orders.insert(*order, order_policies);

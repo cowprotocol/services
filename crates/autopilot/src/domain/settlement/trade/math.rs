@@ -53,10 +53,7 @@ impl Trade {
             buy_amount: self.buy.amount.0,
             executed_sell,
             executed_buy,
-            side: match self.side {
-                order::Side::Buy => protocol_fees::Side::Buy,
-                order::Side::Sell => protocol_fees::Side::Sell,
-            },
+            side: self.side.into(),
         })
     }
 

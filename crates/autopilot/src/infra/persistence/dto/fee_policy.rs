@@ -57,9 +57,26 @@ pub fn from_domain(
     }
 }
 
+/// The policies of an order, given in application order.
 pub fn try_into_domain(
-    policy: FeePolicy,
-    quote: Option<&domain::quote::Quote>,
+    policies: &[FeePolicy],
+    quote: Option<&domain::Quote>,
+    side: domain::auction::order::Side,
+) -> Result<Vec<domain::fee::Policy>, Error> {
+    let reference = quote.map(|quote| {
+        domain::fee::Quote::from_domain(quote)
+            .after_volume_fees(side, policies.iter().map(|policy| policy.volume_factor))
+    });
+    policies
+        .iter()
+        .map(|policy| policy_into_domain(policy, reference))
+        .collect()
+}
+
+/// `reference` is what a price improvement fee measures against.
+fn policy_into_domain(
+    policy: &FeePolicy,
+    reference: Option<domain::fee::Quote>,
 ) -> Result<domain::fee::Policy, Error> {
     let policy = match policy.kind {
         FeePolicyKind::Surplus => domain::fee::Policy::Surplus {
@@ -87,15 +104,7 @@ pub fn try_into_domain(
                 .price_improvement_max_volume_factor
                 .context("missing price_improvement_max_volume_factor")?
                 .try_into()?,
-            quote: {
-                let quote = quote.ok_or(Error::MissingQuote)?;
-                domain::fee::Quote {
-                    sell_amount: quote.sell_amount.0,
-                    buy_amount: quote.buy_amount.0,
-                    fee: quote.fee.0,
-                    solver: quote.solver,
-                }
-            },
+            quote: reference.ok_or(Error::MissingQuote)?,
         },
     };
     Ok(policy)
@@ -107,4 +116,73 @@ pub enum Error {
     Inconsistency(#[from] anyhow::Error),
     #[error("missing quote for price improvement fee policy")]
     MissingQuote,
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        alloy::primitives::U256,
+        configs::fee_factor::FeeFactor,
+        domain::{
+            auction::order::Side,
+            fee::{Origin, Policy, PolicyWithOrigin, Quote},
+        },
+    };
+
+    fn quote() -> domain::Quote {
+        domain::Quote {
+            sell_amount: U256::from(1_000).into(),
+            buy_amount: U256::from(2_000).into(),
+            fee: U256::from(10).into(),
+            ..Default::default()
+        }
+    }
+
+    fn volume() -> Policy {
+        Policy::Volume {
+            factor: FeeFactor::new(0.1),
+        }
+    }
+
+    fn price_improvement(sell_amount: u64, buy_amount: u64, fee: u64) -> Policy {
+        Policy::PriceImprovement {
+            factor: FeeFactor::new(0.5),
+            max_volume_factor: FeeFactor::new(0.01),
+            quote: Quote {
+                sell_amount: U256::from(sell_amount),
+                buy_amount: U256::from(buy_amount),
+                fee: U256::from(fee),
+                solver: Default::default(),
+            },
+        }
+    }
+
+    /// `policies` after a round trip through their rows.
+    fn reloaded(policies: &[Policy], side: Side) -> Vec<Policy> {
+        let rows: Vec<_> = policies
+            .iter()
+            .map(|policy| PolicyWithOrigin {
+                policy: *policy,
+                origin: Origin::Protocol,
+            })
+            .map(|policy| from_domain(1, domain::OrderUid([1; 56]), policy))
+            .collect();
+        try_into_domain(&rows, Some(&quote()), side).unwrap()
+    }
+
+    /// The rows hold no quote, so reading them has to rebuild the one the
+    /// auction charged against.
+    #[test]
+    fn stored_policies_reload_as_the_auction_charged_them() {
+        for (side, policies) in [
+            (Side::Sell, [volume(), price_improvement(1_000, 1_782, 0)]),
+            (Side::Buy, [volume(), price_improvement(1_111, 2_000, 0)]),
+            // The order of older auctions, which used the plain quote.
+            (Side::Sell, [price_improvement(1_000, 2_000, 10), volume()]),
+            (Side::Buy, [price_improvement(1_000, 2_000, 10), volume()]),
+        ] {
+            assert_eq!(reloaded(&policies, side), policies);
+        }
+    }
 }

@@ -758,8 +758,8 @@ components:
           $ref: "#/components/schemas/FeeOrigin"
     PriceImprovement:
       description: >
-        A cut from the price improvement over the best quote is taken as a
-        protocol fee.
+        A cut from the price improvement over the best quote after the order's
+        volume fees is taken as a protocol fee.
       type: object
       properties:
         kind:

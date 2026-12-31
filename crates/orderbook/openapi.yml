@@ -2492,7 +2492,8 @@ components:
     PriceImprovement:
       description: >-
         The protocol fee is taken as a percent of the order price improvement
-        which is a difference between the executed price and the best quote.
+        which is a difference between the executed price and the best quote after
+        the order's volume fees.
       type: object
       properties:
         factor:
@@ -2506,7 +2507,9 @@ components:
           maximum: 1
           exclusiveMaximum: true
         quote:
-          description: The best quote received.
+          description: >-
+            The best quote received, after the order's volume fees. Older trades
+            have the quote before volume fees.
           allOf:
             - $ref: "#/components/schemas/Quote"
       required:

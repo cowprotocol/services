@@ -4,7 +4,9 @@ use {
     crate::infra::db::{self, ExecutedFeeRow, TradeRow},
     anyhow::{Context, Result},
     bigdecimal::{BigDecimal, ToPrimitive},
-    database::solana::PolicyKind,
+    chain_types::solana::{Pubkey as ChainPubkey, Solana},
+    database::solana::{OrderKind, PolicyKind},
+    protocol_fees::Side,
     serde::Serialize,
     serde_with::{DisplayFromStr, serde_as},
     solana_sdk::{pubkey::Pubkey, signature::Signature},
@@ -95,7 +97,8 @@ pub enum FeePolicy {
 }
 
 /// The quote a price improvement fee measured against. Its amounts are net
-/// of the quote's execution cost, so `fee` is zero.
+/// of the quote's execution cost, so `fee` is zero, and of the volume fees
+/// that applied first.
 #[serde_as]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,10 +111,19 @@ pub struct Quote {
     pub fee: u64,
 }
 
-impl TryFrom<ExecutedFeeRow> for ExecutedProtocolFee {
-    type Error = anyhow::Error;
+/// The fees of one execution. `rows` are all of its rows, in application
+/// order.
+pub fn executed_protocol_fees(rows: Vec<ExecutedFeeRow>) -> Result<Vec<ExecutedProtocolFee>> {
+    let volume_factors: Vec<_> = rows.iter().map(|row| row.volume_factor).collect();
+    rows.into_iter()
+        .map(|row| ExecutedProtocolFee::new(row, &volume_factors))
+        .collect()
+}
 
-    fn try_from(row: ExecutedFeeRow) -> Result<Self> {
+impl ExecutedProtocolFee {
+    /// `volume_factors` are those of all policies of the execution, in
+    /// application order.
+    fn new(row: ExecutedFeeRow, volume_factors: &[Option<f64>]) -> Result<Self> {
         let policy = match row.kind {
             PolicyKind::Surplus => FeePolicy::Surplus {
                 factor: row.surplus_factor.context("missing surplus_factor")?,
@@ -124,7 +136,8 @@ impl TryFrom<ExecutedFeeRow> for ExecutedProtocolFee {
             },
             PolicyKind::PriceImprovement => {
                 // The linked quote net of its cost, or without one the
-                // zero-buy reference quote, as the autopilot measured.
+                // zero-buy reference quote, after the volume fees, as the
+                // autopilot measured.
                 let linked = match (
                     &row.quote_sell_amount,
                     &row.quote_buy_amount,
@@ -146,6 +159,18 @@ impl TryFrom<ExecutedFeeRow> for ExecutedProtocolFee {
                         0,
                     ),
                 };
+                let side = match row.order_kind {
+                    OrderKind::Sell => Side::Sell,
+                    OrderKind::Buy => Side::Buy,
+                };
+                let reference = protocol_fees::Quote::<Solana> {
+                    sell_amount,
+                    buy_amount,
+                    fee: 0,
+                    // Not part of the response.
+                    solver: ChainPubkey([0; 32]),
+                }
+                .after_volume_fees(side, volume_factors.iter().copied());
                 FeePolicy::PriceImprovement {
                     factor: row
                         .price_improvement_factor
@@ -154,9 +179,9 @@ impl TryFrom<ExecutedFeeRow> for ExecutedProtocolFee {
                         .price_improvement_max_volume_factor
                         .context("missing price_improvement_max_volume_factor")?,
                     quote: Quote {
-                        sell_amount,
-                        buy_amount,
-                        fee: 0,
+                        sell_amount: reference.sell_amount,
+                        buy_amount: reference.buy_amount,
+                        fee: reference.fee,
                     },
                 }
             }
@@ -191,7 +216,7 @@ mod tests {
             surplus_max_volume_factor: Some(0.9),
             price_improvement_factor: Some(0.3),
             price_improvement_max_volume_factor: Some(0.01),
-            volume_factor: Some(0.002),
+            volume_factor: (kind == PolicyKind::Volume).then_some(0.002),
             token: ByteArray([0x22; 32]),
             amount: 5.into(),
             order_kind: OrderKind::Sell,
@@ -214,7 +239,10 @@ mod tests {
             fee_row(PolicyKind::PriceImprovement, Some((1_000, 600, 50))),
             fee_row(PolicyKind::PriceImprovement, None),
         ]
-        .map(|row| serde_json::to_value(ExecutedProtocolFee::try_from(row).unwrap()).unwrap());
+        .map(|row| {
+            let fees = executed_protocol_fees(vec![row]).unwrap();
+            serde_json::to_value(&fees[0]).unwrap()
+        });
         let token = "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3";
         assert_eq!(
             fees,
@@ -248,6 +276,37 @@ mod tests {
                     "token": token,
                 }),
             ]
+        );
+    }
+
+    /// The 550 the quote buys less the 0.2% volume fee is 549. Older auctions
+    /// took the volume fee last and measured against the 550.
+    #[test]
+    fn the_quote_is_after_volume_fees_only_when_they_came_first() {
+        let volume = || fee_row(PolicyKind::Volume, None);
+        let price_improvement = || fee_row(PolicyKind::PriceImprovement, Some((1_000, 600, 50)));
+        let quoted = |rows| {
+            executed_protocol_fees(rows)
+                .unwrap()
+                .into_iter()
+                .find_map(|fee| match fee.policy {
+                    FeePolicy::PriceImprovement { quote, .. } => {
+                        Some((quote.sell_amount, quote.buy_amount, quote.fee))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(quoted(vec![volume(), price_improvement()]), (1_000, 549, 0));
+        assert_eq!(quoted(vec![price_improvement(), volume()]), (1_000, 550, 0));
+        // A buy order's quote sells more instead: 1050 plus 2.
+        let buying = |row| ExecutedFeeRow {
+            order_kind: OrderKind::Buy,
+            ..row
+        };
+        assert_eq!(
+            quoted(vec![buying(volume()), buying(price_improvement())]),
+            (1_052, 600, 0)
         );
     }
 

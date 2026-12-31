@@ -59,7 +59,7 @@ pub struct Order {
     /// decides the order's class for the fee policies.
     pub quote: Option<Quote>,
     /// The fee policies the driver applies to the order's fills, in order:
-    /// the protocol's, then the partners'.
+    /// the volume fees, then the others, each time the protocol's first.
     pub protocol_fees: Vec<PolicyWithOrigin>,
     /// The order's app data document, parsed. Empty when the document is
     /// missing or does not parse.

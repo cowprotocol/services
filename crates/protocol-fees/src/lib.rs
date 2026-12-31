@@ -40,6 +40,74 @@ pub struct Quote<C: ChainTypes = Evm> {
     pub solver: C::AccountId,
 }
 
+impl<C: ChainTypes> Quote<C> {
+    /// What the trader would have got had the quote settled: the quote with the
+    /// order's volume fees taken and its `fee` netted into the amounts. The
+    /// reference of price improvement fees that apply after the volume fees.
+    ///
+    /// `volume_factors` has an entry for every policy of the order, in
+    /// application order: the factor of a volume fee, `None` for any other fee.
+    /// Older stored lists have a volume fee after another fee. Their price
+    /// improvement fees were charged against the plain quote, so it stays as it
+    /// is. It also does when the math overflows.
+    pub fn after_volume_fees(
+        self,
+        side: Side,
+        volume_factors: impl IntoIterator<Item = Option<f64>>,
+    ) -> Self {
+        let volume_factors: Vec<_> = volume_factors.into_iter().collect();
+        if !volume_factors.is_sorted_by_key(Option::is_none) {
+            return self;
+        }
+        let volume_factors: Vec<_> = volume_factors.into_iter().flatten().collect();
+        if volume_factors.is_empty() {
+            return self;
+        }
+        self.take_volume_fees(side, &volume_factors).unwrap_or(self)
+    }
+
+    /// Rounds like [`apply_protocol_fees`], so a fill at the quote has no price
+    /// improvement.
+    fn take_volume_fees(&self, side: Side, factors: &[f64]) -> MathResult<Self> {
+        factors.iter().try_fold(self.net(side)?, |quote, factor| {
+            Ok(match side {
+                Side::Sell => Self {
+                    buy_amount: quote
+                        .buy_amount
+                        .try_sub(quote.buy_amount.try_mul_f64(*factor)?)?,
+                    ..quote
+                },
+                Side::Buy => Self {
+                    sell_amount: quote
+                        .sell_amount
+                        .try_add(quote.sell_amount.try_mul_f64(*factor)?)?,
+                    ..quote
+                },
+            })
+        })
+    }
+
+    /// The quote with its `fee` netted into the amount the order does not fix.
+    fn net(&self, side: Side) -> MathResult<Self> {
+        let (sell_amount, buy_amount) = match side {
+            Side::Sell => (
+                self.sell_amount,
+                self.buy_amount.try_sub(
+                    self.fee
+                        .try_mul_div_floor(self.buy_amount, self.sell_amount)?,
+                )?,
+            ),
+            Side::Buy => (self.sell_amount.try_add(self.fee)?, self.buy_amount),
+        };
+        Ok(Self {
+            sell_amount,
+            buy_amount,
+            fee: C::Amount::zero(),
+            solver: self.solver,
+        })
+    }
+}
+
 /// An order's limit amounts and the amounts a solution executed for it.
 #[derive(Debug, Clone)]
 pub struct Order<C: ChainTypes = Evm> {
@@ -457,18 +525,13 @@ fn adjust_quote_to_order_limits<C: ChainTypes>(
     order: &Order<C>,
     quote: &Quote<C>,
 ) -> MathResult<PriceLimits<C>> {
+    let quote = quote.net(order.side)?;
     match order.side {
         Side::Sell => {
-            // Quote buy amount after fees
-            let quote_buy_amount = quote.buy_amount.try_sub(
-                quote
-                    .fee
-                    .try_mul_div_floor(quote.buy_amount, quote.sell_amount)?,
-            )?;
-
             // Scale to order's sell amount
-            let scaled_buy_amount =
-                quote_buy_amount.try_mul_div_floor(order.sell_amount, quote.sell_amount)?;
+            let scaled_buy_amount = quote
+                .buy_amount
+                .try_mul_div_floor(order.sell_amount, quote.sell_amount)?;
 
             // Use max to handle out-of-market orders
             let buy_amount = order.buy_amount.max(scaled_buy_amount);
@@ -479,12 +542,10 @@ fn adjust_quote_to_order_limits<C: ChainTypes>(
             })
         }
         Side::Buy => {
-            // Quote sell amount including fees
-            let quote_sell_amount = quote.sell_amount.try_add(quote.fee)?;
-
             // Scale to order's buy amount
-            let scaled_sell_amount =
-                quote_sell_amount.try_mul_div_floor(order.buy_amount, quote.buy_amount)?;
+            let scaled_sell_amount = quote
+                .sell_amount
+                .try_mul_div_floor(order.buy_amount, quote.buy_amount)?;
 
             // Use min to handle out-of-market orders
             let sell_amount = order.sell_amount.min(scaled_sell_amount);

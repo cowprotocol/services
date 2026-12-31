@@ -5,6 +5,7 @@ use {
         boundary,
         domain::{
             self,
+            auction::order::Side,
             fee::{Origin, Policy, PolicyWithOrigin, Quote, reference_quote},
         },
     },
@@ -22,8 +23,8 @@ use {
 const JIT_OWNERS: &str = "jit_owners";
 
 /// The rules of `[fee-engine]` as a source of fee policies. It evaluates them
-/// for each order it is given: the fees of the first rule that matches, then
-/// the order's capped partner fees.
+/// for each order it is given: the fees of the first rule that matches and the
+/// order's capped partner fees.
 pub struct FeeEngineFees {
     rules: RuleSet,
     canonical_batches: bool,
@@ -91,7 +92,7 @@ impl FeeEngineFees {
         })
     }
 
-    /// The fee policies of an order in an auction, protocol then partner, and
+    /// The fee policies of an order in an auction, in application order, and
     /// the rules that the evaluation skipped. `native_prices` are the
     /// auction's prices of the order's tokens and of USD.
     pub fn auction_fees(
@@ -111,7 +112,12 @@ impl FeeEngineFees {
         // The engine charges only the first match.
         let matched = evaluation.next();
         evaluation.count_skipped();
-        let policies = policies(matched.as_ref(), &evaluation.partner_fees, &quote);
+        let policies = policies(
+            matched.as_ref(),
+            &evaluation.partner_fees,
+            &quote,
+            order.data.kind.into(),
+        );
         (policies, std::mem::take(&mut evaluation.skipped))
     }
 }
@@ -132,30 +138,46 @@ fn group_skipped<'r>(skipped: impl IntoIterator<Item = Skipped<'r>>) -> BTreeMap
     groups
 }
 
-/// The fees of the rule that matched, then the partner fees. `quote` is the
-/// reference of price improvement fees.
+/// The fees of the rule that matched and the partner fees, in application
+/// order: the volume fees, then the surplus and price improvement fees, each
+/// group with the protocol's fees first. All price improvement fees then share
+/// one reference, `quote` after the volume fees.
 fn policies(
     matched: Option<&Match>,
     partner_fees: &[Fee],
     quote: &domain::Quote,
+    side: Side,
 ) -> Vec<PolicyWithOrigin> {
-    let protocol = matched
+    let protocol_fees = matched
         .map(|matched| matched.fees.as_slice())
         .unwrap_or_default();
-    let with_origin = |fees: &[Fee], origin| {
-        fees.iter()
-            .map(|fee| PolicyWithOrigin {
-                policy: policy(*fee, quote),
-                origin,
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut policies = with_origin(protocol, Origin::Protocol);
-    policies.extend(with_origin(partner_fees, Origin::Partner));
-    policies
+    let mut fees: Vec<_> = protocol_fees
+        .iter()
+        .map(|fee| (*fee, Origin::Protocol))
+        .chain(partner_fees.iter().map(|fee| (*fee, Origin::Partner)))
+        .collect();
+    // The accounting finds the recipient of a partner fee by its position among
+    // the partner fees of its kind, so the sort has to be stable.
+    fees.sort_by_key(|(fee, _)| volume_factor(fee).is_none());
+    let reference = Quote::from_domain(quote)
+        .after_volume_fees(side, fees.iter().map(|(fee, _)| volume_factor(fee)));
+    fees.into_iter()
+        .map(|(fee, origin)| PolicyWithOrigin {
+            policy: policy(fee, reference),
+            origin,
+        })
+        .collect()
 }
 
-fn policy(fee: Fee, quote: &domain::Quote) -> Policy {
+fn volume_factor(fee: &Fee) -> Option<f64> {
+    match fee {
+        Fee::Volume { factor } => Some(factor.to_f64()),
+        Fee::Surplus { .. } | Fee::PriceImprovement { .. } => None,
+    }
+}
+
+/// `reference` is what a price improvement fee measures against.
+fn policy(fee: Fee, reference: Quote) -> Policy {
     let convert = |factor: fee_engine::FeeFactor| FeeFactor::new(factor.to_f64());
     match fee {
         Fee::Volume { factor } => Policy::Volume {
@@ -174,7 +196,7 @@ fn policy(fee: Fee, quote: &domain::Quote) -> Policy {
         } => Policy::PriceImprovement {
             factor: convert(factor),
             max_volume_factor: convert(max_volume_factor),
-            quote: Quote::from_domain(quote),
+            quote: reference,
         },
     }
 }
@@ -332,13 +354,13 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
         let (inside, outside) = (quote(2000), quote(500));
         assert_eq!(
             fees(Some(&inside)),
-            [price_improvement(&inside), volume(0.0002, Origin::Protocol)]
+            [volume(0.0002, Origin::Protocol), price_improvement(&inside)]
         );
         assert_eq!(
             fees(Some(&outside)),
-            [surplus(), volume(0.0002, Origin::Protocol)]
+            [volume(0.0002, Origin::Protocol), surplus()]
         );
-        assert_eq!(fees(None), [surplus(), volume(0.0002, Origin::Protocol)]);
+        assert_eq!(fees(None), [volume(0.0002, Origin::Protocol), surplus()]);
     }
 
     #[test]
@@ -354,7 +376,7 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
                 )
                 .0
         };
-        let bucket = [surplus(), volume(0.00003, Origin::Protocol)];
+        let bucket = [volume(0.00003, Origin::Protocol), surplus()];
         assert_eq!(fees(USDC, USDT), bucket);
         assert_eq!(fees(WETH, STETH), bucket);
         assert_eq!(fees(STETH, BUY_ETH_ADDRESS), bucket);
@@ -362,24 +384,58 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
         assert_eq!(fees(WETH, BUY_ETH_ADDRESS), [surplus()]);
         assert_eq!(
             fees(USDC, WETH),
-            [surplus(), volume(0.0002, Origin::Protocol)]
+            [volume(0.0002, Origin::Protocol), surplus()]
         );
     }
 
     #[test]
-    fn auction_fees_are_the_protocol_fees_then_the_capped_partner_fees() {
+    fn partner_volume_fees_share_the_cap() {
         let order = order(USDC, WETH, Some(VOLUME_PARTNER_FEES));
-        let quote = quote(2000);
         assert_eq!(
             engine()
-                .auction_fees(&order, Some(&quote), Default::default(), Utc::now())
+                .auction_fees(&order, Some(&quote(2000)), Default::default(), Utc::now())
                 .0,
             [
-                price_improvement(&quote),
                 volume(0.0002, Origin::Protocol),
                 volume(0.04, Origin::Partner),
                 // What the 5% cap leaves after the 4%.
                 volume(0.009615384615384616, Origin::Partner),
+                // 2000 less 4% is 1920, less 0.96% is 1902.
+                price_improvement(&quote(1902)),
+            ]
+        );
+    }
+
+    /// Whatever the order in the rule and in the app data, and with one
+    /// reference for both price improvement fees: 2000 less the 1% volume fee.
+    #[test]
+    fn volume_fees_apply_before_price_improvement_fees() {
+        let document = r#"{"appCode": "CoW Swap", "metadata": {"partnerFee": [
+            {"recipient": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "priceImprovementBps": 9900, "maxVolumeBps": 100},
+            {"recipient": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "volumeBps": 100}
+        ]}}"#;
+        let fees = engine()
+            .auction_fees(
+                &order(USDC, WETH, Some(document)),
+                Some(&quote(2000)),
+                Default::default(),
+                Utc::now(),
+            )
+            .0;
+        assert_eq!(
+            fees,
+            [
+                volume(0.0002, Origin::Protocol),
+                volume(0.01, Origin::Partner),
+                price_improvement(&quote(1980)),
+                PolicyWithOrigin {
+                    policy: Policy::PriceImprovement {
+                        factor: factor(0.99),
+                        max_volume_factor: factor(0.01),
+                        quote: Quote::from_domain(&quote(1980)),
+                    },
+                    origin: Origin::Partner,
+                },
             ]
         );
     }
@@ -397,7 +453,7 @@ fee = "[order.inMarket ? price_improvement(50, 98) : surplus(50, 98), volume(2)]
                         Utc::now()
                     )
                     .0,
-                [surplus(), volume(0.0002, Origin::Protocol)],
+                [volume(0.0002, Origin::Protocol), surplus()],
                 "{document:?}"
             );
         }
@@ -543,18 +599,18 @@ fee = "volume("
         assert_eq!(
             fees(true),
             [
-                surplus(),
                 volume(0.04, Origin::Partner),
                 volume(0.009615384615384616, Origin::Partner),
+                surplus(),
             ]
         );
         assert_eq!(
             fees(false),
             [
-                surplus(),
                 volume(0.0002, Origin::Protocol),
                 volume(0.04, Origin::Partner),
                 volume(0.009615384615384616, Origin::Partner),
+                surplus(),
             ]
         );
     }

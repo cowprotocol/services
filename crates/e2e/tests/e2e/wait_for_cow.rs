@@ -357,7 +357,7 @@ async fn wait_for_cow_test(web3: Web3) {
     .unwrap();
     let regular_fees = stored_protocol_fees(&services, &regular).await;
     assert_eq!(regular_fees.len(), 2, "{regular_fees:?}");
-    assert_eq!(regular_fees[1], (FeePolicyKind::Volume, Some(0.01)));
+    assert_eq!(regular_fees[0], (FeePolicyKind::Volume, Some(0.01)));
     for uid in [cow_a, cow_b] {
         let fees = stored_protocol_fees(&services, &uid).await;
         assert_eq!(fees.len(), 1, "{fees:?}");

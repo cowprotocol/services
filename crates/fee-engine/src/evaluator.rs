@@ -31,7 +31,7 @@ pub struct Evaluation<'r> {
     /// iteration runs, so read it after the last match the caller needs.
     pub skipped: Vec<Skipped<'r>>,
     /// The order's partner fees, capped; none when the rule set has no cap.
-    /// They come after the fees of the match the caller picks, and apply when
+    /// They come with the fees of the match the caller picks, and apply when
     /// no rule matched too.
     pub partner_fees: Vec<Fee>,
 }

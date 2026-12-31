@@ -1040,7 +1040,8 @@ components:
     PriceImprovement:
       description: >-
         The protocol fee is taken as a percent of the order price improvement
-        which is a difference between the executed price and the quote.
+        which is a difference between the executed price and the quote after the
+        order's volume fees.
       type: object
       properties:
         factor:
@@ -1062,8 +1063,9 @@ components:
     PriceImprovementQuote:
       description: |
         The quote the price improvement is measured against: the order's
-        quote net of its execution cost, or for an order placed without a
-        quote a buy amount of zero.
+        quote net of its execution cost and after the order's volume fees, or
+        for an order placed without a quote a buy amount of zero. Older trades
+        have the quote before volume fees.
       type: object
       properties:
         sellAmount:
