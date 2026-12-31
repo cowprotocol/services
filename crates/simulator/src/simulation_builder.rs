@@ -5,6 +5,7 @@ use {
     alloy_provider::{DynProvider, Provider, ext::DebugApi},
     alloy_rpc_types::{
         AccessListResult,
+        BlockOverrides,
         TransactionRequest,
         state::{AccountOverride, StateOverride},
         trace::geth::{CallConfig, GethDebugTracingCallOptions, GethDebugTracingOptions},
@@ -340,6 +341,33 @@ impl SimulationBuilder {
         // code from the non-trivial code that actually does the encoding.
         crate::encoding::finish_simulation_builder(self).await
     }
+
+    /// Builds at head with optional paired state and block overrides for quote
+    /// verification. Access list creation cannot override the EVM block.
+    pub async fn build_for_quote(self) -> Result<EthCallInputs, BuildError> {
+        if matches!(self.block, Block::Number(_)) {
+            return self.build().await;
+        }
+        // Pin head explicitly to skip restamping in the regular builder.
+        let head = self.simulator.0.current_block.borrow().number;
+        let mut inputs = self.at_block(Block::Number(head)).build().await?;
+        if let Some(stream) = &inputs.simulator.0.simulation_overrides
+            && let Some((state, block)) = stream.quote_overrides(head)
+        {
+            // Discard the entire snapshot if even one storage slot conflicts.
+            let mut merged = inputs.state_overrides.clone();
+            for (account, state) in state {
+                if let Err(err) =
+                    crate::encoding::apply_account_override(&mut merged, account, state)
+                {
+                    tracing::warn!(?err, %account, "conflicting pAMM overrides, skipping snapshot");
+                    return Ok(inputs);
+                }
+            }
+            inputs.quote_overrides = Some((merged, block));
+        }
+        Ok(inputs)
+    }
 }
 
 /// Euler is the only integration for now using wrappers and they have a
@@ -468,6 +496,9 @@ pub struct EthCallInputs {
     pub to: Address,
     pub calldata: Bytes,
     pub state_overrides: StateOverride,
+    /// Full verification state paired with its EVM block. Other simulations
+    /// use only `state_overrides` at `block`.
+    pub quote_overrides: Option<(StateOverride, BlockOverrides)>,
     /// The access lists requested with
     /// [`SimulationBuilder::with_access_lists`].
     pub access_list: eth_domain_types::AccessList,

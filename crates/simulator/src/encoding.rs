@@ -538,6 +538,7 @@ pub(crate) async fn finish_simulation_builder(
         state_overrides,
         access_list: AccessList::default(),
         block,
+        quote_overrides: None,
         simulator: builder.simulator,
         failed_state_overrides: state_override_errors,
     };
@@ -848,7 +849,7 @@ fn merge_account_override(
 ///
 /// If `address` already has an entry, the overrides are merged via
 /// [`merge_account_override`]. Returns an error on conflict.
-fn apply_account_override(
+pub(crate) fn apply_account_override(
     overrides: &mut StateOverride,
     address: Address,
     new: AccountOverride,
