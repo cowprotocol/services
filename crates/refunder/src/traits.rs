@@ -3,7 +3,10 @@
 #![allow(async_fn_in_trait)]
 
 use {
-    alloy::primitives::{Address, B256},
+    alloy::{
+        eips::eip1559::Eip1559Estimation,
+        primitives::{Address, B256},
+    },
     anyhow::Result,
     contracts::CoWSwapEthFlow::{self, EthFlowOrder},
     database::{OrderUid, ethflow_orders::EthOrderPlacement},
@@ -20,9 +23,17 @@ pub enum RefundStatus {
     /// Order is still active and eligible for refund, with the given owner
     /// address.
     NotYetRefunded(Address),
-    /// Order is invalid (never created, already freed, or owner cannot receive
-    /// ETH).
+    /// Order is invalid (never created or already freed).
     Invalid,
+}
+
+/// Outcome of simulating the refund of a single order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefundSimulation {
+    /// The refund succeeds and should be sent with `gas_limit`.
+    Succeeds { gas_limit: u64 },
+    /// The refund reverts for the given reason.
+    Reverts(String),
 }
 
 impl From<CoWSwapEthFlow::CoWSwapEthFlow::ordersReturn> for RefundStatus {
@@ -57,9 +68,6 @@ pub trait ChainRead: Send + Sync {
     /// Returns the current block's timestamp.
     async fn current_block_timestamp(&self) -> Result<u32>;
 
-    /// Returns `true` if `address` can receive ETH
-    async fn can_receive_eth(&self, address: Address) -> bool;
-
     /// Returns the configured EthFlow contract addresses.
     fn ethflow_addresses(&self) -> Vec<Address>;
 
@@ -69,17 +77,35 @@ pub trait ChainRead: Send + Sync {
         ethflow_address: Address,
         order_hash: B256,
     ) -> Result<RefundStatus>;
+
+    /// Simulates refunding `order` in its own transaction, sent from the
+    /// refunder's account with `gas_price`, against the latest block.
+    ///
+    /// The refund reverts e.g. if the owner rejects the ETH or if `order`
+    /// doesn't match an open order. Errors only if the simulation itself
+    /// fails.
+    async fn simulate_refund(
+        &self,
+        ethflow_address: Address,
+        order: &EthFlowOrder::Data,
+        gas_price: Eip1559Estimation,
+    ) -> Result<RefundSimulation>;
 }
 
 /// Blockchain write operations.
 #[cfg_attr(test, mockall::automock)]
 pub trait ChainWrite: Send + Sync {
-    /// Submits a batch refund transaction.
-    async fn submit_batch(
+    /// Returns the gas price to send the next refund transaction with.
+    async fn gas_price(&self) -> Result<Eip1559Estimation>;
+
+    /// Submits a transaction refunding only `order`.
+    async fn submit_refund(
         &mut self,
-        uids: &[OrderUid],
-        encoded_ethflow_orders: Vec<EthFlowOrder::Data>,
+        uid: &OrderUid,
+        order: EthFlowOrder::Data,
         ethflow_contract: Address,
+        gas_limit: u64,
+        gas_price: Eip1559Estimation,
     ) -> Result<()>;
 }
 
@@ -87,12 +113,15 @@ pub trait ChainWrite: Send + Sync {
 pub mod test {
     use super::*;
 
+    /// Gas limit returned by [`MockChainReadExt::refund_simulation_succeeds`].
+    pub const SIMULATED_GAS_LIMIT: u64 = 60_000;
+
     /// Extension trait for `MockChainRead` to reduce mock setup boilerplate.
     pub trait MockChainReadExt {
         fn with_block_timestamp(&mut self, timestamp: u32) -> &mut Self;
         fn with_ethflow_addresses(&mut self, addresses: Vec<Address>) -> &mut Self;
         fn with_order_status(&mut self, status: RefundStatus) -> &mut Self;
-        fn receiving_eth(&mut self) -> &mut Self;
+        fn refund_simulation_succeeds(&mut self) -> &mut Self;
     }
 
     impl MockChainReadExt for MockChainRead {
@@ -114,8 +143,12 @@ pub mod test {
             self
         }
 
-        fn receiving_eth(&mut self) -> &mut Self {
-            self.expect_can_receive_eth().returning(|_| true);
+        fn refund_simulation_succeeds(&mut self) -> &mut Self {
+            self.expect_simulate_refund().returning(|_, _, _| {
+                Ok(RefundSimulation::Succeeds {
+                    gas_limit: SIMULATED_GAS_LIMIT,
+                })
+            });
             self
         }
     }

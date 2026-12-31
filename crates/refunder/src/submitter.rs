@@ -39,23 +39,29 @@ pub struct Submitter {
 }
 
 impl ChainWrite for Submitter {
-    async fn submit_batch(
+    async fn gas_price(&self) -> Result<Eip1559Estimation> {
+        let gas_price_estimation = self.gas_estimator.estimate().await?;
+        let nonce = self.get_submission_nonce().await?;
+        calculate_submission_gas_price(
+            self.gas_parameters_of_last_tx,
+            gas_price_estimation,
+            nonce,
+            self.nonce_of_last_submission,
+            self.max_gas_price,
+            self.start_priority_fee_tip,
+        )
+    }
+
+    async fn submit_refund(
         &mut self,
-        uids: &[OrderUid],
-        encoded_ethflow_orders: Vec<EthFlowOrder::Data>,
+        uid: &OrderUid,
+        order: EthFlowOrder::Data,
         ethflow_contract: Address,
+        gas_limit: u64,
+        gas_price: Eip1559Estimation,
     ) -> Result<()> {
         {
-            let gas_price_estimation = self.gas_estimator.estimate().await?;
             let nonce = self.get_submission_nonce().await?;
-            let gas_price = calculate_submission_gas_price(
-                self.gas_parameters_of_last_tx,
-                gas_price_estimation,
-                nonce,
-                self.nonce_of_last_submission,
-                self.max_gas_price,
-                self.start_priority_fee_tip,
-            )?;
 
             self.gas_parameters_of_last_tx = Some(gas_price);
             self.nonce_of_last_submission = Some(nonce);
@@ -63,7 +69,8 @@ impl ChainWrite for Submitter {
             let ethflow_contract =
                 CoWSwapEthFlow::Instance::new(ethflow_contract, self.web3.provider.clone());
             let tx_result = ethflow_contract
-                .invalidateOrdersIgnoringNotAllowed(encoded_ethflow_orders)
+                .invalidateOrder(order)
+                .gas(gas_limit)
                 // Gas conversions are lossy but technically the should not have decimal points even
                 // though they're floats
                 .max_priority_fee_per_gas(gas_price.max_priority_fee_per_gas)
@@ -78,11 +85,7 @@ impl ChainWrite for Submitter {
 
             match tx_result {
                 Ok(receipt) => {
-                    tracing::debug!(
-                        "Tx to refund the orderuids {:?} yielded following result {:?}",
-                        uids,
-                        receipt
-                    );
+                    tracing::debug!(order = ?uid, ?receipt, "mined refund tx");
                 }
                 Err(err) => tracing::debug!("transaction failed with: {err}"),
             }
