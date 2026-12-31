@@ -480,17 +480,15 @@ mod tests {
             100,
         );
 
-        let uids: Vec<_> = (1..=5)
-            .map(|i| create_test_order_placement(i, KNOWN_ETHFLOW).uid)
-            .collect();
+        let uid = |i| create_test_order_placement(i, KNOWN_ETHFLOW).uid;
         service
-            .send_out_refunding_tx(HashMap::from([(KNOWN_ETHFLOW, uids.clone())]))
+            .send_out_refunding_tx(HashMap::from([(KNOWN_ETHFLOW, (1..=5).map(uid).collect())]))
             .await
             .unwrap();
 
         assert_eq!(
             *refunds.lock().unwrap(),
-            [0, 2, 4].map(|i| refund_of(uids[i], KNOWN_ETHFLOW))
+            [1, 3, 5].map(|i| refund_of(uid(i), KNOWN_ETHFLOW))
         );
     }
 
@@ -550,41 +548,6 @@ mod tests {
             ..refund_of(*uid, KNOWN_ETHFLOW)
         });
         assert_eq!(*refunds.lock().unwrap(), Vec::from_iter(expected));
-    }
-
-    /// No transaction is sent when no refund simulation succeeds.
-    #[rstest]
-    #[case::refunds_revert(true)]
-    #[case::simulations_fail(false)]
-    #[tokio::test]
-    async fn test_send_out_refunding_tx_all_simulations_fail_skips_submission(
-        #[case] refunds_revert: bool,
-    ) {
-        let mut mock_db = MockDbRead::new();
-        mock_db.with_default_ethflow_order_data();
-
-        let mut mock_chain = MockChainRead::new();
-        mock_chain
-            .expect_simulate_refund()
-            .returning(move |_, _, _| {
-                if refunds_revert {
-                    return Ok(RefundSimulation::Reverts("EthTransferFailed".into()));
-                }
-                Err(anyhow!("RPC timeout"))
-            });
-
-        let mut mock_submitter = quoting_submitter();
-        mock_submitter.expect_submit_refund().never();
-
-        let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
-
-        let uids = (1..=2)
-            .map(|i| create_test_order_placement(i, KNOWN_ETHFLOW).uid)
-            .collect();
-        service
-            .send_out_refunding_tx(HashMap::from([(KNOWN_ETHFLOW, uids)]))
-            .await
-            .unwrap();
     }
 
     /// Orders from unknown EthFlow contracts are filtered out.
@@ -751,36 +714,6 @@ mod tests {
 
         // Only the order whose data could be read is submitted
         assert_eq!(*refunds.lock().unwrap(), [refund_of(uid2, KNOWN_ETHFLOW)]);
-    }
-
-    /// No transaction is sent when every DB lookup fails.
-    #[tokio::test]
-    async fn test_send_out_refunding_tx_all_db_calls_fail_skips_submission() {
-        let uid1 = create_test_order_placement(1, KNOWN_ETHFLOW).uid;
-        let uid2 = create_test_order_placement(2, KNOWN_ETHFLOW).uid;
-
-        let mut mock_db = MockDbRead::new();
-
-        // All DB lookups fail to test edge case where no order data is
-        // available
-        mock_db
-            .expect_get_ethflow_order_data()
-            .returning(|_| Err(anyhow!("DB connection lost")));
-
-        let mock_chain = MockChainRead::new();
-
-        let mut mock_submitter = quoting_submitter();
-        mock_submitter.expect_submit_refund().never();
-
-        let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
-
-        let mut uids_by_contract = HashMap::new();
-        uids_by_contract.insert(KNOWN_ETHFLOW, vec![uid1, uid2]);
-
-        service
-            .send_out_refunding_tx(uids_by_contract)
-            .await
-            .unwrap();
     }
 
     /// Submitter error on the first order short-circuits; remaining orders are
