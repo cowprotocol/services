@@ -199,7 +199,7 @@ impl Settlement {
         // Check this only if we are sure the settlement is from the current
         // environment.
         let Some(solution_uid) =
-            find_winning_solution_uid(&solver_winning_solutions, &settled.trades)
+            find_winning_solution_uid(&solver_winning_solutions, &settled.trades, &auction)
         else {
             Metrics::get()
                 .inconsistent_settlements
@@ -268,15 +268,29 @@ fn order_to_key(order: &database::solver_competition_v2::Order) -> OrderMatchKey
 
 /// Finds a winning solution UID for a given set of trades by comparing the
 /// order UID and the sell/buy token with their executed amounts.
+///
+/// Solvers are free to add liquidity JIT orders just in time, so the settled
+/// trades may contain such orders on top of the ones of the solution.
 fn find_winning_solution_uid(
     solver_winning_solutions: &[Solution],
     settled_trades: &[EncodedTrade],
+    auction: &Auction,
 ) -> Option<i64> {
     let settled_keys: HashSet<_> = settled_trades.iter().map(trade_to_key).collect();
+    let is_liquidity_jit_order = |key: &OrderMatchKey| {
+        !auction.orders.contains_key(&key.uid)
+            && !auction
+                .surplus_capturing_jit_order_owners
+                .contains(&key.uid.owner())
+    };
 
     solver_winning_solutions.iter().find_map(|solution| {
         let solution_keys: HashSet<_> = solution.orders.iter().map(order_to_key).collect();
-        (settled_keys == solution_keys).then_some(solution.uid)
+        (solution_keys.is_subset(&settled_keys)
+            && settled_keys
+                .difference(&solution_keys)
+                .all(is_liquidity_jit_order))
+        .then_some(solution.uid)
     })
 }
 

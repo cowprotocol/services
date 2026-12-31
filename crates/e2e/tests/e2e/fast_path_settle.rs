@@ -188,6 +188,12 @@ async fn local_node_fast_path_executed_amounts_match_quote_buy_order() {
     run_test(|web3| fast_path_executed_amounts_match_quote(web3, OrderKind::Buy)).await;
 }
 
+#[tokio::test]
+#[ignore]
+async fn local_node_fast_path_settle_with_jit_order() {
+    run_test(fast_path_settle_with_jit_order).await;
+}
+
 /// A fast-path order signed against a quoting solver that charges a solver
 /// fee, at exactly the quote and with no slippage of the user's own. The fee is
 /// what made that quote conservative, so the settlement has to land on the
@@ -2391,4 +2397,242 @@ async fn fast_path_limit_too_tight_rejected(web3: Web3) {
         .expect(
             "signing the protocol- and partner-fee-adjusted amount must pass the fast-path check",
         );
+}
+
+/// A fast-path order whose solver settles it together with a JIT order. The
+/// solution the fast path stores lists only the order itself, and the
+/// settlement still has to be attributed to it.
+async fn fast_path_settle_with_jit_order(web3: Web3) {
+    let mut onchain = OnchainComponents::deploy(web3.clone()).await;
+
+    let [solver] = onchain.make_solvers(10u64.eth()).await;
+    let [trader, market_maker] = onchain.make_accounts(10u64.eth()).await;
+    let [token] = onchain
+        .deploy_tokens_with_weth_uni_v2_pools(1_000u64.eth(), 1_000u64.eth())
+        .await;
+
+    let amount = 1u64.eth();
+    onchain
+        .contracts()
+        .weth
+        .approve(onchain.contracts().allowance, amount)
+        .from(trader.address())
+        .send_and_watch()
+        .await
+        .unwrap();
+    onchain
+        .contracts()
+        .weth
+        .deposit()
+        .from(trader.address())
+        .value(amount)
+        .send_and_watch()
+        .await
+        .unwrap();
+
+    // The market maker sells the token the trader buys with a JIT order.
+    token.mint(market_maker.address(), amount).await;
+    token
+        .approve(onchain.contracts().allowance, amount)
+        .from(market_maker.address())
+        .send_and_watch()
+        .await
+        .unwrap();
+
+    tracing::info!("Starting services.");
+    let services = Services::new(&onchain).await;
+    let mock_solver = mock::Mock::new().await;
+    colocation::start_driver(
+        onchain.contracts(),
+        vec![
+            // Only estimates native prices.
+            colocation::start_baseline_solver(
+                "test_solver".into(),
+                solver.clone(),
+                *onchain.contracts().weth.address(),
+                vec![],
+                1,
+                true,
+            )
+            .await,
+            colocation::SolverEngine {
+                name: "mock_solver".into(),
+                account: solver.clone(),
+                endpoint: mock_solver.url.clone(),
+                base_tokens: vec![],
+                merge_solutions: true,
+                solver_fee_bps: 0,
+                absolute_slippage: None,
+                submission_keys: vec![],
+            },
+        ],
+        colocation::LiquidityProvider::UniswapV2,
+    );
+    let quoter = ExternalSolver::new("mock_solver", "http://localhost:11088/mock_solver");
+    services
+        .start_autopilot(with_fast_path_exclusivity(
+            AutopilotConfiguration {
+                order_quoting: OrderQuoting::test_with_drivers(vec![quoter.clone()]),
+                ..AutopilotConfiguration::test("mock_solver", solver.address())
+            },
+            Duration::from_secs(300),
+        ))
+        .await;
+    services
+        .start_api(configs::orderbook::Configuration {
+            order_quoting: OrderQuoting::test_with_drivers(vec![quoter]),
+            ..configs::orderbook::Configuration::test_default()
+        })
+        .await;
+
+    let (jit_order, jit_order_uid) = solution::JitOrder {
+        owner: market_maker.address(),
+        sell: solvers_dto::solution::Asset {
+            amount,
+            token: *token.address(),
+        },
+        buy: solvers_dto::solution::Asset {
+            amount,
+            token: *onchain.contracts().weth.address(),
+        },
+        kind: OrderKind::Sell,
+        partially_fillable: false,
+        valid_to: model::time::now_in_epoch_seconds() + 3600,
+        app_data: Default::default(),
+        receiver: market_maker.address().into(),
+    }
+    .sign(
+        EcdsaSigningScheme::Eip712,
+        &onchain.contracts().domain_separator,
+        &market_maker.signer,
+    );
+
+    // The solver quotes the order against the JIT order.
+    mock_solver.configure_solution(Some(solvers_dto::solution::Solution {
+        id: 0,
+        prices: std::collections::HashMap::from([
+            (*token.address(), 1u64.eth()),
+            (*onchain.contracts().weth.address(), 1u64.eth()),
+        ]),
+        trades: vec![
+            solvers_dto::solution::Trade::Jit(solvers_dto::solution::JitTrade {
+                order: jit_order,
+                executed_amount: amount,
+                fee: Some(U256::ZERO),
+            }),
+            solvers_dto::solution::Trade::Fulfillment(solvers_dto::solution::Fulfillment {
+                executed_amount: amount,
+                fee: Some(U256::ZERO),
+                // The order of a quote has no UID yet.
+                order: solvers_dto::solution::OrderUid([0; 56]),
+            }),
+        ],
+        pre_interactions: vec![],
+        // The driver only settles quotes with interactions on the fast path,
+        // so the solution has a call without effect.
+        interactions: vec![solvers_dto::solution::Interaction::Custom(
+            solvers_dto::solution::CustomInteraction {
+                target: *token.address(),
+                calldata: token.balanceOf(market_maker.address()).calldata().to_vec(),
+                value: U256::ZERO,
+                allowances: vec![],
+                inputs: vec![],
+                outputs: vec![],
+                internalize: false,
+            },
+        )],
+        post_interactions: vec![],
+        gas: None,
+        flashloans: None,
+        wrappers: vec![],
+        gas_fee_override: None,
+    }));
+
+    let app_data = r#"{"metadata":{"enableFastPath":true}}"#.to_string();
+
+    tracing::info!("Quoting with enableFastPath.");
+    let quote = services
+        .submit_quote(&OrderQuoteRequest {
+            from: trader.address(),
+            sell_token: *onchain.contracts().weth.address(),
+            buy_token: *token.address(),
+            side: OrderQuoteSide::Sell {
+                sell_amount: SellAmount::BeforeFee {
+                    value: NonZeroU256::try_from(amount).unwrap(),
+                },
+            },
+            app_data: OrderCreationAppData::Full {
+                full: app_data.clone(),
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let quote_id = quote.id.expect("fast-path quote should carry an id");
+
+    tracing::info!("Placing the fast-path order.");
+    let order = OrderCreation {
+        quote_id: Some(quote_id),
+        sell_token: *onchain.contracts().weth.address(),
+        sell_amount: amount,
+        buy_token: *token.address(),
+        buy_amount: quote.quote.buy_amount,
+        valid_to: model::time::now_in_epoch_seconds() + 3600,
+        kind: OrderKind::Sell,
+        app_data: OrderCreationAppData::Full { full: app_data },
+        ..Default::default()
+    }
+    .sign(
+        EcdsaSigningScheme::Eip712,
+        &onchain.contracts().domain_separator,
+        &trader.signer,
+    );
+    let uid = services.create_order(&order).await.unwrap();
+
+    tracing::info!("Waiting for the fast-path competition.");
+    wait_for_condition(TIMEOUT, || async {
+        services
+            .get_latest_solver_competition()
+            .await
+            .is_ok_and(|competition| {
+                competition
+                    .solutions
+                    .iter()
+                    .any(|solution| solution.orders.iter().any(|order| order.id == uid))
+            })
+    })
+    .await
+    .unwrap();
+    let fast_path_auction = services
+        .get_latest_solver_competition()
+        .await
+        .unwrap()
+        .auction_id;
+
+    tracing::info!("Waiting for the fast-path settlement.");
+    wait_for_condition(TIMEOUT, || async {
+        onchain.mint_block().await;
+        services
+            .get_order(&uid)
+            .await
+            .is_ok_and(|order| order.metadata.status == OrderStatus::Fulfilled)
+    })
+    .await
+    .unwrap();
+
+    // The settlement executed the JIT order as well, which the solution of the
+    // fast-path auction does not list.
+    let trade = services.get_trades(&uid).await.unwrap().pop().unwrap();
+    let tx_hash = trade.tx_hash.expect("settled trade has a transaction");
+    let jit_trade = services
+        .get_trades(&jit_order_uid)
+        .await
+        .unwrap()
+        .pop()
+        .expect("JIT order was settled");
+    assert_eq!(jit_trade.tx_hash, Some(tx_hash));
+
+    let competition = settled_competition(&services, tx_hash).await;
+    assert_eq!(competition.auction_id, fast_path_auction);
+    assert!(competition.fast_path, "expected a fast-path auction");
 }
