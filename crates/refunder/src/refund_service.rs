@@ -6,7 +6,10 @@ use {
         submitter::Submitter,
         traits::{ChainRead, ChainWrite, DbRead, RefundSimulation, RefundStatus},
     },
-    alloy::primitives::{Address, B256},
+    alloy::{
+        eips::eip1559::Eip1559Estimation,
+        primitives::{Address, B256},
+    },
     anyhow::Result,
     contracts::CoWSwapEthFlow::EthFlowOrder,
     database::{OrderUid, ethflow_orders::EthOrderPlacement},
@@ -188,13 +191,15 @@ where
     ) -> Result<()> {
         for (contract, uids) in uids_by_contract {
             for uid in uids {
-                let Some((order, gas_limit)) = self.prepare_refund(contract, &uid).await else {
+                let gas_price = self.submitter.gas_price().await?;
+                let Some((order, gas_limit)) = self.prepare_refund(contract, &uid, gas_price).await
+                else {
                     continue;
                 };
                 tracing::debug!(uid = const_hex::encode_prefixed(uid.0), "refunding order");
                 // submit serially to avoid txs with conflicting nonces
                 self.submitter
-                    .submit_refund(&uid, order, contract, gas_limit)
+                    .submit_refund(&uid, order, contract, gas_limit, gas_price)
                     .await?;
             }
         }
@@ -207,6 +212,7 @@ where
         &self,
         contract: CoWSwapEthFlowAddress,
         uid: &OrderUid,
+        gas_price: Eip1559Estimation,
     ) -> Option<(EthFlowOrder::Data, u64)> {
         let order = self
             .database
@@ -215,7 +221,11 @@ where
             .inspect_err(|err| tracing::error!(?err, "failed to get data from db"))
             .ok()?;
         let uid_hex = const_hex::encode_prefixed(uid.0);
-        match self.chain.simulate_refund(contract, &order).await {
+        match self
+            .chain
+            .simulate_refund(contract, &order, gas_price)
+            .await
+        {
             Ok(RefundSimulation::Succeeds { gas_limit }) => Some((order, gas_limit)),
             Ok(RefundSimulation::Reverts(reason)) => {
                 tracing::warn!(uid = uid_hex, reason, "skipping order whose refund reverts");
@@ -289,6 +299,7 @@ mod tests {
         anyhow::anyhow,
         contracts::CoWSwapEthFlow::EthFlowOrder,
         database::{byte_array::ByteArray, ethflow_orders::EthOrderPlacement},
+        gas_price_estimation::GasPriceEstimating,
         rand::random,
         rstest::rstest,
         std::{
@@ -383,6 +394,19 @@ mod tests {
         db
     }
 
+    /// Gas price quoted by [`quoting_submitter`].
+    const GAS_PRICE: Eip1559Estimation = Eip1559Estimation {
+        max_fee_per_gas: 2_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+    };
+
+    /// A submitter mock quoting [`GAS_PRICE`] for every refund.
+    fn quoting_submitter() -> MockChainWrite {
+        let mut submitter = MockChainWrite::new();
+        submitter.expect_gas_price().returning(|| Ok(GAS_PRICE));
+        submitter
+    }
+
     /// A refund as handed to the submitter.
     #[derive(Debug, PartialEq)]
     struct SubmittedRefund {
@@ -390,16 +414,20 @@ mod tests {
         order: EthFlowOrder::Data,
         contract: Address,
         gas_limit: u64,
+        gas_price: Eip1559Estimation,
     }
 
-    /// The refund of `uid` with the order data of [`db_with_tagged_order_data`]
-    /// and the gas limit of [`MockChainReadExt::refund_simulation_succeeds`].
+    /// The refund of `uid` with the order data of
+    /// [`db_with_tagged_order_data`], the gas limit of
+    /// [`MockChainReadExt::refund_simulation_succeeds`] and the gas price of
+    /// [`quoting_submitter`].
     fn refund_of(uid: OrderUid, contract: Address) -> SubmittedRefund {
         SubmittedRefund {
             uid,
             order: order_data_tagged_with_uid(&uid),
             contract,
             gas_limit: SIMULATED_GAS_LIMIT,
+            gas_price: GAS_PRICE,
         }
     }
 
@@ -408,17 +436,18 @@ mod tests {
     fn record_refunds(submitter: &mut MockChainWrite) -> Arc<Mutex<Vec<SubmittedRefund>>> {
         let refunds = Arc::new(Mutex::new(Vec::new()));
         let recorded = refunds.clone();
-        submitter
-            .expect_submit_refund()
-            .returning(move |uid, order, contract, gas_limit| {
+        submitter.expect_submit_refund().returning(
+            move |uid, order, contract, gas_limit, gas_price| {
                 recorded.lock().unwrap().push(SubmittedRefund {
                     uid: *uid,
                     order,
                     contract,
                     gas_limit,
+                    gas_price,
                 });
                 Ok(())
-            });
+            },
+        );
         refunds
     }
 
@@ -432,7 +461,7 @@ mod tests {
         // The refund of order 2 reverts and the simulation of order 4 fails
         mock_chain
             .expect_simulate_refund()
-            .returning(|_, order| match order.validTo {
+            .returning(|_, order, _| match order.validTo {
                 2 => Ok(RefundSimulation::Reverts("EthTransferFailed".into())),
                 4 => Err(anyhow!("RPC timeout")),
                 _ => Ok(RefundSimulation::Succeeds {
@@ -440,7 +469,7 @@ mod tests {
                 }),
             });
 
-        let mut mock_submitter = MockChainWrite::new();
+        let mut mock_submitter = quoting_submitter();
         let refunds = record_refunds(&mut mock_submitter);
 
         let mut service = RefundService::new(
@@ -466,20 +495,37 @@ mod tests {
     }
 
     /// Every order is refunded in its own transaction, which gets the order's
-    /// gas limit and is checked against the contract it belongs to.
+    /// gas limit and is simulated against the contract it belongs to with the
+    /// gas price it is sent with.
     #[tokio::test]
     async fn test_send_out_refunding_tx_refunds_each_order_separately() {
+        let gas_price_of = |gwei: u32| {
+            let wei = u128::from(gwei) * 1_000_000_000;
+            Eip1559Estimation {
+                max_fee_per_gas: wei,
+                max_priority_fee_per_gas: wei,
+            }
+        };
+
         let mut mock_chain = MockChainRead::new();
         mock_chain
             .expect_simulate_refund()
-            .returning(|contract, order| {
+            .returning(move |contract, order, gas_price| {
                 assert_eq!(contract, KNOWN_ETHFLOW);
+                // The n-th order is the n-th one to be quoted a gas price
+                assert_eq!(gas_price, gas_price_of(order.validTo));
                 Ok(RefundSimulation::Succeeds {
                     gas_limit: u64::from(order.validTo) * 1000,
                 })
             });
 
+        // Quotes 1 gwei for the first refund, 2 gwei for the second, ...
         let mut mock_submitter = MockChainWrite::new();
+        let mut quotes = 0;
+        mock_submitter.expect_gas_price().returning(move || {
+            quotes += 1;
+            Ok(gas_price_of(quotes))
+        });
         let refunds = record_refunds(&mut mock_submitter);
 
         let mut service = RefundService::new(
@@ -498,13 +544,11 @@ mod tests {
             .await
             .unwrap();
 
-        let expected =
-            uids.iter()
-                .zip([1000, 2000, 3000])
-                .map(|(uid, gas_limit)| SubmittedRefund {
-                    gas_limit,
-                    ..refund_of(*uid, KNOWN_ETHFLOW)
-                });
+        let expected = uids.iter().zip(1..).map(|(uid, n)| SubmittedRefund {
+            gas_limit: u64::from(n) * 1000,
+            gas_price: gas_price_of(n),
+            ..refund_of(*uid, KNOWN_ETHFLOW)
+        });
         assert_eq!(*refunds.lock().unwrap(), Vec::from_iter(expected));
     }
 
@@ -520,14 +564,16 @@ mod tests {
         mock_db.with_default_ethflow_order_data();
 
         let mut mock_chain = MockChainRead::new();
-        mock_chain.expect_simulate_refund().returning(move |_, _| {
-            if refunds_revert {
-                return Ok(RefundSimulation::Reverts("EthTransferFailed".into()));
-            }
-            Err(anyhow!("RPC timeout"))
-        });
+        mock_chain
+            .expect_simulate_refund()
+            .returning(move |_, _, _| {
+                if refunds_revert {
+                    return Ok(RefundSimulation::Reverts("EthTransferFailed".into()));
+                }
+                Err(anyhow!("RPC timeout"))
+            });
 
-        let mut mock_submitter = MockChainWrite::new();
+        let mut mock_submitter = quoting_submitter();
         mock_submitter.expect_submit_refund().never();
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
@@ -634,7 +680,7 @@ mod tests {
         let mut mock_chain = MockChainRead::new();
         mock_chain.refund_simulation_succeeds();
 
-        let mut mock_submitter = MockChainWrite::new();
+        let mut mock_submitter = quoting_submitter();
         let refunds = record_refunds(&mut mock_submitter);
 
         let mut service = RefundService::new(
@@ -690,7 +736,7 @@ mod tests {
         let mut mock_chain = MockChainRead::new();
         mock_chain.refund_simulation_succeeds();
 
-        let mut mock_submitter = MockChainWrite::new();
+        let mut mock_submitter = quoting_submitter();
         let refunds = record_refunds(&mut mock_submitter);
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
@@ -723,7 +769,7 @@ mod tests {
 
         let mock_chain = MockChainRead::new();
 
-        let mut mock_submitter = MockChainWrite::new();
+        let mut mock_submitter = quoting_submitter();
         mock_submitter.expect_submit_refund().never();
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
@@ -756,7 +802,7 @@ mod tests {
         let mut mock_chain = MockChainRead::new();
         mock_chain.refund_simulation_succeeds();
 
-        let mut mock_submitter = MockChainWrite::new();
+        let mut mock_submitter = quoting_submitter();
 
         // Fail on first submission to verify error propagation stops processing
         // Due to HashMap's non-deterministic iteration order, we cannot predict
@@ -765,7 +811,7 @@ mod tests {
         mock_submitter
             .expect_submit_refund()
             .times(1)
-            .returning(|_, _, _, _| Err(anyhow!("Submission failed")));
+            .returning(|_, _, _, _, _| Err(anyhow!("Submission failed")));
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
 
@@ -794,7 +840,7 @@ mod tests {
             .with_order_status(RefundStatus::NotYetRefunded(EOA_OWNER))
             .refund_simulation_succeeds();
 
-        let mut mock_submitter = MockChainWrite::new();
+        let mut mock_submitter = quoting_submitter();
         let refunds = record_refunds(&mut mock_submitter);
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
@@ -859,7 +905,7 @@ mod tests {
             .withf(|_, order_hash| order_hash.0[31] == 2)
             .returning(|_, _| Ok(RefundStatus::Refunded));
 
-        let mut mock_submitter = MockChainWrite::new();
+        let mut mock_submitter = quoting_submitter();
         let refunds = record_refunds(&mut mock_submitter);
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
@@ -1013,8 +1059,14 @@ mod tests {
             ethrpc::Config::default(),
             None,
         );
-        // Anyone may refund an expired order, so any sender works
-        let chain = AlloyChain::new(provider, vec![ETHFLOW], Address::repeat_byte(0x01));
+        // Anyone may refund an expired order, but the simulation pays for gas,
+        // so it's sent from our (funded) Sepolia refunder
+        const REFUNDER: Address = address!("b40322d9e6a19a031e4c8102cf5ad356530418ab");
+        let chain = AlloyChain::new(provider.clone(), vec![ETHFLOW], REFUNDER);
+        let gas_price = NodeGasPriceEstimator::new(provider)
+            .estimate()
+            .await
+            .unwrap();
 
         let order = EthFlowOrder::Data {
             buyToken: address!("be72e441bf55620febc26715db68d3494213d8cb"),
@@ -1028,7 +1080,10 @@ mod tests {
             quoteId: 0,
         };
 
-        let simulation = chain.simulate_refund(ETHFLOW, &order).await.unwrap();
+        let simulation = chain
+            .simulate_refund(ETHFLOW, &order, gas_price)
+            .await
+            .unwrap();
         assert!(
             matches!(&simulation, RefundSimulation::Reverts(reason) if reason.contains("EthTransferFailed")),
             "{simulation:?}"

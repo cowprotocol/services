@@ -2,7 +2,7 @@
 
 use {
     crate::traits::{ChainRead, RefundSimulation, RefundStatus},
-    alloy::primitives::Address,
+    alloy::{eips::eip1559::Eip1559Estimation, primitives::Address},
     anyhow::{Result, anyhow},
     contracts::CoWSwapEthFlow::{self, CoWSwapEthFlow::CoWSwapEthFlowErrors, EthFlowOrder},
     ethrpc::{AlloyProvider, block_stream::timestamp_of_current_block_in_seconds},
@@ -80,12 +80,15 @@ impl ChainRead for AlloyChain {
         &self,
         ethflow_address: Address,
         order: &EthFlowOrder::Data,
+        gas_price: Eip1559Estimation,
     ) -> Result<RefundSimulation> {
         let result = self
             .contract(ethflow_address)?
             .invalidateOrder(order.clone())
             .from(self.refunder)
             .gas(REFUND_SIMULATION_GAS_LIMIT)
+            .max_fee_per_gas(gas_price.max_fee_per_gas)
+            .max_priority_fee_per_gas(gas_price.max_priority_fee_per_gas)
             .estimate_gas()
             .await;
         let err = match result {

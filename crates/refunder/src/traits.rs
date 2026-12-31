@@ -3,7 +3,10 @@
 #![allow(async_fn_in_trait)]
 
 use {
-    alloy::primitives::{Address, B256},
+    alloy::{
+        eips::eip1559::Eip1559Estimation,
+        primitives::{Address, B256},
+    },
     anyhow::Result,
     contracts::CoWSwapEthFlow::{self, EthFlowOrder},
     database::{OrderUid, ethflow_orders::EthOrderPlacement},
@@ -76,7 +79,7 @@ pub trait ChainRead: Send + Sync {
     ) -> Result<RefundStatus>;
 
     /// Simulates refunding `order` in its own transaction, sent from the
-    /// refunder's account, against the latest block.
+    /// refunder's account with `gas_price`, against the latest block.
     ///
     /// The refund reverts e.g. if the owner rejects the ETH or if `order`
     /// doesn't match an open order. Errors only if the simulation itself
@@ -85,12 +88,16 @@ pub trait ChainRead: Send + Sync {
         &self,
         ethflow_address: Address,
         order: &EthFlowOrder::Data,
+        gas_price: Eip1559Estimation,
     ) -> Result<RefundSimulation>;
 }
 
 /// Blockchain write operations.
 #[cfg_attr(test, mockall::automock)]
 pub trait ChainWrite: Send + Sync {
+    /// Returns the gas price to send the next refund transaction with.
+    async fn gas_price(&self) -> Result<Eip1559Estimation>;
+
     /// Submits a transaction refunding only `order`.
     async fn submit_refund(
         &mut self,
@@ -98,6 +105,7 @@ pub trait ChainWrite: Send + Sync {
         order: EthFlowOrder::Data,
         ethflow_contract: Address,
         gas_limit: u64,
+        gas_price: Eip1559Estimation,
     ) -> Result<()>;
 }
 
@@ -136,7 +144,7 @@ pub mod test {
         }
 
         fn refund_simulation_succeeds(&mut self) -> &mut Self {
-            self.expect_simulate_refund().returning(|_, _| {
+            self.expect_simulate_refund().returning(|_, _, _| {
                 Ok(RefundSimulation::Succeeds {
                     gas_limit: SIMULATED_GAS_LIMIT,
                 })

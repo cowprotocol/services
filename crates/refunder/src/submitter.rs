@@ -39,24 +39,29 @@ pub struct Submitter {
 }
 
 impl ChainWrite for Submitter {
+    async fn gas_price(&self) -> Result<Eip1559Estimation> {
+        let gas_price_estimation = self.gas_estimator.estimate().await?;
+        let nonce = self.get_submission_nonce().await?;
+        calculate_submission_gas_price(
+            self.gas_parameters_of_last_tx,
+            gas_price_estimation,
+            nonce,
+            self.nonce_of_last_submission,
+            self.max_gas_price,
+            self.start_priority_fee_tip,
+        )
+    }
+
     async fn submit_refund(
         &mut self,
         uid: &OrderUid,
         order: EthFlowOrder::Data,
         ethflow_contract: Address,
         gas_limit: u64,
+        gas_price: Eip1559Estimation,
     ) -> Result<()> {
         {
-            let gas_price_estimation = self.gas_estimator.estimate().await?;
             let nonce = self.get_submission_nonce().await?;
-            let gas_price = calculate_submission_gas_price(
-                self.gas_parameters_of_last_tx,
-                gas_price_estimation,
-                nonce,
-                self.nonce_of_last_submission,
-                self.max_gas_price,
-                self.start_priority_fee_tip,
-            )?;
 
             self.gas_parameters_of_last_tx = Some(gas_price);
             self.nonce_of_last_submission = Some(nonce);
