@@ -24,7 +24,7 @@ use {
     fee_engine::NativePrices,
     futures::FutureExt,
     model::{
-        order::{Order, OrderUid},
+        order::{Order, OrderKind, OrderUid},
         signature::Signature,
         time::now_in_epoch_seconds,
     },
@@ -197,6 +197,8 @@ impl SolvableOrdersCache {
             self.timed("balance_filter_exemptions", || {
                 orders
                     .iter()
+                    // ERC-1271 orders already skip the balance check.
+                    .filter(|order| !matches!(order.signature, Signature::Eip1271(_)))
                     .filter(|order| {
                         self.wrapper_cache.has_wrappers(
                             &order.data.app_data,
@@ -245,7 +247,7 @@ impl SolvableOrdersCache {
                 invalid_order_uids
                     .extend(removed.into_iter().map(|uid| (uid, InsufficientBalance)));
 
-                let (orders, removed) = filter_dust_orders(orders, &balances);
+                let (orders, removed) = filter_dust_orders(orders, &balances, &self.wrapper_cache);
                 self.track_filtered_orders(DustOrder, &removed);
                 filtered_order_events.extend(removed.into_iter().map(|uid| (uid, DustOrder)));
 
@@ -697,6 +699,7 @@ fn orders_with_balance<'a>(
 fn filter_dust_orders<'a>(
     mut orders: Vec<&'a Order>,
     balances: &Balances,
+    funding: &app_data::WrapperCache,
 ) -> (Vec<&'a Order>, Vec<OrderUid>) {
     let mut removed = vec![];
     let keep = |order: &Order| {
@@ -710,9 +713,19 @@ fn filter_dust_orders<'a>(
             return false;
         };
 
-        let Ok(remaining) =
+        let flashloan_buy = order.data.kind == OrderKind::Buy
+            && matches!(order.signature, Signature::Eip1271(_))
+            && funding.has_flashloan(
+                &order.data.app_data,
+                order.metadata.full_app_data.as_deref(),
+            );
+        let remaining = if flashloan_buy {
+            // The contract can get the sell tokens during settlement.
+            remaining_amounts::Remaining::from_order(&order.into())
+        } else {
             remaining_amounts::Remaining::from_order_with_balance(&order.into(), balance)
-        else {
+        };
+        let Ok(remaining) = remaining else {
             return false;
         };
 
@@ -1336,6 +1349,88 @@ mod tests {
             let found = alive_orders.iter().any(|o| o.data == orders[*index].data);
             assert!(found, "{}", index);
         }
+    }
+
+    fn partial_flashloan_buy() -> Order {
+        let owner = Address::repeat_byte(2);
+        let token = Address::repeat_byte(3);
+        let document = serde_json::json!({
+            "metadata": {
+                "flashloan": {
+                    "liquidityProvider": Address::repeat_byte(1),
+                    "protocolAdapter": owner,
+                    "receiver": owner,
+                    "token": token,
+                    "amount": "60000000"
+                }
+            }
+        })
+        .to_string();
+        let mut order = OrderBuilder::default()
+            .with_kind(OrderKind::Buy)
+            .with_partially_fillable(true)
+            .with_eip1271(owner, vec![])
+            .with_receiver(Receiver::new(owner))
+            .with_sell_token(Address::repeat_byte(4))
+            .with_buy_token(token)
+            .with_buy_amount(U256::from(60_030_000))
+            .with_sell_amount(U256::from(30_000_000_000_000_000u64))
+            .with_app_data(app_data::hash_full_app_data(document.as_bytes()))
+            .build();
+        order.metadata.full_app_data = Some(document);
+        order
+    }
+
+    #[test]
+    fn dust_filter_keeps_unfilled_flashloan_buys() {
+        let funding = app_data::WrapperCache::new(10);
+        let mut order = partial_flashloan_buy();
+        let balances = Balances::from([(Query::from_order(&order), U256::ZERO)]);
+        for bought in [0u64, 5_000_000] {
+            order.metadata.executed_buy_amount = bought.into();
+            let (orders, _) =
+                orders_with_balance(vec![&order], &balances, Address::ZERO, &HashSet::new());
+            let (kept, _) = filter_dust_orders(orders, &balances, &funding);
+            assert_eq!(kept, [&order]);
+        }
+
+        order.metadata.executed_buy_amount = 60_030_000u64.into();
+        let (_, removed) = filter_dust_orders(vec![&order], &balances, &funding);
+        assert_eq!(removed, [order.metadata.uid]);
+
+        // 5 USDC remains, but the sell amount rounds to zero.
+        order.metadata.executed_buy_amount = 55_030_000u64.into();
+        order.data.sell_amount = U256::from(3);
+        let (_, removed) = filter_dust_orders(vec![&order], &balances, &funding);
+        assert_eq!(removed, [order.metadata.uid]);
+    }
+
+    #[test]
+    fn dust_filter_ignores_balance_only_for_eip1271_flashloan_buys() {
+        let funding = app_data::WrapperCache::new(10);
+        let order = partial_flashloan_buy();
+        let mut ordinary = order.clone();
+        ordinary.metadata.full_app_data = None;
+        ordinary.data.app_data = Default::default();
+        let mut sell = order.clone();
+        sell.data.kind = OrderKind::Sell;
+        let mut presigned = order.clone();
+        presigned.signature = Signature::PreSign;
+
+        for balance in [U256::ZERO, U256::ONE] {
+            let balances = Balances::from([(Query::from_order(&order), balance)]);
+            let (kept, _) = filter_dust_orders(
+                vec![&order, &ordinary, &sell, &presigned],
+                &balances,
+                &funding,
+            );
+            assert_eq!(kept, [&order]);
+        }
+        let balances = Balances::from([(Query::from_order(&ordinary), ordinary.data.sell_amount)]);
+        let (kept, _) = filter_dust_orders(vec![&ordinary], &balances, &funding);
+        assert_eq!(kept, [&ordinary]);
+        let (_, removed) = filter_dust_orders(vec![&order], &Balances::new(), &funding);
+        assert_eq!(removed, [order.metadata.uid]);
     }
 
     #[test]
