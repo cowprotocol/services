@@ -1,4 +1,4 @@
-//! Refund eligibility checks and batch submission.
+//! Refund eligibility checks and submission.
 
 use {
     crate::{
@@ -10,12 +10,10 @@ use {
     anyhow::Result,
     contracts::CoWSwapEthFlow::EthFlowOrder,
     database::{OrderUid, ethflow_orders::EthOrderPlacement},
-    futures::{StreamExt, stream},
     gas_price_estimation::eth_node::NodeGasPriceEstimator,
     std::collections::HashMap,
 };
 
-const MAX_NUMBER_OF_UIDS_PER_REFUND_TX: usize = 30;
 const BASIS_POINT_DENOMINATOR: f64 = 10_000.0;
 
 type CoWSwapEthFlowAddress = Address;
@@ -155,7 +153,7 @@ where
         }
     }
 
-    /// Fetches refundable orders from DB, validates on-chain, and submits batch
+    /// Fetches refundable orders from DB, validates on-chain, and submits
     /// refunds. Individual failures are logged and skipped.
     pub async fn try_to_refund_all_eligible_orders(&mut self) -> Result<()> {
         let refundable_order_uids = self.get_refundable_ethflow_orders_from_db().await?;
@@ -181,72 +179,53 @@ where
             .await
     }
 
+    /// Refunds every order in its own transaction instead of batches since
+    /// batches are rare and a bad actor can craft orders that such that they
+    /// would revert the whole batch.
     async fn send_out_refunding_tx(
         &mut self,
         uids_by_contract: HashMap<CoWSwapEthFlowAddress, Vec<OrderUid>>,
     ) -> Result<()> {
-        if uids_by_contract.is_empty() {
-            return Ok(());
-        }
-
-        // For each ethflow contract, issue a separate tx to refund
-        for (contract, uids) in uids_by_contract.into_iter() {
-            let (uids, encoded_ethflow_orders) = self.select_batch(contract, &uids).await;
-            if uids.is_empty() {
-                continue;
+        for (contract, uids) in uids_by_contract {
+            for uid in uids {
+                let Some((order, gas_limit)) = self.prepare_refund(contract, &uid).await else {
+                    continue;
+                };
+                tracing::debug!(uid = const_hex::encode_prefixed(uid.0), "refunding order");
+                // submit serially to avoid txs with conflicting nonces
+                self.submitter
+                    .submit_refund(&uid, order, contract, gas_limit)
+                    .await?;
             }
-
-            tracing::debug!("Trying to refund the following uids: {:?}", uids);
-
-            self.submitter
-                .submit_batch(&uids, encoded_ethflow_orders, contract)
-                .await?;
         }
-
         Ok(())
     }
 
-    /// Picks up to `MAX_NUMBER_OF_UIDS_PER_REFUND_TX` orders (to fit into the
-    /// gas limit) whose refund succeeds when simulated on its own.
-    ///
-    /// A single reverting refund reverts the whole batch, so orders failing the
-    /// simulation are left out. They don't count towards the limit, so they
-    /// can't crowd out refundable orders.
-    async fn select_batch(
+    /// Returns the order data and the gas limit for refunding `uid`, or `None`
+    /// if the refund can't be sent.
+    async fn prepare_refund(
         &self,
         contract: CoWSwapEthFlowAddress,
-        uids: &[OrderUid],
-    ) -> (Vec<OrderUid>, Vec<EthFlowOrder::Data>) {
-        let (database, chain) = (&self.database, &self.chain);
-        stream::iter(uids)
-            .map(|uid| async move {
-                let order = database
-                    .get_ethflow_order_data(uid)
-                    .await
-                    .inspect_err(|err| tracing::error!(?err, "failed to get data from db"))
-                    .ok()?;
-                let uid_hex = const_hex::encode_prefixed(uid.0);
-                match chain.simulate_refund(contract, &order).await {
-                    Ok(RefundSimulation::Succeeds) => Some((*uid, order)),
-                    Ok(RefundSimulation::Reverts(reason)) => {
-                        tracing::warn!(
-                            uid = uid_hex,
-                            reason,
-                            "skipping order whose refund reverts"
-                        );
-                        None
-                    }
-                    Err(err) => {
-                        tracing::error!(uid = uid_hex, ?err, "failed to simulate refund");
-                        None
-                    }
-                }
-            })
-            .buffer_unordered(10)
-            .filter_map(futures::future::ready)
-            .take(MAX_NUMBER_OF_UIDS_PER_REFUND_TX)
-            .unzip()
+        uid: &OrderUid,
+    ) -> Option<(EthFlowOrder::Data, u64)> {
+        let order = self
+            .database
+            .get_ethflow_order_data(uid)
             .await
+            .inspect_err(|err| tracing::error!(?err, "failed to get data from db"))
+            .ok()?;
+        let uid_hex = const_hex::encode_prefixed(uid.0);
+        match self.chain.simulate_refund(contract, &order).await {
+            Ok(RefundSimulation::Succeeds { gas_limit }) => Some((order, gas_limit)),
+            Ok(RefundSimulation::Reverts(reason)) => {
+                tracing::warn!(uid = uid_hex, reason, "skipping order whose refund reverts");
+                None
+            }
+            Err(err) => {
+                tracing::error!(uid = uid_hex, ?err, "failed to simulate refund");
+                None
+            }
+        }
     }
 }
 
@@ -304,7 +283,7 @@ mod tests {
             MockChainRead,
             MockChainWrite,
             MockDbRead,
-            test::{MockChainReadExt, MockDbReadExt},
+            test::{MockChainReadExt, MockDbReadExt, SIMULATED_GAS_LIMIT},
         },
         alloy::primitives::{Address, U256, address, b256},
         anyhow::anyhow,
@@ -312,7 +291,10 @@ mod tests {
         database::{byte_array::ByteArray, ethflow_orders::EthOrderPlacement},
         rand::random,
         rstest::rstest,
-        std::collections::{HashMap, HashSet},
+        std::{
+            collections::{HashMap, HashSet},
+            sync::{Arc, Mutex},
+        },
     };
 
     /// Test addresses with semantic meaning for filtering logic.
@@ -393,107 +375,137 @@ mod tests {
         }
     }
 
-    /// Asserts that every UID is submitted together with its own order data,
-    /// as tagged by [`order_data_tagged_with_uid`].
-    #[track_caller]
-    fn assert_uids_match_orders(uids: &[OrderUid], orders: &[EthFlowOrder::Data]) {
-        let uid_tags: Vec<u32> = uids.iter().map(|uid| uid.0[31].into()).collect();
-        let order_tags: Vec<u32> = orders.iter().map(|order| order.validTo).collect();
-        assert_eq!(uid_tags, order_tags, "UIDs and order data don't line up");
+    /// A DB mock returning [`order_data_tagged_with_uid`] for every order.
+    fn db_with_tagged_order_data() -> MockDbRead {
+        let mut db = MockDbRead::new();
+        db.expect_get_ethflow_order_data()
+            .returning(|uid| Ok(order_data_tagged_with_uid(uid)));
+        db
     }
 
-    /// The UID suffixes in ascending order, since batches come out in no
-    /// particular order.
-    fn sorted_suffixes(uids: &[OrderUid]) -> Vec<u8> {
-        let mut suffixes: Vec<_> = uids.iter().map(|uid| uid.0[31]).collect();
-        suffixes.sort();
-        suffixes
+    /// A refund as handed to the submitter.
+    #[derive(Debug, PartialEq)]
+    struct SubmittedRefund {
+        uid: OrderUid,
+        order: EthFlowOrder::Data,
+        contract: Address,
+        gas_limit: u64,
+    }
+
+    /// The refund of `uid` with the order data of [`db_with_tagged_order_data`]
+    /// and the gas limit of [`MockChainReadExt::refund_simulation_succeeds`].
+    fn refund_of(uid: OrderUid, contract: Address) -> SubmittedRefund {
+        SubmittedRefund {
+            uid,
+            order: order_data_tagged_with_uid(&uid),
+            contract,
+            gas_limit: SIMULATED_GAS_LIMIT,
+        }
+    }
+
+    /// Makes `submitter` accept every refund and returns the refunds it
+    /// receives, in the order they are submitted.
+    fn record_refunds(submitter: &mut MockChainWrite) -> Arc<Mutex<Vec<SubmittedRefund>>> {
+        let refunds = Arc::new(Mutex::new(Vec::new()));
+        let recorded = refunds.clone();
+        submitter
+            .expect_submit_refund()
+            .returning(move |uid, order, contract, gas_limit| {
+                recorded.lock().unwrap().push(SubmittedRefund {
+                    uid: *uid,
+                    order,
+                    contract,
+                    gas_limit,
+                });
+                Ok(())
+            });
+        refunds
     }
 
     // Tests
 
-    /// Orders whose refund simulation fails are left out of the batch.
+    /// Orders whose refund simulation fails are skipped without holding up
+    /// the remaining orders.
     #[tokio::test]
     async fn test_send_out_refunding_tx_skips_failed_simulations() {
-        let mut mock_db = MockDbRead::new();
-        mock_db
-            .expect_get_ethflow_order_data()
-            .returning(|uid| Ok(order_data_tagged_with_uid(uid)));
-
         let mut mock_chain = MockChainRead::new();
         // The refund of order 2 reverts and the simulation of order 4 fails
         mock_chain
             .expect_simulate_refund()
-            .withf(|contract, _| *contract == KNOWN_ETHFLOW)
             .returning(|_, order| match order.validTo {
                 2 => Ok(RefundSimulation::Reverts("EthTransferFailed".into())),
                 4 => Err(anyhow!("RPC timeout")),
-                _ => Ok(RefundSimulation::Succeeds),
+                _ => Ok(RefundSimulation::Succeeds {
+                    gas_limit: SIMULATED_GAS_LIMIT,
+                }),
             });
 
         let mut mock_submitter = MockChainWrite::new();
-        mock_submitter
-            .expect_submit_batch()
-            .times(1)
-            .returning(|uids, orders, contract| {
-                assert_eq!(sorted_suffixes(uids), [1, 3]);
-                assert_uids_match_orders(uids, &orders);
-                assert_eq!(contract, KNOWN_ETHFLOW);
-                Ok(())
-            });
+        let refunds = record_refunds(&mut mock_submitter);
 
-        let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
+        let mut service = RefundService::new(
+            db_with_tagged_order_data(),
+            mock_chain,
+            mock_submitter,
+            3600,
+            100,
+        );
 
-        let uids = (1..=4)
+        let uids: Vec<_> = (1..=5)
             .map(|i| create_test_order_placement(i, KNOWN_ETHFLOW).uid)
             .collect();
         service
-            .send_out_refunding_tx(HashMap::from([(KNOWN_ETHFLOW, uids)]))
+            .send_out_refunding_tx(HashMap::from([(KNOWN_ETHFLOW, uids.clone())]))
             .await
             .unwrap();
+
+        assert_eq!(
+            *refunds.lock().unwrap(),
+            [0, 2, 4].map(|i| refund_of(uids[i], KNOWN_ETHFLOW))
+        );
     }
 
-    /// Orders failing the refund simulation don't take up slots in the batch,
-    /// so they can't crowd out refundable orders.
+    /// Every order is refunded in its own transaction, which gets the order's
+    /// gas limit and is checked against the contract it belongs to.
     #[tokio::test]
-    async fn test_send_out_refunding_tx_failed_simulations_do_not_count_towards_cap() {
-        const FAILING: u8 = 10;
-        // Exactly enough refundable orders to fill the batch
-        const INPUT_COUNT: u8 = FAILING + MAX_NUMBER_OF_UIDS_PER_REFUND_TX as u8;
-
-        let mut mock_db = MockDbRead::new();
-        mock_db
-            .expect_get_ethflow_order_data()
-            .returning(|uid| Ok(order_data_tagged_with_uid(uid)));
-
+    async fn test_send_out_refunding_tx_refunds_each_order_separately() {
         let mut mock_chain = MockChainRead::new();
-        mock_chain.expect_simulate_refund().returning(|_, order| {
-            if order.validTo < u32::from(FAILING) {
-                return Ok(RefundSimulation::Reverts("EthTransferFailed".into()));
-            }
-            Ok(RefundSimulation::Succeeds)
-        });
-
-        let mut mock_submitter = MockChainWrite::new();
-        mock_submitter
-            .expect_submit_batch()
-            .times(1)
-            .returning(|uids, orders, _| {
-                let refundable: Vec<_> = (FAILING..INPUT_COUNT).collect();
-                assert_eq!(sorted_suffixes(uids), refundable);
-                assert_uids_match_orders(uids, &orders);
-                Ok(())
+        mock_chain
+            .expect_simulate_refund()
+            .returning(|contract, order| {
+                assert_eq!(contract, KNOWN_ETHFLOW);
+                Ok(RefundSimulation::Succeeds {
+                    gas_limit: u64::from(order.validTo) * 1000,
+                })
             });
 
-        let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
+        let mut mock_submitter = MockChainWrite::new();
+        let refunds = record_refunds(&mut mock_submitter);
 
-        let uids = (0..INPUT_COUNT)
+        let mut service = RefundService::new(
+            db_with_tagged_order_data(),
+            mock_chain,
+            mock_submitter,
+            3600,
+            100,
+        );
+
+        let uids: Vec<_> = (1..=3)
             .map(|i| create_test_order_placement(i, KNOWN_ETHFLOW).uid)
             .collect();
         service
-            .send_out_refunding_tx(HashMap::from([(KNOWN_ETHFLOW, uids)]))
+            .send_out_refunding_tx(HashMap::from([(KNOWN_ETHFLOW, uids.clone())]))
             .await
             .unwrap();
+
+        let expected =
+            uids.iter()
+                .zip([1000, 2000, 3000])
+                .map(|(uid, gas_limit)| SubmittedRefund {
+                    gas_limit,
+                    ..refund_of(*uid, KNOWN_ETHFLOW)
+                });
+        assert_eq!(*refunds.lock().unwrap(), Vec::from_iter(expected));
     }
 
     /// No transaction is sent when no refund simulation succeeds.
@@ -516,7 +528,7 @@ mod tests {
         });
 
         let mut mock_submitter = MockChainWrite::new();
-        mock_submitter.expect_submit_batch().never();
+        mock_submitter.expect_submit_refund().never();
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
 
@@ -596,131 +608,42 @@ mod tests {
         );
     }
 
-    /// A single order is forwarded to the submitter with correct arguments.
-    #[tokio::test]
-    async fn test_send_out_refunding_tx_calls_submitter() {
-        let order = create_test_order_placement(1, KNOWN_ETHFLOW);
-        let uid = order.uid;
-
-        let mut mock_db = MockDbRead::new();
-        mock_db
-            .expect_get_ethflow_order_data()
-            .returning(|uid| Ok(order_data_tagged_with_uid(uid)));
-
-        let mut mock_chain = MockChainRead::new();
-        mock_chain.refund_simulation_succeeds();
-
-        let mut mock_submitter = MockChainWrite::new();
-        mock_submitter
-            .expect_submit_batch()
-            .times(1)
-            .returning(move |uids, orders, contract| {
-                assert_eq!(uids, [uid]);
-                assert_uids_match_orders(uids, &orders);
-                assert_eq!(contract, KNOWN_ETHFLOW);
-                Ok(())
-            });
-
-        let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
-
-        let mut uids_by_contract = HashMap::new();
-        uids_by_contract.insert(KNOWN_ETHFLOW, vec![uid]);
-
-        service
-            .send_out_refunding_tx(uids_by_contract)
-            .await
-            .unwrap();
-    }
-
     /// Empty order map does not trigger any submission.
     #[tokio::test]
     async fn test_send_out_refunding_tx_empty_map_skips_submission() {
-        // No expectations needed for DB or chain because empty input
-        // short-circuits before any DB and chain calls
-        let mock_db = MockDbRead::new();
-        let mock_chain = MockChainRead::new();
-
-        // Submitter has no expectations: test will fail if submit is called,
-        // verifying that empty input correctly skips submission
-        let mock_submitter = MockChainWrite::new();
-
-        let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
-
-        let result = service.send_out_refunding_tx(HashMap::new()).await;
-        assert!(result.is_ok());
-    }
-
-    /// Orders are capped at `MAX_NUMBER_OF_UIDS_PER_REFUND_TX` per contract.
-    #[rstest]
-    #[case::below_max_no_truncation(29, 29)]
-    #[case::at_max_no_truncation(
-        MAX_NUMBER_OF_UIDS_PER_REFUND_TX,
-        MAX_NUMBER_OF_UIDS_PER_REFUND_TX
-    )]
-    #[case::one_above_max_truncates(31, MAX_NUMBER_OF_UIDS_PER_REFUND_TX)]
-    #[case::above_max_truncates(35, MAX_NUMBER_OF_UIDS_PER_REFUND_TX)]
-    #[case::double_max_truncates(60, MAX_NUMBER_OF_UIDS_PER_REFUND_TX)]
-    #[tokio::test]
-    async fn test_send_out_refunding_tx_order_count_boundary(
-        #[case] input_count: usize,
-        #[case] expected_count: usize,
-    ) {
-        let mut mock_db = MockDbRead::new();
-        mock_db.with_default_ethflow_order_data();
-
-        let mut mock_chain = MockChainRead::new();
-        mock_chain.refund_simulation_succeeds();
-
         let mut mock_submitter = MockChainWrite::new();
-        mock_submitter
-            .expect_submit_batch()
-            .times(1)
-            .returning(move |uids, orders, _| {
-                assert_eq!(uids.len(), expected_count);
-                assert_eq!(orders.len(), expected_count);
-                Ok(())
-            });
+        mock_submitter.expect_submit_refund().never();
 
-        let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
+        let mut service = RefundService::new(
+            MockDbRead::new(),
+            MockChainRead::new(),
+            mock_submitter,
+            3600,
+            100,
+        );
 
-        let mut uids_by_contract = HashMap::new();
-        let uids = (0..input_count as u8)
-            .map(|i| create_test_order_placement(i, KNOWN_ETHFLOW).uid)
-            .collect();
-        uids_by_contract.insert(KNOWN_ETHFLOW, uids);
-
-        service
-            .send_out_refunding_tx(uids_by_contract)
-            .await
-            .unwrap();
+        service.send_out_refunding_tx(HashMap::new()).await.unwrap();
     }
 
-    /// Orders from multiple contracts trigger separate submissions.
+    /// Orders are refunded against the EthFlow contract they belong to.
     #[tokio::test]
     async fn test_send_out_refunding_tx_multiple_contracts() {
         let uid1 = create_test_order_placement(1, KNOWN_ETHFLOW).uid;
         let uid2 = create_test_order_placement(2, KNOWN_ETHFLOW_2).uid;
 
-        let mut mock_db = MockDbRead::new();
-        mock_db.with_default_ethflow_order_data();
-
         let mut mock_chain = MockChainRead::new();
         mock_chain.refund_simulation_succeeds();
 
-        // Each contract gets its own refund transaction with only its orders
         let mut mock_submitter = MockChainWrite::new();
-        for (contract, uid) in [(KNOWN_ETHFLOW, uid1), (KNOWN_ETHFLOW_2, uid2)] {
-            mock_submitter
-                .expect_submit_batch()
-                .times(1)
-                .withf(move |_, _, submitted_to| *submitted_to == contract)
-                .returning(move |uids, _, _| {
-                    assert_eq!(uids, [uid]);
-                    Ok(())
-                });
-        }
+        let refunds = record_refunds(&mut mock_submitter);
 
-        let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
+        let mut service = RefundService::new(
+            db_with_tagged_order_data(),
+            mock_chain,
+            mock_submitter,
+            3600,
+            100,
+        );
 
         let mut uids_by_contract = HashMap::new();
         uids_by_contract.insert(KNOWN_ETHFLOW, vec![uid1]);
@@ -730,6 +653,17 @@ mod tests {
             .send_out_refunding_tx(uids_by_contract)
             .await
             .unwrap();
+
+        // Contracts are processed in no particular order
+        let mut refunds = refunds.lock().unwrap();
+        refunds.sort_by_key(|refund| refund.uid.0[31]);
+        assert_eq!(
+            *refunds,
+            [
+                refund_of(uid1, KNOWN_ETHFLOW),
+                refund_of(uid2, KNOWN_ETHFLOW_2)
+            ]
+        );
     }
 
     /// DB errors for individual orders are skipped; other orders proceed.
@@ -757,16 +691,7 @@ mod tests {
         mock_chain.refund_simulation_succeeds();
 
         let mut mock_submitter = MockChainWrite::new();
-
-        // Only the order whose data could be read is submitted
-        mock_submitter
-            .expect_submit_batch()
-            .times(1)
-            .returning(move |uids, orders, _| {
-                assert_eq!(uids, [uid2]);
-                assert_uids_match_orders(uids, &orders);
-                Ok(())
-            });
+        let refunds = record_refunds(&mut mock_submitter);
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
 
@@ -777,6 +702,9 @@ mod tests {
             .send_out_refunding_tx(uids_by_contract)
             .await
             .unwrap();
+
+        // Only the order whose data could be read is submitted
+        assert_eq!(*refunds.lock().unwrap(), [refund_of(uid2, KNOWN_ETHFLOW)]);
     }
 
     /// No transaction is sent when every DB lookup fails.
@@ -796,7 +724,7 @@ mod tests {
         let mock_chain = MockChainRead::new();
 
         let mut mock_submitter = MockChainWrite::new();
-        mock_submitter.expect_submit_batch().never();
+        mock_submitter.expect_submit_refund().never();
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
 
@@ -809,8 +737,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Submitter error on first contract short-circuits; remaining contracts
-    /// are not attempted.
+    /// Submitter error on the first order short-circuits; remaining orders are
+    /// not attempted.
     ///
     /// NOTE: HashMap iteration order is non-deterministic, so we cannot predict
     /// which contract will be processed first. This test verifies that:
@@ -835,9 +763,9 @@ mod tests {
         // which contract will be attempted first, but we know only one will be
         // tried
         mock_submitter
-            .expect_submit_batch()
+            .expect_submit_refund()
             .times(1)
-            .returning(|_, _, _| Err(anyhow!("Submission failed")));
+            .returning(|_, _, _, _| Err(anyhow!("Submission failed")));
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
 
@@ -854,12 +782,10 @@ mod tests {
     /// An eligible order is fetched, validated, and submitted for refund.
     #[tokio::test]
     async fn test_try_to_refund_happy_path() {
-        let mut mock_db = MockDbRead::new();
+        let mut mock_db = db_with_tagged_order_data();
         let order = create_test_order_placement(1, KNOWN_ETHFLOW);
         let uid = order.uid;
         mock_db.with_refundable_orders(vec![order]);
-
-        mock_db.with_default_ethflow_order_data();
 
         let mut mock_chain = MockChainRead::new();
         mock_chain
@@ -869,18 +795,13 @@ mod tests {
             .refund_simulation_succeeds();
 
         let mut mock_submitter = MockChainWrite::new();
-        mock_submitter
-            .expect_submit_batch()
-            .times(1)
-            .returning(move |uids, _, contract| {
-                assert_eq!(uids, [uid]);
-                assert_eq!(contract, KNOWN_ETHFLOW);
-                Ok(())
-            });
+        let refunds = record_refunds(&mut mock_submitter);
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
 
         service.try_to_refund_all_eligible_orders().await.unwrap();
+
+        assert_eq!(*refunds.lock().unwrap(), [refund_of(uid, KNOWN_ETHFLOW)]);
     }
 
     /// Empty database result does not trigger any submission.
@@ -911,14 +832,11 @@ mod tests {
         let order_refunded = create_test_order_placement(2, KNOWN_ETHFLOW);
         let uid_valid = order_valid.uid;
 
-        let mut mock_db = MockDbRead::new();
+        let mut mock_db = db_with_tagged_order_data();
 
         // Return two orders from DB: one still needs refund, one already
         // refunded on-chain
         mock_db.with_refundable_orders(vec![order_valid, order_refunded]);
-
-        // Return order data for the order that passes on-chain validation
-        mock_db.with_default_ethflow_order_data();
 
         let mut mock_chain = MockChainRead::new();
 
@@ -942,20 +860,18 @@ mod tests {
             .returning(|_, _| Ok(RefundStatus::Refunded));
 
         let mut mock_submitter = MockChainWrite::new();
-
-        // Only order 1 is submitted (order 2 is filtered out as already
-        // refunded)
-        mock_submitter
-            .expect_submit_batch()
-            .times(1)
-            .returning(move |uids, _, _| {
-                assert_eq!(uids, [uid_valid]);
-                Ok(())
-            });
+        let refunds = record_refunds(&mut mock_submitter);
 
         let mut service = RefundService::new(mock_db, mock_chain, mock_submitter, 3600, 100);
 
         service.try_to_refund_all_eligible_orders().await.unwrap();
+
+        // Only order 1 is submitted (order 2 is filtered out as already
+        // refunded)
+        assert_eq!(
+            *refunds.lock().unwrap(),
+            [refund_of(uid_valid, KNOWN_ETHFLOW)]
+        );
     }
 
     /// Orders are grouped by their originating EthFlow contract.

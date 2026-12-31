@@ -39,11 +39,12 @@ pub struct Submitter {
 }
 
 impl ChainWrite for Submitter {
-    async fn submit_batch(
+    async fn submit_refund(
         &mut self,
-        uids: &[OrderUid],
-        encoded_ethflow_orders: Vec<EthFlowOrder::Data>,
+        uid: &OrderUid,
+        order: EthFlowOrder::Data,
         ethflow_contract: Address,
+        gas_limit: u64,
     ) -> Result<()> {
         {
             let gas_price_estimation = self.gas_estimator.estimate().await?;
@@ -63,7 +64,8 @@ impl ChainWrite for Submitter {
             let ethflow_contract =
                 CoWSwapEthFlow::Instance::new(ethflow_contract, self.web3.provider.clone());
             let tx_result = ethflow_contract
-                .invalidateOrdersIgnoringNotAllowed(encoded_ethflow_orders)
+                .invalidateOrder(order)
+                .gas(gas_limit)
                 // Gas conversions are lossy but technically the should not have decimal points even
                 // though they're floats
                 .max_priority_fee_per_gas(gas_price.max_priority_fee_per_gas)
@@ -78,11 +80,7 @@ impl ChainWrite for Submitter {
 
             match tx_result {
                 Ok(receipt) => {
-                    tracing::debug!(
-                        "Tx to refund the orderuids {:?} yielded following result {:?}",
-                        uids,
-                        receipt
-                    );
+                    tracing::debug!(order = ?uid, ?receipt, "mined refund tx");
                 }
                 Err(err) => tracing::debug!("transaction failed with: {err}"),
             }

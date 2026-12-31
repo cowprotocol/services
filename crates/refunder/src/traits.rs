@@ -27,7 +27,8 @@ pub enum RefundStatus {
 /// Outcome of simulating the refund of a single order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefundSimulation {
-    Succeeds,
+    /// The refund succeeds and should be sent with `gas_limit`.
+    Succeeds { gas_limit: u64 },
     /// The refund reverts for the given reason.
     Reverts(String),
 }
@@ -74,12 +75,11 @@ pub trait ChainRead: Send + Sync {
         order_hash: B256,
     ) -> Result<RefundStatus>;
 
-    /// Simulates refunding `order` on its own, sent from the refunder's
-    /// account, against the latest block.
+    /// Simulates refunding `order` in its own transaction, sent from the
+    /// refunder's account, against the latest block.
     ///
-    /// The refund reverts if it would revert in a batch (e.g. because the owner
-    /// rejects the ETH) or would not refund the order (e.g. because `order`
-    /// doesn't match an open order). Errors only if the simulation itself
+    /// The refund reverts e.g. if the owner rejects the ETH or if `order`
+    /// doesn't match an open order. Errors only if the simulation itself
     /// fails.
     async fn simulate_refund(
         &self,
@@ -91,18 +91,22 @@ pub trait ChainRead: Send + Sync {
 /// Blockchain write operations.
 #[cfg_attr(test, mockall::automock)]
 pub trait ChainWrite: Send + Sync {
-    /// Submits a batch refund transaction.
-    async fn submit_batch(
+    /// Submits a transaction refunding only `order`.
+    async fn submit_refund(
         &mut self,
-        uids: &[OrderUid],
-        encoded_ethflow_orders: Vec<EthFlowOrder::Data>,
+        uid: &OrderUid,
+        order: EthFlowOrder::Data,
         ethflow_contract: Address,
+        gas_limit: u64,
     ) -> Result<()>;
 }
 
 #[cfg(test)]
 pub mod test {
     use super::*;
+
+    /// Gas limit returned by [`MockChainReadExt::refund_simulation_succeeds`].
+    pub const SIMULATED_GAS_LIMIT: u64 = 60_000;
 
     /// Extension trait for `MockChainRead` to reduce mock setup boilerplate.
     pub trait MockChainReadExt {
@@ -132,8 +136,11 @@ pub mod test {
         }
 
         fn refund_simulation_succeeds(&mut self) -> &mut Self {
-            self.expect_simulate_refund()
-                .returning(|_, _| Ok(RefundSimulation::Succeeds));
+            self.expect_simulate_refund().returning(|_, _| {
+                Ok(RefundSimulation::Succeeds {
+                    gas_limit: SIMULATED_GAS_LIMIT,
+                })
+            });
             self
         }
     }
