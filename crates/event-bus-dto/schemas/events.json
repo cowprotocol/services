@@ -368,6 +368,13 @@
             "description": "Caller address: hex with the `0x` prefix on EVM chains, base58 on\nSolana.",
             "type": "string"
           },
+          "integrator": {
+            "description": "Integrator named by the `X-Integrator` request header, if present. The\ngateway sets the header for requests made with a partner API key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "priceQuality": {
             "$ref": "#/$defs/PriceQuality"
           },
