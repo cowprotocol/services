@@ -123,6 +123,220 @@ mod tests {
             .await
     }
 
+    fn history_uid(owner: Address, key: u8) -> ByteArray<56> {
+        let mut uid = [key; 56];
+        uid[32..52].copy_from_slice(&owner.0);
+        ByteArray(uid)
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_user_orders_paginates_repeated_jit_observations() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        let owner = ByteArray([1u8; 20]);
+        let newer = history_uid(owner, 0xaa);
+        let older = history_uid(owner, 0xbb);
+        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let earlier = now - Duration::seconds(1);
+        jit_orders::insert(
+            &mut db,
+            &[
+                jit_orders::JitOrder {
+                    uid: newer,
+                    owner,
+                    creation_timestamp: now,
+                    block_number: 2,
+                    ..Default::default()
+                },
+                jit_orders::JitOrder {
+                    uid: newer,
+                    owner,
+                    creation_timestamp: now,
+                    block_number: 3,
+                    ..Default::default()
+                },
+                jit_orders::JitOrder {
+                    uid: older,
+                    owner,
+                    creation_timestamp: earlier,
+                    block_number: 1,
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            user_orders(&mut db, &owner, 0, Some(1)).await,
+            vec![(newer.0, owner, now)]
+        );
+        assert_eq!(
+            user_orders(&mut db, &owner, 1, Some(1)).await,
+            vec![(older.0, owner, earlier)]
+        );
+        assert_eq!(
+            user_orders(&mut db, &owner, 0, Some(2)).await,
+            vec![(newer.0, owner, now), (older.0, owner, earlier)]
+        );
+        assert!(user_orders(&mut db, &owner, 2, Some(1)).await.is_empty());
+
+        // An onchain sender's history also includes orders owned by the
+        // placement contract, not just rows matching the sender's owner field.
+        let contract = ByteArray([2u8; 20]);
+        let onchain = history_uid(contract, 0xcc);
+        orders::insert_order(
+            &mut db,
+            &orders::Order {
+                uid: onchain,
+                owner: contract,
+                creation_timestamp: earlier - Duration::seconds(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        insert_onchain_order(
+            &mut db,
+            &EventIndex::default(),
+            &OnchainOrderPlacement {
+                order_uid: onchain,
+                sender: owner,
+                placement_error: None,
+            },
+        )
+        .await
+        .unwrap();
+        jit_orders::insert(
+            &mut db,
+            &[jit_orders::JitOrder {
+                uid: onchain,
+                owner: contract,
+                creation_timestamp: earlier,
+                block_number: 4,
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+        let onchain_order = (onchain.0, contract, earlier - Duration::seconds(1));
+        assert_eq!(
+            user_orders(&mut db, &owner, 0, Some(2)).await,
+            vec![(newer.0, owner, now), (older.0, owner, earlier)]
+        );
+        assert_eq!(
+            user_orders(&mut db, &owner, 2, Some(2)).await,
+            vec![onchain_order]
+        );
+        assert_eq!(
+            user_orders(&mut db, &contract, 0, Some(10)).await,
+            vec![onchain_order]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_user_orders_pagination_mixed_sources() {
+        let mut db = PgConnection::connect("postgresql://").await.unwrap();
+        let mut db = db.begin().await.unwrap();
+        crate::clear_DANGER_(&mut db).await.unwrap();
+
+        let owner = ByteArray([1u8; 20]);
+        let other_owner = ByteArray([2u8; 20]);
+        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let t = |secs| now - Duration::seconds(secs);
+        let regular = history_uid(owner, 0xaa);
+        let repeated = history_uid(owner, 0xbb);
+        let tied = history_uid(owner, 0xcc);
+        let overlap = history_uid(owner, 0xdd);
+        let onchain = history_uid(other_owner, 0xee);
+
+        for (uid, order_owner, date) in [
+            (regular, owner, t(1)),
+            (overlap, owner, t(4)),
+            (onchain, other_owner, t(5)),
+        ] {
+            orders::insert_order(
+                &mut db,
+                &orders::Order {
+                    uid,
+                    owner: order_owner,
+                    creation_timestamp: date,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        insert_onchain_order(
+            &mut db,
+            &EventIndex::default(),
+            &OnchainOrderPlacement {
+                order_uid: onchain,
+                sender: owner,
+                placement_error: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let observations = [
+            (repeated, t(3), 3, 0),
+            (repeated, t(2), 4, 0),
+            (repeated, t(3), 3, 1),
+            (tied, t(3), 3, 2),
+            (overlap, t(2), 4, 1),
+        ];
+        let jit_orders: Vec<_> = observations
+            .into_iter()
+            .map(
+                |(uid, creation_timestamp, block_number, log_index)| jit_orders::JitOrder {
+                    uid,
+                    owner,
+                    creation_timestamp,
+                    block_number,
+                    log_index,
+                    ..Default::default()
+                },
+            )
+            .collect();
+        jit_orders::insert(&mut db, &jit_orders).await.unwrap();
+
+        let expected = [
+            (regular.0, owner, t(1)),
+            (tied.0, owner, t(3)),
+            (repeated.0, owner, t(3)),
+            (overlap.0, owner, t(4)),
+            (onchain.0, other_owner, t(5)),
+        ];
+
+        // Compare every page against the same ordered list. Equal timestamps,
+        // repeated JIT observations and overlaps must not change page
+        // boundaries.
+        for limit in 1..=expected.len() {
+            for offset in 0..=expected.len() {
+                let end = (offset + limit).min(expected.len());
+                let page = user_orders(
+                    &mut db,
+                    &owner,
+                    i64::try_from(offset).unwrap(),
+                    Some(i64::try_from(limit).unwrap()),
+                )
+                .await;
+                assert_eq!(
+                    page,
+                    expected[offset..end],
+                    "limit={limit}, offset={offset}"
+                );
+            }
+        }
+        assert_eq!(user_orders(&mut db, &owner, 0, None).await, expected);
+    }
+
     #[tokio::test]
     #[ignore]
     async fn postgres_user_orders_performance_many_users_with_some_orders() {
