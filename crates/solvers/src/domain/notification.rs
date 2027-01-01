@@ -1,14 +1,10 @@
-use {
-    super::{
-        auction,
-        eth::{self, Ether, TokenAddress},
-        solution::{self},
-    },
-    std::collections::BTreeSet,
+use super::{
+    auction,
+    eth::{self, Ether, TokenAddress},
+    solution::{self},
 };
 
 type RequiredEther = Ether;
-type TokensUsed = BTreeSet<TokenAddress>;
 type TransactionHash = eth::B256;
 type Transaction = eth::Tx;
 type BlockNo = u64;
@@ -37,7 +33,6 @@ pub enum Kind {
     DuplicatedSolutionId,
     SimulationFailed(BlockNo, Transaction, SimulationSucceededAtLeastOnce),
     ScoringFailed(ScoreKind),
-    NonBufferableTokensUsed(TokensUsed),
     SolverAccountInsufficientBalance(RequiredEther),
     Settled(Settlement),
     DriverError(String),

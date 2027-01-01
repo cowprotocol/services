@@ -44,10 +44,7 @@ use {
         factory::{self, PriceEstimatorFactory},
         native::{NativePriceEstimating, to_normalized_price},
     },
-    shared::{
-        order_quoting::{self, OrderQuoter},
-        token_list::{AutoUpdatingTokenList, TokenListConfiguration},
-    },
+    shared::order_quoting::{self, OrderQuoter},
     std::{
         collections::HashSet,
         sync::{Arc, RwLock, atomic::AtomicBool},
@@ -555,16 +552,6 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
 
     tokio::task::spawn(order_events_cleaner.run_forever());
 
-    let market_makable_token_list_configuration = TokenListConfiguration {
-        url: config.trusted_tokens.url.clone(),
-        update_interval: config.trusted_tokens.update_interval,
-        chain_id,
-        client: http_factory.create(),
-        hardcoded: config.trusted_tokens.tokens.clone(),
-    };
-    // updated in background task
-    let trusted_tokens =
-        AutoUpdatingTokenList::from_configuration(market_makable_token_list_configuration).await;
     let settlement_observer =
         crate::domain::settlement::Observer::new(eth.clone(), persistence.clone());
 
@@ -695,7 +682,6 @@ pub async fn run(config: Configuration, shutdown_controller: ShutdownController)
         persistence.clone(),
         drivers,
         solvable_orders_cache,
-        trusted_tokens,
         run_loop::Probes {
             liveness: liveness.clone(),
             startup,
@@ -762,28 +748,17 @@ async fn shadow_mode(config: Configuration) -> ! {
         .await
         .expect("couldn't find deployed WETH contract");
 
-    let trusted_tokens = {
-        let chain_id = web3
-            .provider
-            .get_chain_id()
-            .await
-            .expect("Could not get chainId");
-        if let Some(expected_chain_id) = config.shared.chain_id {
-            assert_eq!(
-                chain_id, expected_chain_id,
-                "connected to node with incorrect chain ID",
-            );
-        }
-
-        AutoUpdatingTokenList::from_configuration(TokenListConfiguration {
-            url: config.trusted_tokens.url,
-            update_interval: config.trusted_tokens.update_interval,
-            chain_id,
-            client: http_factory.create(),
-            hardcoded: config.trusted_tokens.tokens,
-        })
+    let chain_id = web3
+        .provider
+        .get_chain_id()
         .await
-    };
+        .expect("Could not get chainId");
+    if let Some(expected_chain_id) = config.shared.chain_id {
+        assert_eq!(
+            chain_id, expected_chain_id,
+            "connected to node with incorrect chain ID",
+        );
+    }
 
     let liveness = Arc::new(Liveness::new(config.max_auction_age));
     observe::metrics::serve_metrics(
@@ -802,7 +777,6 @@ async fn shadow_mode(config: Configuration) -> ! {
     let shadow = shadow::RunLoop::new(
         orderbook,
         drivers,
-        trusted_tokens,
         config.run_loop.min_solve_time,
         liveness.clone(),
         current_block,

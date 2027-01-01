@@ -50,7 +50,6 @@ pub struct Token {
     pub symbol: Option<String>,
     pub reference_price: Option<Price>,
     pub available_balance: eth::U256,
-    pub trusted: bool,
 }
 
 /// The price of a token in wei. This represents how much wei is needed to buy

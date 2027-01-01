@@ -19,15 +19,13 @@ async fn test() {
                     "decimals": 18,
                     "symbol": "WETH",
                     "referencePrice": "1000000000000000000",
-                    "availableBalance": "1412206645170290748",
-                    "trusted": true
+                    "availableBalance": "1412206645170290748"
                 },
                 "0xDEf1CA1fb7FBcDC777520aa7f396b4E015F497aB": {
                     "decimals": 18,
                     "symbol": "COW",
                     "referencePrice": "53125132573502",
-                    "availableBalance": "740264138483556450389",
-                    "trusted": true
+                    "availableBalance": "740264138483556450389"
                 }
             },
             "orders": [

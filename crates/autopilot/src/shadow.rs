@@ -27,7 +27,6 @@ use {
     eth_domain_types::WrappedNativeToken,
     ethrpc::block_stream::CurrentBlockWatcher,
     num::{CheckedSub, Saturating},
-    shared::token_list::AutoUpdatingTokenList,
     std::{num::NonZeroUsize, sync::Arc, time::Duration},
     tracing::{Instrument, instrument},
 };
@@ -35,7 +34,6 @@ use {
 pub struct RunLoop {
     orderbook: infra::shadow::Orderbook,
     drivers: Vec<Arc<infra::Driver>>,
-    trusted_tokens: AutoUpdatingTokenList,
     auction: domain::auction::Id,
     block: u64,
     solve_deadline: Duration,
@@ -45,11 +43,9 @@ pub struct RunLoop {
 }
 
 impl RunLoop {
-    #[expect(clippy::too_many_arguments)]
     pub fn new(
         orderbook: infra::shadow::Orderbook,
         drivers: Vec<Arc<infra::Driver>>,
-        trusted_tokens: AutoUpdatingTokenList,
         solve_deadline: Duration,
         liveness: Arc<Liveness>,
         current_block: CurrentBlockWatcher,
@@ -63,7 +59,6 @@ impl RunLoop {
             ),
             orderbook,
             drivers,
-            trusted_tokens,
             auction: 0,
             block: 0,
             solve_deadline,
@@ -179,12 +174,7 @@ impl RunLoop {
     /// Runs the solver competition, making all configured drivers participate.
     #[instrument(skip_all)]
     async fn competition(&self, auction: &domain::Auction) -> Vec<Bid<Unscored>> {
-        let request = solve::Request::new(
-            auction,
-            &self.trusted_tokens.all(),
-            Utc::now() + self.solve_deadline,
-        )
-        .await;
+        let request = solve::Request::new(auction, Utc::now() + self.solve_deadline).await;
         let compress = self
             .drivers
             .iter()

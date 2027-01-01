@@ -27,15 +27,13 @@ async fn sell_order() {
                     "decimals": 18,
                     "symbol": "xCOW",
                     "referencePrice": null,
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
                 "0x9c58bacc331c9aa871afd802db6379a98e80cedb": {
                     "decimals": 18,
                     "symbol": "xGNO",
                     "referencePrice": null,
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
             },
             "orders": [
@@ -171,15 +169,13 @@ async fn buy_order() {
                     "decimals": 18,
                     "symbol": "xCOW",
                     "referencePrice": null,
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
                 "0x9c58bacc331c9aa871afd802db6379a98e80cedb": {
                     "decimals": 18,
                     "symbol": "xGNO",
                     "referencePrice": null,
-                    "availableBalance": "0",
-                    "trusted": true
+                    "availableBalance": "0"
                 },
             },
             "orders": [

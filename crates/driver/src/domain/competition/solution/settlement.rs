@@ -21,7 +21,7 @@ use {
     eth_domain_types as eth,
     futures::{FutureExt, future::try_join_all},
     simulator::{self, Simulator},
-    std::collections::{BTreeSet, HashMap, HashSet},
+    std::collections::{HashMap, HashSet},
     tracing::instrument,
 };
 
@@ -29,12 +29,11 @@ use {
 /// submission-ready transaction on demand.
 ///
 /// Encoding is two-phase. [`Settlement::new`] runs the invariant checks
-/// once (simulation, solver balance, internalization uses only trusted
-/// tokens), fetches approvals from the chain, and stores every input
-/// that doesn't depend on submission timing. [`Settlement::encode`] is
-/// then a synchronous operation that rebuilds the calldata from those
-/// cached inputs, splicing in a `DeadlineCheck` pre-interaction bound
-/// to a specific submission deadline.
+/// once (simulation, solver balance), fetches approvals from the chain,
+/// and stores every input that doesn't depend on submission timing.
+/// [`Settlement::encode`] is then a synchronous operation that rebuilds the
+/// calldata from those cached inputs, splicing in a `DeadlineCheck`
+/// pre-interaction bound to a specific submission deadline.
 ///
 /// Publishing a settlement that violates the invariants would result in
 /// slashing for the solver (earning reduced rewards). Enforcing them
@@ -76,30 +75,6 @@ impl Settlement {
         eth: &Ethereum,
         simulator: &Simulator,
     ) -> Result<Self, Error> {
-        // For a settlement to be valid, the solution has to respect some rules
-        // which would otherwise lead to slashing. Check those rules
-        // first.
-
-        // Internalization rule: check that internalized interactions only use
-        // trusted tokens.
-        let untrusted_tokens = solution
-            .interactions
-            .iter()
-            .filter(|interaction| interaction.internalize())
-            .flat_map(|interaction| interaction.inputs())
-            .filter(|asset| {
-                !auction
-                    .tokens()
-                    .get(&asset.token)
-                    .map(|token| token.trusted)
-                    .unwrap_or_default()
-            })
-            .map(|asset| asset.token)
-            .collect::<BTreeSet<_>>();
-        if !untrusted_tokens.is_empty() {
-            return Err(Error::NonBufferableTokensUsed(untrusted_tokens));
-        }
-
         let native_prices = auction.native_prices();
 
         let (approvals_enable, approvals_disable) = futures::try_join!(

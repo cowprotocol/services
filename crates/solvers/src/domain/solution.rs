@@ -45,8 +45,8 @@ impl Solution {
     /// Settlement contract buffers.
     ///
     /// Currently, this internalizes all interactions with input/outputs where
-    /// all input tokens are trusted and the settlement contract has sufficient
-    /// balance to cover the output tokens.
+    /// the settlement contract has sufficient balance to cover the output
+    /// tokens.
     pub fn with_buffers_internalizations(mut self, tokens: &auction::Tokens) -> Self {
         let mut used_buffers = HashMap::new();
         for interaction in self.interactions.iter_mut() {
@@ -63,13 +63,7 @@ impl Solution {
                 ),
             };
 
-            let trusted_inputs = inputs.iter().all(|input| {
-                matches!(
-                    tokens.get(&input.token),
-                    Some(auction::Token { trusted: true, .. })
-                )
-            });
-            if inputs.is_empty() || outputs.is_empty() || !trusted_inputs {
+            if inputs.is_empty() || outputs.is_empty() {
                 continue;
             }
 

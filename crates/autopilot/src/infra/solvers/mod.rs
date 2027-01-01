@@ -336,7 +336,7 @@ mod tests {
             prices: Default::default(),
             surplus_capturing_jit_order_owners: vec![],
         };
-        let plain = solve::Request::new(&auction, &HashSet::new(), chrono::Utc::now()).await;
+        let plain = solve::Request::new(&auction, chrono::Utc::now()).await;
         solve::EncodedRequests::new(plain, true)
     }
 

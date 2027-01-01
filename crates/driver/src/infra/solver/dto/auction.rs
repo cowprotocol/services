@@ -42,7 +42,6 @@ pub fn new(
                     symbol: token.symbol.clone(),
                     reference_price: token.price.map(Into::into),
                     available_balance: token.available_balance,
-                    trusted: token.trusted,
                 },
             )
         })

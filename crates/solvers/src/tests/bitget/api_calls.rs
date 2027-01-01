@@ -113,7 +113,6 @@ async fn swap_sell_all_chains() {
                 symbol: None,
                 reference_price: None,
                 available_balance: U256::ZERO,
-                trusted: false,
             },
         );
         token_map.insert(
@@ -123,7 +122,6 @@ async fn swap_sell_all_chains() {
                 symbol: None,
                 reference_price: None,
                 available_balance: U256::ZERO,
-                trusted: false,
             },
         );
         let tokens = auction::Tokens(token_map);
@@ -200,7 +198,6 @@ async fn swap_buy_all_chains() {
                 symbol: None,
                 reference_price: None,
                 available_balance: U256::ZERO,
-                trusted: false,
             },
         );
         token_map.insert(
@@ -210,7 +207,6 @@ async fn swap_buy_all_chains() {
                 symbol: None,
                 reference_price: None,
                 available_balance: U256::ZERO,
-                trusted: false,
             },
         );
         let tokens = auction::Tokens(token_map);

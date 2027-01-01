@@ -3,43 +3,20 @@ use crate::tests::{
     setup::{ab_order, ab_pool, ab_solution},
 };
 
-/// Test that internalized interactions pass verification if they use trusted
-/// tokens.
+/// Test that internalized interactions pass verification for any token.
 #[tokio::test]
 #[ignore]
 async fn valid_internalization() {
     let test = setup()
         .pool(ab_pool())
         .order(ab_order().internalize())
-        // Marks "A" as trusted and hence OK to use for internalization.
-        .trust("A")
         .solution(ab_solution())
         .done()
         .await;
 
     let solve = test.solve().await;
 
-    solve.ok();
-}
-
-/// Test that if internalized interactions don't use trusted tokens, the
-/// verification fails with an explanatory error.
-#[tokio::test]
-#[ignore]
-async fn untrusted_internalization() {
-    let test = setup()
-        .pool(ab_pool())
-        .order(ab_order().internalize())
-        .solution(ab_solution())
-        // Note: does not mark "A" as trusted, despite the order being internalized.
-        .done()
-        .await;
-
-    let solve = test.solve().await;
-
-    // TODO When we add metrics, assert that an untrusted internalization error
-    // is traced.
-    solve.ok().empty();
+    solve.ok().orders(&[ab_order()]);
 }
 
 /// Check that verification fails if the solution contains internalized
@@ -67,7 +44,6 @@ async fn non_internalized_simulation_fails() {
             internalize: true,
             ..Default::default()
         })
-        .trust("A")
         .bogus_calldata()
         .done()
         .await;

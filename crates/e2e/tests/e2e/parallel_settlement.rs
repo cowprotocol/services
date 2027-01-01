@@ -294,8 +294,8 @@ async fn solve_order(
         .json(&serde_json::json!({
             "id": auction_id.to_string(),
             "tokens": [
-                {"address": format!("{weth:?}"), "price": "1000000000000000000", "trusted": true},
-                {"address": format!("{:?}", order.buy_token), "price": "1000000000000000000", "trusted": false},
+                {"address": format!("{weth:?}"), "price": "1000000000000000000"},
+                {"address": format!("{:?}", order.buy_token), "price": "1000000000000000000"},
             ],
             "orders": [{
                 "uid": format!("{uid}"),

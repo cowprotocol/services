@@ -1,7 +1,6 @@
 use {
     ::alloy::primitives::U256,
     configs::{
-        autopilot::trusted_tokens::TrustedTokensConfig,
         order_quoting::{ExternalSolver, OrderQuoting},
         test_util::TestDefault,
     },
@@ -66,14 +65,6 @@ async fn onchain_settlement_without_liquidity(web3: Web3) {
     let services = Services::new(&onchain).await;
     services
         .start_autopilot(configs::autopilot::Configuration {
-            trusted_tokens: TrustedTokensConfig {
-                tokens: vec![
-                    *onchain.contracts().weth.address(),
-                    *token_a.address(),
-                    *token_b.address(),
-                ],
-                ..Default::default()
-            },
             order_quoting: OrderQuoting::test_with_drivers(vec![ExternalSolver::new(
                 "test_quoter",
                 "http://localhost:11088/test_solver",

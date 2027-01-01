@@ -83,7 +83,6 @@ paths:
                     - invalidClearingPrices
                     - missingPrice
                     - invalidExecutedAmount
-                    - nonBufferableTokensUsed
                     - solverAccountInsufficientBalance
                     - success
                     - revert
@@ -163,7 +162,6 @@ components:
         Information about a token relevant to the auction.
       type: object
       required:
-        - trusted
         - availableBalance
       properties:
         decimals:
@@ -189,12 +187,6 @@ components:
             during a settlement.
           allOf:
             - $ref: "#/components/schemas/TokenAmount"
-        trusted:
-          description: |
-            A flag which indicates that solvers are allowed to perform gas cost
-            optimizations for this token by not routing the trades via an AMM,
-            and instead use its available balances, as specified by CIP-2.
-          type: boolean
     Asset:
       description: |
         A token address with an amount.

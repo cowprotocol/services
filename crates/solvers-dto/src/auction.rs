@@ -273,7 +273,6 @@ pub struct Token {
     pub reference_price: Option<U256>,
     #[serde_as(as = "HexOrDecimalU256")]
     pub available_balance: U256,
-    pub trusted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

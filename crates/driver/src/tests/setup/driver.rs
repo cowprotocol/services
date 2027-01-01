@@ -127,24 +127,20 @@ pub fn solve_req(test: &Test) -> serde_json::Value {
                 tokens_json.push(json!({
                     "address": test.blockchain.get_token_wrapped(fulfillment.quoted_order.order.sell_token).encode_hex_with_prefix(),
                     "price": "1000000000000000000",
-                    "trusted": test.trusted.contains(fulfillment.quoted_order.order.sell_token),
                 }));
                 tokens_json.push(json!({
                     "address": test.blockchain.get_token_wrapped(fulfillment.quoted_order.order.buy_token).encode_hex_with_prefix(),
                     "price": "1000000000000000000",
-                    "trusted": test.trusted.contains(fulfillment.quoted_order.order.buy_token),
                 }));
             }
             Trade::Jit(jit) => {
                 tokens_json.push(json!({
                     "address": test.blockchain.get_token_wrapped(jit.quoted_order.order.sell_token).encode_hex_with_prefix(),
                     "price": "1000000000000000000",
-                    "trusted": test.trusted.contains(jit.quoted_order.order.sell_token),
                 }));
                 tokens_json.push(json!({
                     "address": test.blockchain.get_token_wrapped(jit.quoted_order.order.buy_token).encode_hex_with_prefix(),
                     "price": "1000000000000000000",
-                    "trusted": test.trusted.contains(jit.quoted_order.order.buy_token),
                 }));
             }
         }
