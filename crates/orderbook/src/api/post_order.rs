@@ -237,6 +237,14 @@ impl IntoResponse for ValidationErrorWrapper {
                 )
             }
             .into_response(),
+            ValidationError::OrderSimulationFailed(reason) => (
+                StatusCode::BAD_REQUEST,
+                error(
+                    "OrderSimulationFailed",
+                    format!("simulated settlement at the signed limit price reverted: {reason}"),
+                ),
+            )
+                .into_response(),
             ValidationError::QuoteNotVerified => (
                 StatusCode::BAD_REQUEST,
                 error(
