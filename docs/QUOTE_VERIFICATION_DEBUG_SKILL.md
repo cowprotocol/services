@@ -204,15 +204,17 @@ def post(p, url, gas_override=None):
         for k_in, k_out in (("balance","balance"), ("code","code"),
                             ("nonce","nonce"), ("storage","stateDiff")):
             if k_in in obj: ov[k_out] = obj[k_in]
+        if "nonce" in ov: ov["nonce"] = hex(ov["nonce"])
         overrides[addr] = ov
     call = {"from": p["from"], "to": p["to"], "data": p["input"]}
     if gas_override is not None: call["gas"] = hex(gas_override)
     elif p.get("gas"): call["gas"] = hex(p["gas"])
     if p.get("gas_price"): call["gasPrice"] = hex(p["gas_price"])
     block = hex(p["block_number"]) if p.get("block_number") else "latest"
-    rpc = {"jsonrpc":"2.0","method":"debug_traceCall","params":[call, block,
-        {"tracer":"callTracer","tracerConfig":{"withLog":True},"stateOverrides":overrides}],
-        "id":1}
+    opts = {"tracer":"callTracer","tracerConfig":{"withLog":True},"stateOverrides":overrides}
+    # pAMMs revert as stale unless the replay uses the timestamp the quote was simulated with
+    if p.get("block_header"): opts["blockOverrides"] = {"time": p["block_header"]["timestamp"]}
+    rpc = {"jsonrpc":"2.0","method":"debug_traceCall","params":[call, block, opts],"id":1}
     req = urllib.request.Request(url, method="POST",
         data=json.dumps(rpc).encode(), headers={"Content-Type":"application/json"})
     return json.loads(urllib.request.urlopen(req, timeout=180).read())
@@ -295,6 +297,7 @@ p = json.load(open(sys.argv[1]))
 cmd = ["cast","call","--trace","--rpc-url","$ETH_MAINNET_RPC",
        "--from", p["from"], "--gas-limit", str(p["gas"])]
 if p.get("gas_price"): cmd += ["--gas-price", str(p["gas_price"])]
+if p.get("block_header"): cmd += ["--block.time", str(int(p["block_header"]["timestamp"], 16))]
 for addr, ov in (p.get("state_objects") or {}).items():
     if "balance" in ov: cmd += ["--override-balance", f"{addr}:{ov['balance']}"]
     if "code"    in ov: cmd += ["--override-code",    f"{addr}:{ov['code']}"]

@@ -35,7 +35,7 @@ use {
     orderbook::dto::OrderSimulationResult,
     reqwest::StatusCode,
     serde_json::json,
-    simulator::tenderly::dto::SimulationType,
+    simulator::tenderly::dto::{BlockHeader, SimulationType},
 };
 
 #[tokio::test]
@@ -445,6 +445,20 @@ async fn order_simulation(web3: Web3) {
     assert_eq!(tenderly.to, *onchain.contracts().gp_settlement.address());
     assert_eq!(tenderly.simulation_type, Some(SimulationType::Full));
     assert_eq!(tenderly.value, None);
+    // The replay runs in the next block but needs the timestamp of the block
+    // the node simulated on.
+    let simulated_block = web3
+        .provider
+        .get_block((tenderly.block_number.unwrap() - 1).into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tenderly.block_header,
+        Some(BlockHeader::with_timestamp(
+            simulated_block.header.timestamp
+        ))
+    );
 }
 
 // Uses a shallow pool to force a partial fill (same setup as partial_fill.rs).
