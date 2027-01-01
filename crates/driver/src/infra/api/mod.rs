@@ -247,7 +247,6 @@ mod tests {
             body::Body,
             http::{Request, StatusCode},
         },
-        std::io::Write,
         tower::ServiceExt,
     };
 
@@ -286,11 +285,9 @@ mod tests {
     #[tokio::test]
     async fn solve_handler_receives_decompressed_brotli_body() {
         // Same settings the autopilot compresses `/solve` bodies with.
-        let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 1, 22);
-        encoder.write_all(JSON.as_bytes()).unwrap();
-        encoder.flush().unwrap();
+        let compressed = burli::compress(JSON.as_bytes(), 1).unwrap();
 
-        let (status, body) = post_solve(encoder.into_inner(), Some("br")).await;
+        let (status, body) = post_solve(compressed, Some("br")).await;
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, JSON.as_bytes());
