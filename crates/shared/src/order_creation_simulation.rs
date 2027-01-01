@@ -28,20 +28,19 @@ use {
 #[derive(Debug)]
 pub enum OrderSimulationError {
     /// The simulation ran and the transaction reverted. `reason` is the
-    /// revert string returned by the EVM (or a Tenderly reason string).
+    /// revert string returned by the EVM.
     /// `tenderly_request` carries the full payload (calldata, state
     /// overrides, block) needed to replay the simulation manually or against
-    /// Tenderly's API, independent of whether `tenderly_url` was produced.
+    /// any service implementing Tenderly's API.
     /// Boxed because the request DTO is large enough that an inline copy
     /// would blow up `Result<(), OrderSimulationError>`'s stack footprint.
     Reverted {
         reason: String,
         summary: Vec<Event>,
-        tenderly_url: Option<String>,
         tenderly_request: Option<Box<tenderly::dto::Request>>,
     },
-    /// The simulation could not run (RPC failure, Tenderly error, malformed
-    /// input, timeout). Treated as fail-open.
+    /// The simulation could not run (RPC failure, malformed input,
+    /// timeout). Treated as fail-open.
     Infra(anyhow::Error),
 }
 
@@ -188,16 +187,13 @@ async fn analyze_simulation(
         }
     };
 
-    let tenderly = inputs.simulator.tenderly();
-    let tenderly_request = inputs.to_tenderly_request().ok();
-    let tenderly_url = match (tenderly, tenderly_request.as_ref()) {
-        (Some(api), Some(req)) => api.simulate_and_share(req.clone()).await.ok(),
-        _ => None,
-    };
+    let tenderly_request = inputs
+        .to_tenderly_request()
+        .inspect_err(|err| tracing::warn!(?err, "could not build request to replay simulation"))
+        .ok();
     Err(OrderSimulationError::Reverted {
         reason: revert_reason,
         summary: report.events,
-        tenderly_url,
         tenderly_request: tenderly_request.map(Box::new),
     })
 }

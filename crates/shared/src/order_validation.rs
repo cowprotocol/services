@@ -145,15 +145,10 @@ fn log_simulation_outcome(
             Ok(_),
             Err(OrderSimulationError::Reverted {
                 reason,
-                tenderly_url,
                 tenderly_request,
                 summary,
             }),
         ) => {
-            let tenderly_request_json = tenderly_request
-                .as_deref()
-                .and_then(|r| serde_json::to_string(r).ok())
-                .unwrap_or_default();
             tracing::warn!(
                 ?order_uid,
                 ?owner,
@@ -162,8 +157,7 @@ fn log_simulation_outcome(
                 ?order_signature,
                 ?reason,
                 ?summary,
-                ?tenderly_url,
-                tenderly_request = %tenderly_request_json,
+                tenderly_request = %to_json(tenderly_request.as_deref()),
                 "order simulation disagreement: signature passed, simulation reverted",
             );
         }
@@ -188,6 +182,12 @@ fn log_simulation_outcome(
     }
 }
 
+fn to_json(request: Option<&simulator::tenderly::dto::Request>) -> String {
+    request
+        .and_then(|request| serde_json::to_string(request).ok())
+        .unwrap_or_default()
+}
+
 /// Lets a passing settlement simulation accept a flashloan order that the
 /// signature or transfer check rejected. Every other simulation outcome keeps
 /// the checks result, so a failed simulation never skips checks.
@@ -206,7 +206,7 @@ fn accept_by_simulation(
         (
             Err(OrderSimulationError::Reverted {
                 reason,
-                tenderly_url,
+                tenderly_request,
                 ..
             }),
             Err(err),
@@ -215,7 +215,7 @@ fn accept_by_simulation(
                 %order_uid,
                 ?err,
                 ?reason,
-                ?tenderly_url,
+                tenderly_request = %to_json(tenderly_request.as_deref()),
                 "flashloan order rejected by legacy checks and simulation"
             );
             Err(err)
@@ -3645,7 +3645,6 @@ mod tests {
                     }),
                     Sim::Reverted => Err(OrderSimulationError::Reverted {
                         reason: "hook reverted".into(),
-                        tenderly_url: None,
                         tenderly_request: None,
                         summary: vec![],
                     }),
@@ -3704,7 +3703,6 @@ mod tests {
         sim.expect_simulate().returning(|_, _, _| {
             Err(OrderSimulationError::Reverted {
                 reason: "x".into(),
-                tenderly_url: None,
                 tenderly_request: None,
                 summary: vec![],
             })
@@ -3817,7 +3815,6 @@ mod tests {
     fn simulation_reverts() -> Result<SimulationSuccess, OrderSimulationError> {
         Err(OrderSimulationError::Reverted {
             reason: "hook reverted".into(),
-            tenderly_url: None,
             tenderly_request: None,
             summary: vec![],
         })

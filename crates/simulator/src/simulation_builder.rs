@@ -120,8 +120,8 @@ impl SettlementSimulator {
         self.0.vault_relayer
     }
 
-    pub fn tenderly(&self) -> Option<Arc<dyn tenderly::Api>> {
-        self.0.tenderly.clone()
+    pub fn chain_id(&self) -> u64 {
+        self.0.chain_id
     }
 
     pub fn new_simulation_builder(&self) -> SimulationBuilder {
@@ -473,6 +473,8 @@ pub struct EthCallInputs {
     pub access_list: eth_domain_types::AccessList,
     pub simulator: SettlementSimulator,
     pub block: u64,
+    /// Timestamp of `block`. Only known when simulating on the latest block.
+    pub block_timestamp: Option<u64>,
     pub failed_state_overrides: Vec<AccountOverrideRequest>,
 }
 
@@ -608,10 +610,10 @@ impl EthCallInputs {
             // `transaction_index: -1` but this is extremely costly to
             // simulate which is why we craft the request to simulate the tx on
             // the very first index of the **next** block. In practice the
-            // different will be that tenderly's simulation will already use the
-            // block number and timestamp of the **next** block that would be
-            // mined which is arguably more correct than the original
-            // simulation.
+            // difference will be that tenderly's simulation will already use
+            // the block number of the **next** block that would be mined which
+            // is arguably more correct than the original simulation. The same
+            // goes for the timestamp unless we know the one we simulated with.
             block_number: Some(self.block + 1),
             transaction_index: Some(0),
             network_id: self.simulator.0.chain_id.to_string(),
@@ -628,7 +630,7 @@ impl EthCallInputs {
                         Ok((
                             *key,
                             tenderly::dto::StateObject::try_from(value.clone())
-                                .map_err(|_| ConversionError::StateOverrides)?,
+                                .map_err(ConversionError::StateOverrides)?,
                         ))
                     })
                     .collect::<Result<_, ConversionError>>()?,
@@ -638,6 +640,9 @@ impl EthCallInputs {
             gas_price: None,
             save_if_fails: Some(true),
             generate_access_list: None,
+            block_header: self
+                .block_timestamp
+                .map(tenderly::dto::BlockHeader::with_timestamp),
         })
     }
 }
@@ -798,8 +803,8 @@ pub enum AccountOverrideRequest {
 /// into a tenderly simulation request.
 #[derive(Debug, thiserror::Error)]
 pub enum ConversionError {
-    #[error("could not convert state overrides")]
-    StateOverrides,
+    #[error("could not convert state overrides: {0}")]
+    StateOverrides(anyhow::Error),
 }
 
 /// Error returned when data needed to build the final simulation was missing,
