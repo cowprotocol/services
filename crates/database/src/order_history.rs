@@ -24,17 +24,17 @@ pub fn user_orders<'a>(
     const QUERY: &str = const_format::concatcp!(
         // Phase 1: find the page of UIDs using cheap index scans.
         // Because we `UNION` the sub-query results before determining the
-        // window requested by the user we need to fetch LIMIT + OFFSET results
-        // in each sub-query.
+        // window requested by the user, each sub-query must provide up to
+        // LIMIT + OFFSET distinct orders in the same order.
         "WITH page_uids AS (",
-            " SELECT uid, min(creation_timestamp) as creation_timestamp FROM (",
+            " SELECT uid, creation_timestamp, block_number, log_index FROM (",
                 // regular orders with that owner (relies on the
                 // `user_order_creation_timestamp` index)
                 " (",
-                "  SELECT o.uid, o.creation_timestamp",
+                "  SELECT o.uid, o.creation_timestamp, NULL::bigint AS block_number, NULL::bigint AS log_index",
                 "  FROM orders o",
                 "  WHERE o.owner = $1",
-                "  ORDER BY creation_timestamp DESC",
+                "  ORDER BY creation_timestamp DESC, uid DESC",
                 "  LIMIT $2 + $3",
                 " )",
                 " UNION ALL",
@@ -45,46 +45,52 @@ pub fn user_orders<'a>(
                 //
                 // relies on the `order_sender` index
                 " (",
-                "  SELECT o.uid, o.creation_timestamp",
+                "  SELECT o.uid, o.creation_timestamp, NULL::bigint AS block_number, NULL::bigint AS log_index",
                 "  FROM onchain_placed_orders opo",
                 "  JOIN orders o ON opo.uid = o.uid",
                 "  WHERE opo.sender = $1 AND o.owner != $1",
-                "  ORDER BY creation_timestamp DESC",
+                "  ORDER BY creation_timestamp DESC, uid DESC",
                 "  LIMIT $2 + $3",
                 " )",
                 " UNION ALL",
-                // JIT orders with that owner (relies on the
-                // `jit_order_creation_timestamp` index)
+                // A JIT UID can have several historical observations. Keep
+                // the oldest observation before applying the branch limit so
+                // repeated UIDs cannot displace distinct orders. Normal orders
+                // take precedence over JIT observations of the same UID.
+                //
+                // Keep the checks scalar so Postgres can stop the timestamp
+                // index scan at the branch limit instead of joining whole tables.
                 " (",
-                "  SELECT jit_o.uid, jit_o.creation_timestamp",
-                "  FROM jit_orders jit_o",
-                "  WHERE jit_o.owner = $1",
-                "  ORDER BY creation_timestamp DESC",
+                "  SELECT j.uid, j.creation_timestamp, j.block_number, j.log_index",
+                "  FROM jit_orders j",
+                "  WHERE j.owner = $1",
+                "    AND (SELECT 1 FROM orders o WHERE o.uid = j.uid) IS NULL",
+                "    AND (",
+                "      SELECT 1 FROM jit_orders earlier WHERE earlier.uid = j.uid",
+                "      AND (earlier.creation_timestamp, earlier.block_number, earlier.log_index)",
+                "        < (j.creation_timestamp, j.block_number, j.log_index)",
+                "      LIMIT 1",
+                "    ) IS NULL",
+                "  ORDER BY j.creation_timestamp DESC, j.uid DESC",
                 "  LIMIT $2 + $3",
                 " )",
             " ) combined",
-            " GROUP BY uid",
-            " ORDER BY creation_timestamp DESC",
+            " ORDER BY creation_timestamp DESC, uid DESC",
             " LIMIT $2 OFFSET $3",
         ") ",
         // Phase 2: fetch full rows for the relevant UIDs only
         " (",
         "  SELECT ", orders::SELECT,
         "  FROM ", orders::FROM,
-        "  WHERE o.uid IN (SELECT uid FROM page_uids)",
+        "  WHERE o.uid IN (SELECT uid FROM page_uids WHERE block_number IS NULL)",
         " )",
         " UNION ALL",
         " (",
         "  SELECT ", jit_orders::SELECT,
         "  FROM ", jit_orders::FROM,
-        "  WHERE o.uid IN (SELECT uid FROM page_uids)",
-        // despite already handling duplicates in phase 1 we need to handle
-        // them here again. Because JIT orders are very rare we check that
-        // the order does not exist in the regular orders table instead of the
-        // other way around.
-        "    AND NOT EXISTS (SELECT 1 FROM orders ord WHERE o.uid = ord.uid)",
+        "  WHERE (o.block_number, o.log_index) IN (SELECT block_number, log_index FROM page_uids)",
         " )",
-        " ORDER BY creation_timestamp DESC",
+        " ORDER BY creation_timestamp DESC, uid DESC",
     );
     sqlx::query_as(QUERY)
         .bind(owner)
