@@ -1,9 +1,16 @@
 //! Client for the drivers' quote routes.
 
 use {
-    super::verifier::Verifier,
+    super::verifier::{self, Simulation, Verifier},
     configs::order_quoting::ExternalSolver,
-    event_bus_dto::{OrderKind, PriceEstimateEvent, QueryFields, price_estimate::EstimateResult},
+    event_bus_dto::{
+        OrderKind,
+        PriceEstimateEvent,
+        QueryFields,
+        SolanaSimulationEvent,
+        price_estimate::EstimateResult,
+        solana_simulation::{Reason as EventReason, Verdict as EventVerdict},
+    },
     futures::{StreamExt, stream::FuturesUnordered},
     observe::tracing::distributed::headers::{Destination, tracing_headers},
     reqwest::Client,
@@ -76,6 +83,34 @@ impl Order {
             solver: solver.map(|solver| solver.to_string()),
             quote_id: None,
             result,
+        });
+    }
+
+    /// Emit the verifier's simulation of `driver`'s quote of this order as a
+    /// `solanaSimulation` event.
+    fn emit_simulation_event(&self, driver: &str, solver: Pubkey, simulation: Simulation) {
+        let judgement = simulation.judgement;
+        observe::event_bus::publish_event(SolanaSimulationEvent {
+            query: self.query_fields(),
+            estimator: driver.to_owned(),
+            solver: solver.to_string(),
+            slot: simulation.slot,
+            transactions: simulation.transactions,
+            verdict: match judgement.verdict() {
+                verifier::Verdict::Verified => EventVerdict::Verified,
+                verifier::Verdict::Unverified => EventVerdict::Unverified,
+                verifier::Verdict::Inaccurate => EventVerdict::Inaccurate,
+            },
+            reason: judgement.reason.map(|reason| match reason {
+                verifier::Reason::CreationFails => EventReason::CreationFails,
+                verifier::Reason::SimulationStoppedShort => EventReason::SimulationStoppedShort,
+                verifier::Reason::SettlementFails => EventReason::SettlementFails,
+                verifier::Reason::NoAccountsReported => EventReason::NoAccountsReported,
+                verifier::Reason::DeliversLessThanQuoted => EventReason::DeliversLessThanQuoted,
+                verifier::Reason::BuffersPayForOrder => EventReason::BuffersPayForOrder,
+            }),
+            error: judgement.error,
+            compute_units: judgement.compute_units,
         });
     }
 }
@@ -336,8 +371,9 @@ impl Quoter {
     }
 
     /// Verify `quote` of `order` when there is a `verifier`, and emit its
-    /// `priceEstimate` event. As on EVM, the event's elapsed time since
-    /// `start` includes the verification.
+    /// `priceEstimate` event and, when it was simulated, its
+    /// `solanaSimulation` event. As on EVM, the `priceEstimate` elapsed time
+    /// since `start` includes the verification.
     async fn verify(
         &self,
         order: &Order,
@@ -346,9 +382,9 @@ impl Quoter {
         start: Instant,
     ) -> Result<Quote, EstimateFailure> {
         let (driver, solver) = (quote.driver.clone(), quote.solver);
-        let quote = match (verifier, order.owner) {
+        let (quote, simulation) = match (verifier, order.owner) {
             (Some(verifier), Some(owner)) => verifier.verify(order, owner, quote).await,
-            _ => Some(quote),
+            _ => (Some(quote), None),
         };
         let result = match &quote {
             Some(quote) => EstimateResult::Ok {
@@ -366,6 +402,9 @@ impl Quoter {
         };
         let elapsed = start.elapsed();
         order.emit_quote_event(self.timeout, &driver, elapsed, Some(solver), result);
+        if let Some(simulation) = simulation {
+            order.emit_simulation_event(&driver, solver, simulation);
+        }
         quote.ok_or(EstimateFailure::Inaccurate)
     }
 

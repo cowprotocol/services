@@ -18,9 +18,8 @@ use {
         },
         token_program::TokenProgram,
     },
-    cow_solana_rpc::SolanaRPC,
+    cow_solana_rpc::{RpcSimulateBundleTransactionResult as BundleResult, SolanaRPC},
     moka::sync::Cache,
-    observe::tracing::lazy::Lazy,
     solana_sdk::{
         account::Account,
         instruction::Instruction,
@@ -53,6 +52,72 @@ const HOLDERS_REFRESH: Duration = Duration::from_secs(10 * 60);
 
 /// How many entries each cache keeps.
 const CACHE_CAPACITY: u64 = 10_000;
+
+/// A quote's simulated bundle, to replay its verdict, and what it showed.
+#[derive(Clone, Debug)]
+pub struct Simulation {
+    /// The slot the bundle was simulated at.
+    pub slot: u64,
+    /// The bundle's transactions in order, base64-encoded in the wire format.
+    pub transactions: Vec<String>,
+    pub judgement: Judgement,
+}
+
+/// What the simulation of a quote showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Judgement {
+    /// Why the quote is not verified. `None` when it is.
+    pub reason: Option<Reason>,
+    /// The error of the failed transaction in the RPC's JSON, when one failed.
+    pub error: Option<String>,
+    /// Compute units the settlement consumed, when the node reports them.
+    pub compute_units: Option<u64>,
+}
+
+impl Judgement {
+    fn new(reason: Reason) -> Self {
+        Self {
+            reason: Some(reason),
+            error: None,
+            compute_units: None,
+        }
+    }
+
+    pub fn verdict(&self) -> Verdict {
+        self.reason.map_or(Verdict::Verified, Reason::verdict)
+    }
+}
+
+/// Why a simulated quote is not verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The leg that creates and funds the quoted order fails.
+    CreationFails,
+    /// The simulation answered for fewer transactions than the bundle has.
+    SimulationStoppedShort,
+    /// The settlement fails.
+    SettlementFails,
+    /// The simulation reported none of the watched accounts.
+    NoAccountsReported,
+    /// The settlement delivers less than quoted.
+    DeliversLessThanQuoted,
+    /// The buffers pay at least the inaccuracy limit's share of the quote.
+    BuffersPayForOrder,
+}
+
+impl Reason {
+    /// The verdict this reason gives.
+    pub fn verdict(self) -> Verdict {
+        match self {
+            Self::BuffersPayForOrder => Verdict::Inaccurate,
+            Self::CreationFails
+            | Self::SimulationStoppedShort
+            | Self::SettlementFails
+            | Self::NoAccountsReported
+            | Self::DeliversLessThanQuoted => Verdict::Unverified,
+        }
+    }
+}
 
 /// Settles quotes in simulation.
 pub struct Verifier {
@@ -91,7 +156,7 @@ struct Holder {
 
 /// What a quote's verification found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
+pub enum Verdict {
     /// The program records the order receiving the quoted amount, and the
     /// buffers pay less than the inaccuracy limit.
     Verified,
@@ -196,6 +261,10 @@ enum Error {
     NotAMint(Pubkey),
 }
 
+/// The accounts whose balances judge a settlement: the order, the sell
+/// buffer and the buy buffer.
+type Watched = [(Pubkey, Unit); 3];
+
 /// What an account's balance counts in.
 #[derive(Clone, Copy, Debug)]
 enum Unit {
@@ -239,43 +308,87 @@ impl Verifier {
 
     /// Verify `quote` of `order`, whose quoted order `owner` owns: a verified
     /// quote is marked, an unverified one stays as the driver gave it, an
-    /// inaccurate one is `None`.
-    pub async fn verify(&self, order: &Order, owner: Pubkey, mut quote: Quote) -> Option<Quote> {
-        let verdict = match self.funding(order, quote.sell_amount).await {
+    /// inaccurate one is `None`. Also the simulation behind the verdict, when
+    /// the quote was simulated.
+    pub async fn verify(
+        &self,
+        order: &Order,
+        owner: Pubkey,
+        mut quote: Quote,
+    ) -> (Option<Quote>, Option<Simulation>) {
+        let (verdict, simulation) = match self.funding(order, quote.sell_amount).await {
             Ok(funding) => self.verify_one(order, owner, &funding, &quote).await,
             Err(err) => {
                 tracing::debug!(?err, "quote funding not read");
-                Verdict::Unverified
+                (Verdict::Unverified, None)
             }
         };
         metrics()
             .quote_verifications
             .with_label_values(&[verdict.label(), quote.driver.as_str()])
             .inc();
-        match verdict {
+        let quote = match verdict {
             Verdict::Verified => {
                 quote.verified = true;
                 Some(quote)
             }
             Verdict::Unverified => Some(quote),
             Verdict::Inaccurate => None,
-        }
+        };
+        (quote, simulation)
     }
 
     /// Settle `quote`'s transaction behind the creation of the quoted order
-    /// and read the fill the program records on the order and what the
-    /// settlement did to the program's buffers.
+    /// and judge the simulation.
     async fn verify_one(
         &self,
         order: &Order,
         owner: Pubkey,
         funding: &Funding,
         quote: &Quote,
-    ) -> Verdict {
+    ) -> (Verdict, Option<Simulation>) {
         let driver = quote.driver.as_str();
-        let Some(settlement) = &quote.transaction else {
-            return Verdict::Unverified;
+        let Some((bundle, watched)) = self.bundle_of(order, owner, funding, quote) else {
+            return (Verdict::Unverified, None);
         };
+        let accounts = [
+            Vec::new(),
+            watched.iter().map(|(account, _)| *account).collect(),
+        ];
+        let response = match self.bundle.simulate_bundle(&bundle, &accounts).await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::debug!(
+                    driver,
+                    ?err,
+                    "quote unverified, the bundle simulation failed"
+                );
+                return (Verdict::Unverified, None);
+            }
+        };
+        let slot = response.context.slot;
+        tracing::debug!(driver, slot, "quote bundle simulated");
+        let judgement = self.judge(order, quote, &watched, response.value, slot);
+        let simulation = Simulation {
+            slot,
+            transactions: bundle.iter().map(encoded).collect(),
+            judgement,
+        };
+        (simulation.judgement.verdict(), Some(simulation))
+    }
+
+    /// The bundle that creates and funds the quoted order and then settles
+    /// `quote`, with the accounts whose balances judge it. `None` when the
+    /// quote cannot be simulated.
+    fn bundle_of(
+        &self,
+        order: &Order,
+        owner: Pubkey,
+        funding: &Funding,
+        quote: &Quote,
+    ) -> Option<([VersionedTransaction; 2], Watched)> {
+        let driver = quote.driver.as_str();
+        let settlement = quote.transaction.as_ref()?;
         // The simulation checks no signature, so a transaction may only sign
         // as the solver, which signs for real on chain.
         if signers(settlement) != [quote.solver] {
@@ -283,7 +396,7 @@ impl Verifier {
                 driver,
                 "quote unverified, its settlement signs as more than the solver"
             );
-            return Verdict::Unverified;
+            return None;
         }
         let quoted = QuoteOrder {
             owner,
@@ -298,12 +411,10 @@ impl Verifier {
                 Kind::Buy => OrderKind::Buy,
             },
         };
-        let Some(intent) = quoted.intent() else {
-            return Verdict::Unverified;
-        };
+        let intent = quoted.intent()?;
         let Some(fund) = funding.instruction(&quoted) else {
             tracing::debug!(driver, "quote unverified, nothing funds its sell");
-            return Verdict::Unverified;
+            return None;
         };
         let creation = creation_leg(&self.program_id, &quote.solver, &quoted, &intent, fund);
         let buy_unit = match funding.buy_program {
@@ -328,31 +439,20 @@ impl Verifier {
             ),
             (buy_buffer, buy_unit),
         ];
-        let bundle = [creation, settlement.clone()];
-        let accounts = [
-            Vec::new(),
-            watched.iter().map(|(account, _)| *account).collect(),
-        ];
-        let response = match self.bundle.simulate_bundle(&bundle, &accounts).await {
-            Ok(response) => response,
-            Err(err) => {
-                tracing::debug!(
-                    driver,
-                    ?err,
-                    "quote unverified, the bundle simulation failed"
-                );
-                return Verdict::Unverified;
-            }
-        };
-        // Every simulated bundle is logged so any verdict can be replayed,
-        // including a failed leg whose logs `simulateBundle` drops.
-        tracing::debug!(
-            driver,
-            slot = response.context.slot,
-            bundle = ?Lazy(|| bundle.iter().map(encoded).collect::<Vec<_>>()),
-            "quote bundle simulated"
-        );
-        let results = response.value;
+        Some(([creation, settlement.clone()], watched))
+    }
+
+    /// Judge the simulated settlement of `quote` by the fill it records on
+    /// the order and what it did to the program's buffers.
+    fn judge(
+        &self,
+        order: &Order,
+        quote: &Quote,
+        watched: &Watched,
+        results: Vec<BundleResult>,
+        slot: u64,
+    ) -> Judgement {
+        let driver = quote.driver.as_str();
         if let Some(err) = results.first().and_then(|result| result.err.as_ref()) {
             tracing::debug!(
                 driver,
@@ -362,24 +462,35 @@ impl Verifier {
             );
             self.fundings
                 .invalidate(&(order.sell_token, order.buy_token));
-            return Verdict::Unverified;
+            return Judgement {
+                error: rpc_json(err),
+                ..Judgement::new(Reason::CreationFails)
+            };
         }
         let Some(settled) = results.get(1) else {
             tracing::debug!(
                 driver,
                 "quote unverified, the bundle simulation stopped short"
             );
-            return Verdict::Unverified;
+            return Judgement::new(Reason::SimulationStoppedShort);
         };
         if let Some(err) = &settled.err {
             tracing::debug!(
                 driver,
                 ?err,
-                slot = response.context.slot,
+                slot,
                 "quote unverified, its settlement fails in simulation"
             );
-            return Verdict::Unverified;
+            return Judgement {
+                error: rpc_json(err),
+                compute_units: settled.units_consumed,
+                ..Judgement::new(Reason::SettlementFails)
+            };
         }
+        let judged = |reason| Judgement {
+            compute_units: settled.units_consumed,
+            ..Judgement::new(reason)
+        };
         let balances = |accounts: &[Account]| -> Option<[u64; 3]> {
             Some([
                 balance(accounts.first()?, watched[0].1),
@@ -395,7 +506,7 @@ impl Verifier {
                 driver,
                 "quote unverified, the simulation reported no accounts"
             );
-            return Verdict::Unverified;
+            return judged(Reason::NoAccountsReported);
         };
         let received = post[0].saturating_sub(pre[0]);
         if received < quote.buy_amount {
@@ -405,7 +516,7 @@ impl Verifier {
                 quoted = quote.buy_amount,
                 "quote unverified, its settlement delivers less than quoted"
             );
-            return Verdict::Unverified;
+            return judged(Reason::DeliversLessThanQuoted);
         }
         // The EVM check: the buffers may pay less than the limit's share of
         // either amount.
@@ -420,16 +531,20 @@ impl Verifier {
                     amount,
                     "quote dropped, the buffers pay for it"
                 );
-                return Verdict::Inaccurate;
+                return judged(Reason::BuffersPayForOrder);
             }
         }
         tracing::debug!(
             driver,
-            slot = response.context.slot,
+            slot,
             units_consumed = ?settled.units_consumed,
             "quote verified"
         );
-        Verdict::Verified
+        Judgement {
+            reason: None,
+            error: None,
+            compute_units: settled.units_consumed,
+        }
     }
 
     /// What funds a simulated sell of the order's sell mint: the pair's cached
@@ -564,6 +679,11 @@ impl Verifier {
             })
             .collect())
     }
+}
+
+/// A transaction error as the RPC answered it, so it matches a replay.
+fn rpc_json(err: &impl serde::Serialize) -> Option<String> {
+    serde_json::to_string(err).ok()
 }
 
 /// `transaction` in wire format, base64.

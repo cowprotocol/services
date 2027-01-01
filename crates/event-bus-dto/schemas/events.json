@@ -420,6 +420,195 @@
     "title": "Envelope",
     "type": "object"
   },
+  "solanaSimulation": {
+    "$defs": {
+      "OrderKind": {
+        "enum": [
+          "sell",
+          "buy"
+        ],
+        "type": "string"
+      },
+      "QueryFields": {
+        "properties": {
+          "buyToken": {
+            "description": "Buy token address: hex on EVM chains, base58 on Solana.",
+            "type": "string"
+          },
+          "inAmount": {
+            "description": "Decimal-encoded input amount (interpretation depends on `kind`).",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/OrderKind"
+          },
+          "sellToken": {
+            "description": "Sell token address: hex on EVM chains, base58 on Solana.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sellToken",
+          "buyToken",
+          "inAmount",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "Reason": {
+        "description": "Why a settlement is not verified.",
+        "oneOf": [
+          {
+            "const": "creationFails",
+            "description": "The leg that creates and funds the quoted order fails.",
+            "type": "string"
+          },
+          {
+            "const": "simulationStoppedShort",
+            "description": "The simulation answered for fewer transactions than the bundle has.",
+            "type": "string"
+          },
+          {
+            "const": "settlementFails",
+            "description": "The settlement fails.",
+            "type": "string"
+          },
+          {
+            "const": "noAccountsReported",
+            "description": "The simulation reported none of the watched accounts.",
+            "type": "string"
+          },
+          {
+            "const": "deliversLessThanQuoted",
+            "description": "The settlement delivers less than quoted.",
+            "type": "string"
+          },
+          {
+            "const": "buffersPayForOrder",
+            "description": "The buffers pay for the order.",
+            "type": "string"
+          }
+        ]
+      },
+      "SolanaSimulationEvent": {
+        "description": "A simulation of a solver's Solana quote settlement, with what is needed to\nreplay it. The envelope's `requestId` and `estimator` link it to the\nquote's [`crate::PriceEstimateEvent`].",
+        "properties": {
+          "computeUnits": {
+            "description": "Compute units the settlement consumed, when the node reports them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "description": "The error of the failed transaction in the RPC's JSON, when one failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "estimator": {
+            "description": "The driver that answered.",
+            "type": "string"
+          },
+          "query": {
+            "$ref": "#/$defs/QueryFields"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the settlement is not verified. Absent when it is."
+          },
+          "slot": {
+            "description": "The slot the bundle was simulated at.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "solver": {
+            "description": "The solver behind the settlement (base58).",
+            "type": "string"
+          },
+          "transactions": {
+            "description": "The bundle's transactions in order, base64-encoded in the wire format.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "$ref": "#/$defs/Verdict"
+          }
+        },
+        "required": [
+          "query",
+          "estimator",
+          "solver",
+          "slot",
+          "transactions",
+          "verdict"
+        ],
+        "type": "object"
+      },
+      "Verdict": {
+        "description": "What the simulation concluded.",
+        "oneOf": [
+          {
+            "const": "verified",
+            "description": "The settlement delivers the amounts.",
+            "type": "string"
+          },
+          {
+            "const": "unverified",
+            "description": "The simulation could not confirm the amounts, which stand as the\ndriver quoted them.",
+            "type": "string"
+          },
+          {
+            "const": "inaccurate",
+            "description": "The buffers pay at least the inaccuracy limit's share of the quote, so\nit is dropped.",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "JSON envelope wrapping every event published to the bus. Consumers can\nrely on `version` to evolve their parsers, on `timestamp` for ordering,\nand on `requestId` to correlate events emitted while serving a single\ninbound request (e.g. all the price estimates and the resulting quote of\none quote request share the same `requestId`).",
+    "properties": {
+      "body": {
+        "$ref": "#/$defs/SolanaSimulationEvent"
+      },
+      "requestId": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "timestamp": {
+        "description": "RFC3339 timestamp (millisecond precision, UTC) of when the event was\npublished.",
+        "format": "date-time",
+        "type": "string"
+      },
+      "version": {
+        "const": "v1",
+        "type": "string"
+      }
+    },
+    "required": [
+      "version",
+      "timestamp",
+      "body"
+    ],
+    "title": "Envelope",
+    "type": "object"
+  },
   "winningNativePriceEstimate": {
     "$defs": {
       "WinningNativePriceEstimateEvent": {
