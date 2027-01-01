@@ -654,7 +654,15 @@ fn full_order_with_quote_into_model_order(
             .context("valid_from is not u32")?,
         fast_path: order.fast_path,
         wait_for_cow: order.wait_for_cow,
-        quote: quote.map(order_quote_into_model).transpose()?,
+        // An invalid quote is left out, so it doesn't fail the whole order.
+        quote: quote.and_then(|quote| {
+            order_quote_into_model(quote)
+                .inspect_err(|err| {
+                    let order_uid = OrderUid(order.uid.0);
+                    tracing::warn!(?order_uid, ?err, "failed to convert quote from db")
+                })
+                .ok()
+        }),
     };
     let data = OrderData {
         sell_token: Address::new(order.sell_token.0),
@@ -1219,6 +1227,40 @@ mod tests {
             orders[0].1.as_ref().unwrap().metadata.uid,
             order.metadata.uid
         );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_orders_with_invalid_quote() {
+        let db = Postgres::try_new("postgresql://", Default::default()).unwrap();
+        database::clear_DANGER(&db.pool).await.unwrap();
+
+        let uid = OrderUid([1; 56]);
+        let order = Order {
+            data: OrderData {
+                valid_to: u32::MAX,
+                ..Default::default()
+            },
+            metadata: OrderMetadata {
+                uid,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db.insert_order(&order, None).await.unwrap();
+
+        let quote = orders::Quote {
+            order_uid: ByteArray(uid.0),
+            sell_token_price: f64::INFINITY,
+            ..Default::default()
+        };
+        let mut ex = db.pool.acquire().await.unwrap();
+        orders::insert_quotes(&mut ex, &[quote]).await.unwrap();
+
+        // Both return the order without the quote.
+        assert_eq!(db.single_order(&uid).await.unwrap().unwrap(), order);
+        let many_orders = db.many_orders(&[uid]).await.unwrap();
+        assert_eq!(many_orders[0].1.as_ref().unwrap(), &order);
     }
 
     #[tokio::test]
