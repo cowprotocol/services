@@ -65,8 +65,8 @@ pub struct OrderSimulator {
     /// Flashloan lenders whose orders a passing simulation may accept.
     // TODO(jmg-duarte): checks must be fully migrated or the configuration should be reworked
     pub ignore_legacy_checks_for_lenders: HashSet<Address>,
-    /// Reject EIP-1271 flashloan orders whose simulation reverts, regardless
-    /// of the lender.
+    /// Reject fill-or-kill EIP-1271 flashloan orders whose simulation reverts,
+    /// regardless of the lender.
     pub enforce_for_flashloans: bool,
 }
 
@@ -135,9 +135,14 @@ impl OrderSimulator {
         })
     }
 
-    /// Whether a reverting simulation rejects this order.
-    fn enforced_for(&self, app_data: &ValidatedAppData) -> bool {
-        self.enforce_for_flashloans && app_data.protocol.flashloan.is_some()
+    /// Whether a reverting simulation rejects this order. Partially fillable
+    /// orders are exempt because their simulated fill is limited to the owner's
+    /// current balance, which doesn't include the flashloan. Contracts that
+    /// require a minimum fill would revert although the order can settle.
+    fn enforced_for(&self, order: &OrderData, app_data: &ValidatedAppData) -> bool {
+        self.enforce_for_flashloans
+            && app_data.protocol.flashloan.is_some()
+            && !order.partially_fillable
     }
 }
 
@@ -1097,7 +1102,7 @@ impl OrderValidating for OrderValidator {
                 let enforce_simulation = self
                     .order_simulator
                     .as_ref()
-                    .is_some_and(|simulator| simulator.enforced_for(&app_data.inner));
+                    .is_some_and(|simulator| simulator.enforced_for(&data, &app_data.inner));
                 match simulation_opt {
                     Some(Err(OrderSimulationError::Reverted { reason, .. }))
                         if enforce_simulation && checks_res.is_ok() =>
@@ -3993,10 +3998,10 @@ mod tests {
         );
     }
 
-    /// Validates an order with `enforce_for_flashloans` enabled and no
-    /// allowlisted lenders.
+    /// Validates an order with `enforce_for_flashloans` enabled.
     async fn validate_with_enforced_simulation(
         order: OrderCreation,
+        ignore_legacy_checks_for_lenders: HashSet<Address>,
         signature: Result<u64, SignatureValidationError>,
         simulation: Result<SimulationSuccess, OrderSimulationError>,
     ) -> Result<(Order, Option<Quote>), ValidationError> {
@@ -4010,6 +4015,7 @@ mod tests {
             .return_once(move |_, _, _| simulation);
         let simulator = OrderSimulator {
             enforce_for_flashloans: true,
+            ignore_legacy_checks_for_lenders,
             ..order_simulator(sim)
         };
         build_1271_validator(signature_validator, Some(simulator), false)
@@ -4024,25 +4030,29 @@ mod tests {
 
     #[tokio::test]
     async fn enforced_simulation_rejects_reverting_flashloan_order() {
-        let result = validate_with_enforced_simulation(
-            make_flashloan_1271_order_creation(),
-            Ok(SIGNATURE_GAS),
-            simulation_reverts(),
-        )
-        .await;
-        assert!(
-            matches!(
-                &result,
-                Err(ValidationError::OrderSimulationFailed(reason)) if reason == "hook reverted"
-            ),
-            "got {result:?}"
-        );
+        for allowlisted_lenders in [HashSet::new(), HashSet::from([LENDER])] {
+            let result = validate_with_enforced_simulation(
+                make_flashloan_1271_order_creation(),
+                allowlisted_lenders.clone(),
+                Ok(SIGNATURE_GAS),
+                simulation_reverts(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(ValidationError::OrderSimulationFailed(reason)) if reason == "hook reverted"
+                ),
+                "allowlisted lenders {allowlisted_lenders:?}: got {result:?}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn enforced_simulation_keeps_legacy_check_error() {
         let result = validate_with_enforced_simulation(
             make_flashloan_1271_order_creation(),
+            HashSet::new(),
             Err(SignatureValidationError::Invalid),
             simulation_reverts(),
         )
@@ -4071,10 +4081,23 @@ mod tests {
                 make_1271_order_creation(),
                 simulation_reverts(),
             ),
+            (
+                "partially fillable",
+                OrderCreation {
+                    partially_fillable: true,
+                    ..make_flashloan_1271_order_creation()
+                },
+                simulation_reverts(),
+            ),
         ];
         for (label, order, simulation) in cases {
-            let result =
-                validate_with_enforced_simulation(order, Ok(SIGNATURE_GAS), simulation).await;
+            let result = validate_with_enforced_simulation(
+                order,
+                HashSet::new(),
+                Ok(SIGNATURE_GAS),
+                simulation,
+            )
+            .await;
             assert!(result.is_ok(), "{label}: got {result:?}");
         }
     }

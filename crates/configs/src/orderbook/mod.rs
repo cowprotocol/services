@@ -138,8 +138,9 @@ pub struct Configuration {
     #[serde(default)]
     pub order_simulation_ignore_legacy_checks_for_lenders: HashSet<Address>,
 
-    /// Reject EIP-1271 flashloan orders whose order-creation simulation
-    /// reverts. Simulations that time out or fail to run never reject.
+    /// Reject fill-or-kill EIP-1271 flashloan orders whose order-creation
+    /// simulation reverts. Simulations that time out or fail to run never
+    /// reject.
     #[serde(default)]
     pub order_simulation_enforce_for_flashloans: bool,
 
