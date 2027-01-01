@@ -290,7 +290,7 @@ mod tests {
         let order_1 = OnchainOrderPlacement {
             order_uid: ByteArray([1; 56]),
             sender: ByteArray([1; 20]),
-            placement_error: None,
+            placement_error: Some(OnchainOrderPlacementError::InvalidOrderData),
         };
         append(&mut db, &[(event_index_1, order_1.clone())])
             .await
@@ -304,7 +304,7 @@ mod tests {
             uid: order_1.order_uid,
             sender: order_1.sender,
             is_reorged: true,
-            placement_error: None,
+            placement_error: order_1.placement_error.clone(),
             block_number: event_index_1.block_number,
             log_index: event_index_1.log_index,
         };
@@ -315,7 +315,7 @@ mod tests {
             placement_error: None,
         };
         // Now, we insert the order again and then it should no longer be
-        // reorged
+        // reorged or rejected
         append(&mut db, &[(event_index_2, reorged_order.clone())])
             .await
             .unwrap();
