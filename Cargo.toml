@@ -42,6 +42,7 @@ banned-users = { path = "crates/banned-users" }
 base64 = "0.22.1"
 bigdecimal = "0.4"
 bincode = "1.3.3"
+borsh = { version = "1", features = ["derive"] }
 brotli = "9.1"
 bs58 = "0.5"
 bytes = "1.11.1"
@@ -147,6 +148,7 @@ solvers-dto = { path = "crates/solvers-dto" }
 spl-associated-token-account-interface = "2"
 spl-token-2022-interface = "2"
 spl-token-interface = "2"
+spl-token-metadata-interface = "0.8"
 sqlx = {
   version = "0.8",
   default-features = false,
