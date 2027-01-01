@@ -115,7 +115,7 @@ pub fn i512_to_big_rational(input: &I512) -> BigRational {
 // TODO: Figure out a nicer way to convert I512 to U256, as a follow-up task
 pub fn i512_to_u256(input: &I512) -> Result<U256> {
     anyhow::ensure!(input >= &I512::ZERO, "Negative input value");
-    anyhow::ensure!(input < &I512::from(U256::MAX), "Input exceeds U256::MAX");
+    anyhow::ensure!(input <= &I512::from(U256::MAX), "Input exceeds U256::MAX");
     Ok(alloy_primitives::U256::from_be_slice(
         &input.to_be_bytes::<64>()[32..],
     ))
@@ -265,5 +265,40 @@ mod tests {
             Some(U256::MAX)
         );
         assert!(big_decimal_to_u256(&(max_u256_as_big_decimal + BigDecimal::one())).is_none());
+    }
+
+    #[test]
+    fn i512_to_u256_() {
+        let max_u256_as_i512 = I512::from(U256::MAX);
+
+        for value in [
+            U256::ZERO,
+            U256::ONE,
+            U256::from(u64::MAX),
+            U256::from(u128::MAX),
+            U256::ONE << 255,
+            U256::MAX - U256::ONE,
+            U256::MAX,
+        ] {
+            assert_eq!(i512_to_u256(&I512::from(value)).unwrap(), value);
+        }
+
+        let above_max = max_u256_as_i512 + I512::ONE;
+        assert_eq!(
+            i512_to_u256(&above_max).unwrap_err().to_string(),
+            "Input exceeds U256::MAX"
+        );
+        assert_eq!(
+            i512_to_u256(&I512::MAX).unwrap_err().to_string(),
+            "Input exceeds U256::MAX"
+        );
+        assert_eq!(
+            i512_to_u256(&I512::MINUS_ONE).unwrap_err().to_string(),
+            "Negative input value"
+        );
+        assert_eq!(
+            i512_to_u256(&I512::MIN).unwrap_err().to_string(),
+            "Negative input value"
+        );
     }
 }
