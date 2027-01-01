@@ -28,11 +28,13 @@ const DEFAULT_OFFSET: u64 = 0;
 const DEFAULT_LIMIT: u64 = 10;
 const MIN_LIMIT: u64 = 1;
 const MAX_LIMIT: u64 = 1000;
+const MAX_OFFSET: u64 = 20_000;
 
 #[derive(Debug, Eq, PartialEq)]
 enum TradeFilterError {
     InvalidFilter(String),
     InvalidLimit(u64, u64),
+    OffsetTooLarge(u64),
 }
 
 impl QueryParams {
@@ -51,6 +53,9 @@ impl QueryParams {
         let limit = self.limit.unwrap_or(DEFAULT_LIMIT);
         if !(MIN_LIMIT..=MAX_LIMIT).contains(&limit) {
             return Err(TradeFilterError::InvalidLimit(MIN_LIMIT, MAX_LIMIT));
+        }
+        if offset > MAX_OFFSET {
+            return Err(TradeFilterError::OffsetTooLarge(MAX_OFFSET));
         }
 
         Ok(PaginatedTradeFilter {
@@ -76,6 +81,10 @@ pub async fn get_trades_handler(
                 "InvalidLimit",
                 format!("limit must be between {min} and {max}"),
             );
+            return (StatusCode::BAD_REQUEST, err).into_response();
+        }
+        Err(TradeFilterError::OffsetTooLarge(max)) => {
+            let err = error("InvalidOffset", format!("offset must be at most {max}"));
             return (StatusCode::BAD_REQUEST, err).into_response();
         }
     };
@@ -178,6 +187,26 @@ mod tests {
         assert!(matches!(
             query.validate(),
             Err(TradeFilterError::InvalidLimit(MIN_LIMIT, MAX_LIMIT))
+        ));
+
+        // Test offset validation
+        let query = QueryParams {
+            owner: Some(owner),
+            order_uid: None,
+            offset: Some(MAX_OFFSET),
+            limit: None,
+        };
+        assert_eq!(query.validate().unwrap().offset, MAX_OFFSET);
+
+        let query = QueryParams {
+            owner: Some(owner),
+            order_uid: None,
+            offset: Some(MAX_OFFSET + 1),
+            limit: None,
+        };
+        assert!(matches!(
+            query.validate(),
+            Err(TradeFilterError::OffsetTooLarge(MAX_OFFSET))
         ));
     }
 }

@@ -25,6 +25,7 @@ pub async fn get_user_orders_handler(
     const DEFAULT_LIMIT: u64 = 10;
     const MIN_LIMIT: u64 = 1;
     const MAX_LIMIT: u64 = 1000;
+    const MAX_OFFSET: u64 = 20_000;
 
     let offset = query.offset.unwrap_or(DEFAULT_OFFSET);
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
@@ -35,6 +36,16 @@ pub async fn get_user_orders_handler(
             super::error(
                 "LIMIT_OUT_OF_BOUNDS",
                 format!("The pagination limit is [{MIN_LIMIT},{MAX_LIMIT}]."),
+            ),
+        )
+            .into_response();
+    }
+    if offset > MAX_OFFSET {
+        return (
+            StatusCode::BAD_REQUEST,
+            super::error(
+                "OFFSET_OUT_OF_BOUNDS",
+                format!("The maximum pagination offset is {MAX_OFFSET}."),
             ),
         )
             .into_response();
